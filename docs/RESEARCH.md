@@ -40,7 +40,7 @@ Vision dùng mmproj riêng (BF16, Q8_0 hoặc Q4_K_M). Patch 2×14×14×3 → 15
 
 [AMD MI50](https://www.amd.com/en/support/downloads/drivers.html/accelerators/instinct/instinct-mi-series/instinct-mi50-32gb.html) Vega20 gfx906 có 60 CU × 4 SIMD16, 3840 lane vật lý, Wave64. Mỗi CU chia sẻ 64 KiB LDS. SALU/SGPR giữ địa chỉ và hằng đồng nhất, VALU/VGPR xử lý từng lane. L1/L2 giúp tái dùng activation, HBM2 32 GB cung cấp khoảng 1 TB/s đỉnh. 300 W TDP, theo dõi nhiệt và clock khi chạy dài. Đỉnh FP16/FP32/FP64 lần lượt 26,5/13,3/6,6 TFLOPS, INT8 53 TOPS.
 
-[ISA LLVM](https://releases.llvm.org/14.0.0/docs/AMDGPU/AMDGPUAsmGFX906.html) có v_dot2_f32_f16, v_dot4_i32_i8, v_dot8_i32_i4, packed FMA và DPP. Không có MFMA. INT4 dot đòi activation tương thích và xử lý dấu, không thay trực tiếp W4A8.
+[ISA LLVM](https://releases.llvm.org/14.0.0/docs/AMDGPU/AMDGPUAsmGFX906.html) có v_dot2_f32_f16, v_dot4_i32_i8, packed FMA và DPP. Không có MFMA. Đường W4A8 dùng dot4 sau khi mở rộng các mã weight 0..15 vào byte.
 
 Xem [ma trận ROCm cho MI50](ROCM_MI50.md) để phân biệt thông số GPU, phạm vi hỗ trợ, build và runtime. Thử 7.14.0 cùng 6.4.3 và môi trường đang có.
 
@@ -48,7 +48,7 @@ Xem [ma trận ROCm cho MI50](ROCM_MI50.md) để phân biệt thông số GPU, 
 
 Tổng ne0·ne1 là 27.854.794.240. FFN có 3·6656·19968·52 = 20.733.493.248 trọng số, chiếm 11.662.589.952 byte. Trừ embedding khỏi payload còn 14.916.681.728 byte, FFN chiếm 78,2%. Mỗi token cần thêm một hàng embedding 3744 byte. Khoảng 53 GOP dense/token tương đương 3,55 op/byte, dưới điểm cân bằng FP16 26,5 op/byte. Decode có khả năng nghẽn đọc hoặc unpack. Prefill tái dùng trọng số qua nhiều cột nên cần đo GEMM riêng.
 
-KV FP16 mỗi layer/token = 2·2·128·2 = 1024 byte. Với C token, B = 1024·(39·min(C,2048)+13·C). Trần gần đúng = 10¹²/(14.916.681.728+B) nếu đọc mỗi byte một lần, không tính scratch và launch.
+KV FP16 mỗi layer/token = 2·2·128·2 = 1024 byte. Với C token, B = 1024·(39·min(C,2048)+13·C). Tính cả hàng embedding vừa đọc, trần gần đúng = 10¹²/(14.916.685.472+B) nếu đọc mỗi byte một lần, không tính scratch và launch.
 
 | C | KV GiB | tok/s lý tưởng |
 |---|---:|---:|
@@ -93,7 +93,7 @@ Với W=14.916.685.472 B gồm hàng embedding, đặt r là hệ số đọc KV
 
 Ở 8K, 40/50 tok/s cho phép 25/20 ms mỗi bước. Nếu riêng FFN đạt 650 GB/s hữu ích, nó đã tốn 17,94 ms. Phần còn lại gồm hơn 3,25 GB trọng số nên 50 tok/s bất khả thi trong kịch bản tuần tự này ngay cả khi phần còn lại đạt 1 TB/s. Với 128K, r=16 làm KV vượt chi phí trọng số. Vì thế cần profile cả 8K và 128K trước khi cân nhắc attention. Nếu không có counter HBM, báo độ dốc ms/token theo C và trace, không kết luận r từ dung lượng cấp phát.
 
-Prefill 200–400 tok/s đòi khoảng 10,6–21,2 TOP/s quy đổi dense theo 53 GOP/token, chưa tính attention và có thể bớt LM head. Không đồng nhất với đỉnh INT8. Với 13 global, số cặp causal mỗi head là 13·C·(C+1)/2, từ 128K đến 1M tăng gần 64 lần. Ước lượng TTFT từ các chunk có depth tăng dần trước khi chạy dài.
+Dùng [ngân sách pp512](#pp512) theo số hàng logits thực, tách LM head khỏi 52 block. Không đồng nhất với đỉnh INT8. Với 13 global, số cặp causal mỗi head là 13·C·(C+1)/2, từ 128K đến 1M tăng gần 64 lần. Ước lượng TTFT từ các chunk có depth tăng dần trước khi chạy dài.
 
 ## KV Q8_0 và prefill trên MI50
 
@@ -196,3 +196,57 @@ Dùng NumPy 1.26.4, một luồng OpenBLAS. Giải mã embedding, RMS không sca
 | INT8 nhóm 6656 cho X, cùng quy tắc scale | 0,76560% | 1,92529% |
 
 Đối chiếu riêng giải mã hai ma trận bằng công thức K02 với gguf-py 0.19.0 trong khảo sát, khớp từng giá trị. Tính dot INT32 và hiệu chỉnh min nhóm 32 theo K04. So với nhân FP32 trên cùng activation đã lượng tử rồi giải mã, sai khác tuyệt đối lớn nhất ở K là 4,01×10⁻⁵ và V là 1,29×10⁻⁵. Cả hai qua atol=rtol=10⁻⁴. T03 cần tái tạo độc lập từ GGUF đầy đủ, không phụ thuộc gguf-py hay kết quả có sẵn.
+
+<a id="layout-ffn"></a>
+
+## DERIVED · Layout FFN trên Wave64
+
+Từ [CSV](../muse-glimmer-ud-q4_k_xl-tensors.csv), 156 ma trận FFN có 80.990.208 block Q4_K. Chi phí dưới đây chỉ thay FFN, chưa tính padding. Cột cuối là kịch bản một lần đọc mỗi byte layout đã chọn và KV FP16 tại 8192 token với 1 TB/s, tính theo 10¹² / (14.916.685.472 + 190.840.832 + (B−144)·80.990.208). Đây là giới hạn lạc quan cho kịch bản đó.
+
+| B/block | Biểu diễn | FFN GiB | Tăng GiB | tok/s decode lý tưởng |
+|---:|---|---:|---:|---:|
+| 144 | Gốc hoặc tách payload khỏi metadata | 10,862 | 0 | 66,19 |
+| 148 | 128 B mã + 16 B scale/min + 4 B d/dmin | 11,163 | 0,302 | 64,80 |
+| 160 | 128 B mã + 16 hệ số FP16 | 12,068 | 1,207 | 60,96 |
+| 192 | 128 B mã + 16 hệ số FP32 | 14,482 | 3,621 | 52,65 |
+| 272 | 256 B mã mở rộng INT8 + 16 B metadata gốc | 20,516 | 9,655 | 39,26 |
+| 276 | 256 B mã mở rộng INT8 + 20 B metadata | 20,818 | 9,956 | 38,76 |
+
+148 B thêm 308,95 MiB. Nếu decode bị giới hạn bởi đọc FFN thì cần tăng tốc độ đọc byte thực hơn 2,78% để bù phần tăng dung lượng của riêng FFN, hoặc tiết kiệm đủ thời gian giải mã. Với 272/276 B, riêng ngân sách byte đã vượt 25 ms. Vì vậy thử bung mã trong tile GEMM rồi dùng lại giữa nhiều token. [Furnace](https://github.com/sixvolts/llamacpp-gfx906-furnace/blob/6546e4ab6cf7008c043344dcbae5a47a4f4be74e/README.md) là đối chứng về tách vùng. Đo độc lập theo [hướng dẫn HIP về truy cập bộ nhớ, LDS và thanh ghi](https://rocm.docs.amd.com/projects/HIP/en/latest/understand/performance_optimization.html). Không suy một lệnh đọc của wave sẽ tương ứng một giao dịch HBM.
+
+**Kiểm tra host đã chạy.** NumPy default_rng(906), lần lượt K=6656 và 19968. Sinh 64 hàng byte ngẫu nhiên uint8 theo [64,K/256,144], giữ bốn byte half như dữ liệu thô. Đóng gói ba vùng theo K06 rồi đảo lại khớp toàn bộ. Với activation int32 ngẫu nhiên trong [−127,127] dùng chung cho các hàng, so 13.312 và 39.936 tổng dot nguyên nhóm 32 với cách đọc trực tiếp. Tất cả khớp. Đây là kiểm ánh xạ byte và dot của cặp hàng trên dữ liệu tổng hợp.
+
+**Đối chiếu thêm bằng trọng số thật, CPU.** Đã đọc lại qua HTTP 206 và kiểm hash header cùng 731 mô tả tensor. Lấy hàng 0 của Gate và Up, hàng 0–1 của Down ở block 0, tổng 29.952 B. SHA256 ghép ba vùng theo thứ tự trên là `ef78adf09a95794f3e05ada8f32a916106e97e3b6716b8366754e79bf08a207a`. Repack 148 B rồi đảo lại khớp từng byte. Với mỗi K, khởi tạo lại NumPy default_rng(906), lấy mã int32 trong [−127,127] theo [K/256,1,8,32], dx=1. So tổng tích đã hiệu chỉnh min với giải mã rồi nhân ở FP64, khớp 416 nhóm Gate/Up và 1.248 nhóm Down. Chưa xác nhận làm tròn FP32 trên GPU, activation thật qua K03 hay tốc độ. T08 vẫn cần kiểm trên card.
+
+<a id="pp512"></a>
+
+### Ngân sách prefill từ cache rỗng
+
+52 block cần 50,327 GOP projection/token, riêng FFN là 41,467 GOP (82,4%). Tính hai phép cho một nhân cộng. LM head một hàng, softmax, QK/AV, chuyển kiểu và điều phối tính riêng. Với pp512, lấy 512 chia tốc độ mục tiêu rồi chia cho 52 để có ngân sách bình quân mỗi block. Thời gian ngoài block cũng phải nằm trong tổng này.
+
+| Mục tiêu pp512 | Tổng giây | ms/block tối đa bình quân | TOP/s projection hữu ích | % của 53 TOP/s |
+|---:|---:|---:|---:|---:|
+| 300 | 1,707 | 32,82 | 15,10 | 28,5% |
+| 400 | 1,280 | 24,62 | 20,13 | 38,0% |
+| 500 | 1,024 | 19,69 | 25,16 | 47,5% |
+| 600 | 0,853 | 16,41 | 30,20 | 57,0% |
+
+Đỉnh [INT8 của AMD](https://www.amd.com/en/products/specifications/accelerators.html) áp dụng cho số học thuận lợi. Tỷ lệ trên chỉ quy đổi khối lượng hữu ích, chưa đo hiệu suất lệnh. Nếu riêng Gate/Up và Down trung bình đã mất 20 ms mỗi block ở M=512, mốc 500 tok/s không thể đạt với lịch này. Nếu nhanh hơn, vẫn phải trừ thời gian các phần còn lại.
+
+### HYPOTHESIS · Tối ưu tiếp theo
+
+1. **Activation K03.** Record 36 B làm địa chỉ mã nhóm kế tiếp lệch 4 B theo modulo 16. Thử tách vùng 32 B mã và 4 B (dx, tổng nguyên) giữ nguyên số byte. Đo từ lúc tạo activation đến hết các projection cùng input. Loại nếu chi phí ghi hoặc truy cập metadata xóa lợi ích.
+2. **SwiGLU và K03 cho Down.** Theo ý tưởng [SiLU, nhân và lượng tử theo nhóm của vLLM](https://docs.vllm.ai/en/v0.35.0/api/vllm/kernels/helion/ops/silu_and_mul_per_block_quant/), thử một kernel nhận hai đầu ra Gate/Up, tạo thẳng K03. Ở pp512, tránh một lượt ghi và đọc Z FP32 là 2·512·19968·4·52 = 4056 MiB lưu lượng logic nếu mốc gốc materialize Z. Con số này không phải VRAM tiết kiệm hay số byte HBM đo được. Đo sau khi đã tách riêng lợi ích layout.
+3. **Đuôi prompt và append ngắn.** Thử giữ weight qua 2/4/8 cột cho FFN, đo đối chiếu GEMV lặp và GEMM tiled tại M nhỏ. Chỉ thêm nhánh nếu tác động rõ lên prompt thật. Không lấy ngưỡng dispatch của engine khác.
+
+## HYPOTHESIS · Giảm thời gian chờ mà giữ nguyên độ chính xác
+
+Quyết định [ADR 0002](adr/0002-q4k-w4a8.md) loại activation 4 bit khỏi cả nghiên cứu và phát hành. Mẫu K/V block 0 chỉ so hai kích thước nhóm INT8 với mốc FP32. Mẫu đó chưa đo độ nhạy của toàn model. Giữ riêng bằng chứng số học và quyết định không hạ precision.
+
+| Hướng | Cơ sở | Dấu hiệu đáng thử trên MI50 |
+|---|---|---|
+| Lập lịch lệnh trong GEMV/GEMM | [LLVM gfx9 waitcnt](https://releases.llvm.org/18.1.0/docs/AMDGPU/gfx9_waitcnt.html) phân biệt các bộ đếm cho bộ nhớ vector và LDS. [HIP về occupancy](https://rocm.docs.amd.com/projects/HIP/en/latest/understand/performance_optimization.html) giải thích đánh đổi giữa thanh ghi và số wave thường trú. | Disassembly cho thấy chuỗi load, chờ rồi mới tính, trong khi còn dot độc lập. Thử nạp trước một bước K và xen dot4 với giải mã metadata. Chỉ kết luận khi thời gian giảm. |
+| Persistent GEMM | [TorchInductor](https://github.com/pytorch/pytorch/blob/main/torch/_inductor/kernel/mm.py) có mẫu persistent không cần TMA cho AMD. [HIP cooperative groups](https://rocm.docs.amd.com/projects/HIP/en/develop/reference/hip_runtime_api/modules/cooperative_groups_reference.html) mô tả đồng bộ cấp grid. | Tách chi phí phân phối tile trong GEMM khỏi khoảng trống CPU giữa các launch. Không giả định mọi workgroup cùng thường trú trên 60 CU. |
+| Prefix cache | [vLLM Automatic Prefix Caching](https://docs.vllm.ai/en/latest/features/automatic_prefix_caching/) tái sử dụng KV của phần đầu trùng nhau. | Lượt hỏi mới giữ nguyên tài liệu hoặc mã nguồn đầu prompt nhưng thay câu hỏi cuối. Với một sequence, thử một mốc phục hồi trước khi cân nhắc cache nhiều nhánh. Lợi ích cần đo ở TTFT, không quy thành tốc độ decode. |
+
+Các nguồn trên là cơ sở thiết kế. Khả năng chạy cooperative launch và hiệu quả của từng phương án trên gfx906 vẫn cần kiểm ở máy đích.

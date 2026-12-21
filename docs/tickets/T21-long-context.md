@@ -4,7 +4,7 @@ TODO · Chính · Phụ thuộc [T20](T20-prefill.md)
 
 ## Thực hiện
 
-Dùng K19 theo loại layer. So P1 → QG để đo 13 global, rồi QG → Q để đo 39 local. Đo cả M=1 và chunk, kiểm lại Q trực tiếp với P1. Tách chi phí ghi, dequant tile và đọc lặp. Không giải nén cả cache.
+Dùng K19 theo loại layer. So P1 → QG để đo 13 global, rồi QG → Q để đo 39 local. Đo cả M=1 và chunk, kiểm lại Q trực tiếp với P1. Tách chi phí ghi, dequant tile và đọc lặp. Không giải nén cả cache. Đo trên tập tuning, ghi cả kết quả âm. Thiếu tham chiếu KV FP16 ở một depth thì không duyệt QG/Q ở depth đó. Chuyển danh sách ứng viên sang T22 để khóa trước khi mở holdout.
 
 Xem [kế hoạch](../IMPLEMENTATION_PLAN.md) và [hợp đồng kernel](../KERNEL_SPEC.md).
 

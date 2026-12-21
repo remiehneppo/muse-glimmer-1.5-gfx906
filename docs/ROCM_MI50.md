@@ -29,7 +29,7 @@ Theo trường Depends, `amdrocm-runtime-dev7.14` kéo theo đúng năm gói AMD
 
 ## Thứ tự thử và quyết định
 
-1. **Host**. Ghi kernel, amdgpu/KFD, firmware, ROCr/HIP, biến môi trường, thư viện nạp thật, nhiệt, điện và RAM khả dụng. Giữ launcher cũ nguyên trạng. Chạy cùng probe cho từng tổ hợp.
+1. **Host**. Ghi kernel, amdgpu/KFD, firmware, ROCr/HIP, biến môi trường, thư viện nạp thật, nhiệt, điện và RAM khả dụng. Giữ launcher cũ nguyên trạng. Biên dịch lại cùng nguồn probe bằng toolchain của từng tổ hợp, kiểm đường dẫn runtime đã resolve. Không chạy chéo binary giữa các bản HIP để chấm PASS.
 2. **AMD 7.14.0-3**. Prefix hoặc container sạch cùng KMD nếu tương thích, đúng bộ sáu gói. Phân biệt thiếu metapackage gfx906 với lỗi compiler, device libs, link, nạp code object và dispatch. Nếu thiếu BLAS, chỉ đánh dấu T01 tương ứng.
 3. **6.4.3**. Dùng [kho Noble](https://repo.radeon.com/rocm/apt/6.4.3/dists/noble/main/binary-amd64/Packages.gz) và build dir riêng làm mốc 6.x. Bỏ lượt trùng host. Ghim đúng nguồn, phiên bản và SHA. Container dùng chung KMD, không giải quyết mọi lỗi driver.
 4. **TheRock gfx906**. Chỉ mở nếu cần khoanh lỗi, thiếu target hoặc thử đối chứng ngoài. Tách build nguồn và binary cộng đồng thành hai dòng riêng, ghim commit hoặc digest. Không trộn Tensile hay thư viện từ stack khác. Image đầy đủ không làm bằng chứng build tối thiểu.
@@ -44,7 +44,7 @@ Ghi PASS, FAIL, BLOCKED hoặc chưa chạy cho từng hàng. Lưu phiên bản,
 | Compiler ngoại tuyến | Dùng HIP Clang hoặc hipcc với `--offload-arch=gfx906`. Kiểm ELF, target features, disassembly dot4, device libs và link host. |
 | KFD và ROCr | Quyền /dev/kfd và render node, rocminfo thấy đúng PCI BDF, gfx906, xnack/sramecc, 60 CU, Wave64. Đối chiếu hipGetDeviceProperties, hipMemGetInfo. |
 | Runtime | Cấp phát, H2D, cộng 65537 phần tử, kiểm lỗi launch, sync, D2H so CPU. Thử lại qua process mới. |
-| Core | T02 kiểm dot4 có dấu và HBM. T04–07 dùng hàng thật. T15 kiểm nhóm bốn block. Build sạch khi thiếu engine đối chứng. |
+| Core | T02 kiểm dot2, dot4 có dấu và HBM. T04–T08 dùng hàng thật. T15 kiểm nhóm bốn block. Build sạch khi thiếu engine đối chứng. |
 | Model | T18 CLI và reset, T20–21 prefill, decode và KV, T22 đo holdout. |
 | T01 tùy chọn | [CMake llama.cpp đã ghim](https://github.com/ggml-org/llama.cpp/blob/6a72ead8115d17ffe8d37bd32d49cd1135548f96/ggml/src/ggml-hip/CMakeLists.txt#L35-L56) yêu cầu HIP ≥6.3, hipBLAS và rocBLAS. Kiểm thêm Tensile và FA theo binary. Giới hạn này chỉ áp dụng cho T01. |
 
