@@ -9,6 +9,7 @@ import numpy as np
 
 from .index import HEADER, HEADER_SHA, SHA, SIZE, read_index
 
+SHARD_ROWS = 16
 IDS = [200000, 158616, 124927, 13, 1787, 3763, 140680, 200008]
 FREQ = (500000.0 ** (-np.arange(64, dtype=np.float64) / 64)).astype("f4")
 
@@ -119,7 +120,26 @@ def linear(w, x, native):
     return y
 
 
-def block(w, i, x, native, save):
+KV8 = np.dtype([("dx", "<f2"), ("codes", "i1", (32,))])
+
+
+def kv_roundtrip(x, mode, local):
+    """Simulate the two storage formats before computing attention on the CPU."""
+    if mode == "P1" or (mode == "QG" and local):
+        with np.errstate(over="raise"):
+            return x.astype("f2").astype("f4")
+    if mode not in ("QG", "Q"):
+        raise ValueError("unknown KV mode")
+    codes, scale, _ = quant(x)
+    # Device order for one of K or V is [head, slot, four 34-byte blocks].
+    cache = np.empty((2, len(x), 4), dtype=KV8)
+    by_token = cache.swapaxes(0, 1)
+    by_token["dx"] = scale.reshape(len(x), 2, 4)
+    by_token["codes"] = codes.reshape(len(x), 2, 4, 32)
+    return (by_token["codes"] * by_token["dx"].astype("f4")[..., None]).reshape(x.shape)
+
+
+def block(w, i, x, native, save, kv="P1"):
     """Update the residual in place and capture selected block outputs."""
     prefix = f"blk.{i}."
 
@@ -133,8 +153,7 @@ def block(w, i, x, native, save):
     local = i % 4 != 3
     if local:
         q, k = (rotate(a, range(len(x))) for a in (q, k))
-    # Fix P1 KV in both references to isolate activation quantization.
-    k, v = (a.astype("f2").astype("f4") for a in (k, v))
+    k, v = (kv_roundtrip(a, kv, local) for a in (k, v))
     a = attention(q, k, v, local) * sigmoid(proj("attn_gate", u))
     x += rms(proj("attn_output", a), w[prefix + "post_attention_norm"], 1e-8)
     b = rms(x, w[prefix + "ffn_norm"])
@@ -153,15 +172,15 @@ def block(w, i, x, native, save):
             save[prefix + role] = w[prefix + role][:2].copy()
 
 
-def forward(w, ids, native, save):
+def forward(w, ids, native, save, kv="P1"):
     x = rms(dequant(w["token_embd"][ids]))
     for i in range(52):
-        block(w, i, x, native, save)
+        block(w, i, x, native, save, kv)
         print(f"layer {i} ok", flush=True)
     return rms(x, w["output_norm"])
 
 
-def teacher(w, x, ids, native, batch=16):
+def teacher(w, x, ids, native, batch=SHARD_ROWS):
     for start in range(0, len(x), batch):
         logits = 20 * np.tanh(
             linear(w, x[start : start + batch], native) * (np.float32(0.196116135) / np.float32(20))
@@ -179,17 +198,20 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("model", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--native", action="store_true", help="W4A8 and FP16 KV")
+    parser.add_argument("--native", action="store_true", help="W4A8 projections")
+    parser.add_argument("--kv", choices=["P1", "QG", "Q"], default="P1")
     parser.add_argument("--ids", type=Path, help="whitespace separated IDs")
     args = parser.parse_args()
+    if args.kv != "P1" and not args.native:
+        parser.error("QG/Q require --native to isolate KV error")
     ids = np.array(list(map(int, args.ids.read_text().split())) if args.ids else IDS, dtype=np.int64)
     if not 1 <= len(ids) <= 1048576 or np.any((ids < 0) | (ids >= 202048)):
         parser.error("invalid prompt")
     with args.model.open("rb") as file:
         weights = mapped(file)
         args.output.mkdir(parents=True, exist_ok=False)
-        save = {"ids": ids, "native": args.native, "sha": SHA}
-        x = forward(weights, ids, args.native, save)
+        save = {"ids": ids, "native": args.native, "sha": SHA, "kv": args.kv}
+        x = forward(weights, ids, args.native, save, args.kv)
         np.savez(args.output / "blocks.npz", **save)
         for i, (logits, nll) in enumerate(teacher(weights["output"], x, ids, args.native)):
             np.savez(args.output / f"head-{i}.npz", logits=logits, nll=nll)

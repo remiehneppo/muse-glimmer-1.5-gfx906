@@ -1,4 +1,4 @@
-"""T18 diagnostic: last logits of the same IDs, P1 and native CPU rounding."""
+"""T18 diagnostic: last logits of the same IDs, KV and native CPU rounding."""
 
 import argparse
 import subprocess
@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from .index import SHA
+from .reference import SHARD_ROWS
 
 
 def compare(reference, observed):
@@ -43,12 +44,15 @@ def main():
     with np.load(args.fixture / "blocks.npz") as fixture:
         if not fixture["native"] or fixture["sha"] != SHA:
             parser.error("expected a --native fixture for the pinned GGUF")
+        kv = str(fixture["kv"])
+        if kv not in ("P1", "QG", "Q"):
+            parser.error("unknown fixture KV mode")
         ids = fixture["ids"]
-    with np.load(args.fixture / f"head-{(len(ids) - 1) // 16}.npz") as head:
+    with np.load(args.fixture / f"head-{(len(ids) - 1) // SHARD_ROWS}.npz") as head:
         ref = head["logits"][-1]
     chunk = min(len(ids), args.chunk)
     run = subprocess.run(
-        [args.engine, args.model, "logits", str(len(ids)), str(chunk), "P1"],
+        [args.engine, args.model, "logits", str(len(ids)), str(chunk), kv],
         input=" ".join(map(str, ids)).encode(),
         stdout=subprocess.PIPE,
         check=True,

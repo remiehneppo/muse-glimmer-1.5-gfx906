@@ -6,7 +6,7 @@
 
 namespace muse {
 namespace {
-constexpr int max_splits = 512, groups = (vocab + 255) / 256;
+constexpr int groups = (vocab + 255) / 256;
 struct Layer {
     const float *pre, *post, *pre_ffn, *post_ffn, *qw, *kw;
     const Q4 *q, *k, *v, *gate, *wo, *up, *fg, *down;
@@ -49,7 +49,7 @@ struct Workspace {
         take(up, m * ffn);
         take(a, m * ffn / 32);
         take(rope, m * 64);
-        take(partial, max_splits * 32);
+        take(partial, decode_splits(capacity - 1) * 32);
         take(logits, vocab);
         take(winners, groups);
         take(ids, capacity);
@@ -170,7 +170,7 @@ struct Engine::State {
             HIP(hipGetLastError());
             append<<<dim3(4, m), 128, 0, s>>>(b.kv, pos, w.k, w.v, err);
             HIP(hipGetLastError());
-            int splits = (m == 1 && !local) ? pos / 2048 + 1 : 1;
+            int splits = (m == 1 && !local) ? decode_splits(pos) : 1;
             attention<<<dim3(32, m, splits), 64, 0, s>>>(w.q, b.kv, pos, local, w.partial, w.att);
             HIP(hipGetLastError());
             if (splits > 1)

@@ -9,9 +9,11 @@ import numpy as np
 from tests.block0 import folding_error
 from tools.reference import (
     FREQ,
+    KV8,
     attention,
     dequant,
     dot,
+    kv_roundtrip,
     quant,
     rms,
     rotate,
@@ -63,6 +65,27 @@ class Math(unittest.TestCase):
         l = np.concatenate([a for a, _ in batches])[:-1].astype("f8")
         expected = np.log(np.exp(l).sum(1)) - l[np.arange(4), [0, 2, 1, 0]]
         np.testing.assert_allclose(np.concatenate([b for _, b in batches]), expected)
+
+    def test_kv_formats(self):
+        self.assertEqual(KV8.itemsize, 34)
+        self.assertEqual(KV8.fields["codes"][1], 2)
+        x = np.zeros((5, 2, 128), "f4")
+        scales = np.arange(1, 41, dtype="f4").reshape(5, 2, 4) / 64
+        x[..., ::32] = 127 * scales
+        x[..., 31::32] = -0.5 * scales
+        expected = x.copy()
+        expected[..., 31::32] = -scales
+        for mode in ("P1", "QG", "Q"):
+            for local in (True, False):
+                q8 = mode == "Q" or (mode == "QG" and not local)
+                np.testing.assert_array_equal(
+                    kv_roundtrip(x, mode, local), expected if q8 else x.astype("f2").astype("f4")
+                )
+        with self.assertRaises(ValueError):
+            kv_roundtrip(x, "other", False)
+        x[0, 0, 0] = 1e8
+        with self.assertRaises(FloatingPointError):
+            kv_roundtrip(x, "P1", False)
 
     def test_folded_coefficients(self):
         # Dot is 127 and dx is 1/127. The FP16 product 63*d is not always exact.

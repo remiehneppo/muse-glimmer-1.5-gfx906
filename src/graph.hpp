@@ -1,5 +1,5 @@
 #pragma once
-#include "model.hpp"
+#include "attention.hpp"
 #include "projection.hpp"
 
 namespace muse {
@@ -93,21 +93,23 @@ struct Partial {
 };
 __global__ void attention(const float *q, KV kv, int pos, bool local, Partial *parts, float *out) {
     int h = blockIdx.x, m = blockIdx.y, s = blockIdx.z, l = threadIdx.x;
-    int i = pos + m, start = local ? max(0, i - window + 1) : 0;
-    int count = i - start + 1;
-    int begin = start + count * s / int(gridDim.z), end = start + count * (s + 1) / int(gridDim.z);
+    auto spans = key_ranges(pos + m, kv.slots, local, s, gridDim.z);
     int base = (m * 32 + h) * 128 + l;
     float q0 = q[base], q1 = q[base + 64];
     float peak = -INFINITY, mass = 0, a = 0, b = 0;
-    for (int t = begin; t < end; ++t) {
-        int idx = kv.base(h / 16, t, 0) + l;
-        float score = reduce<64>(q0 * kv.read(idx) + q1 * kv.read(idx + 64)) * 0.08838834764831845f;
-        float next = fmaxf(peak, score), r = expf(peak - next), w = expf(score - next);
-        idx += 2 * kv.slots * 128;
-        a = r * a + w * kv.read(idx);
-        b = r * b + w * kv.read(idx + 64);
-        mass = r * mass + w;
-        peak = next;
+    for (int part = 0; part < 2; ++part) {
+        KeySpan span = part == 0 ? spans.first : spans.second;
+        int first = ((h / 16) * kv.slots + span.first) * 128 + l;
+        for (int j = 0; j < span.length; ++j) {
+            int idx = first + j * 128;
+            float score = reduce<64>(q0 * kv.read(idx) + q1 * kv.read(idx + 64)) * 0.08838834764831845f;
+            float next = fmaxf(peak, score), r = expf(peak - next), w = expf(score - next);
+            idx += 2 * kv.slots * 128;
+            a = r * a + w * kv.read(idx);
+            b = r * b + w * kv.read(idx + 64);
+            mass = r * mass + w;
+            peak = next;
+        }
     }
     if (gridDim.z == 1) {
         out[base] = a / mass;

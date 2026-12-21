@@ -2,7 +2,14 @@
 
 Cập nhật trang này cùng mỗi mốc code. Ghi ngày, ticket, phạm vi thực sự đã chạy, bằng chứng tái lập, phần còn thiếu và bước kế tiếp. Tra lịch sử bằng `git log --oneline -- docs/PROGRESS.md`. Trạng thái nghiệm thu nằm trong [bảng ticket](tickets/README.md) và [checklist](VERIFICATION_CHECKLIST.md).
 
-## 21/12/2026 · T03, T07, T08, T20a · Sau b057362
+## 21/12/2026 · T03, T11–12, T15, T21 · Sau 6a881c1
+
+- [Chuỗi bốn block thật](VERIFICATION_CHECKLIST.md#group-host) đã chạy trên CPU với tám ID. Đã thêm mô phỏng KV QG/Q và đối chiếu với P1. File đầy đủ vẫn đang tải, chưa nghiệm thu T03.
+- [Kernel attention](../src/graph.hpp) duyệt tối đa hai vùng liên tiếp, tính scratch theo capacity. Đã kiểm chỉ số trên CPU và cross-compile. Chưa đo trên MI50.
+- [Lệnh chấm chất lượng](BUILD.md) đối chiếu ID, nhãn, cosine, top-1, top-5, PPL và vị trí đầu lệch top-1. Đã kiểm bằng dữ liệu tổng hợp. T22 vẫn chưa mở holdout.
+- Tiếp theo kiểm SHA256 toàn model, sinh hai bộ fixture thật và so logits của 52 block. Tách tuning và holdout. Khi có card chạy T00 và T02 trước.
+
+## 21/12/2026 · T03, T07, T08, T20a · 6a881c1
 
 - Đã kiểm năm cách bố trí weight trên host. Bộ benchmark đối chiếu B/C/D/E FP32 lần lượt với A và ghi riêng thời gian pack. Đã cross-compile, chờ thời gian thực trên MI50.
 - [Kết quả số học](VERIFICATION_CHECKLIST.md#layout-host) trên FFN của hai block thật loại hệ số gộp FP16 160 B. Giữ activation INT8, KV P1 và Q4_K gốc. Chưa chọn layout tăng tốc.

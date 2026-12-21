@@ -1,3 +1,4 @@
+#include "attention.hpp"
 #include "engine.hpp"
 #include "layouts.hpp"
 #include "model.hpp"
@@ -17,6 +18,27 @@ template <class F> void reject(F f) {
     assert(false);
 }
 
+void check_ranges(int pos, int slots, bool local, int splits, const std::vector<int> &written = {}) {
+    int t = local ? std::max(0, pos - window + 1) : 0;
+    for (int i = 0; i < splits; ++i) {
+        auto ranges = key_ranges(pos, slots, local, i, splits);
+        assert(ranges.first.length > 0);
+        assert(ranges.second.first == 0);
+        for (auto span : {ranges.first, ranges.second}) {
+            assert(span.first >= 0 && span.length >= 0 && span.first + span.length <= slots);
+            assert(local || span.first == t || span.length == 0);
+            if (!written.empty()) {
+                for (int j = 0; j < span.length; ++j) {
+                    assert(span.first + j == (t + j) % slots);
+                    assert(written[span.first + j] == t + j);
+                }
+            }
+            t += span.length;
+        }
+    }
+    assert(t == pos + 1);
+}
+
 void check_ring(int c, int u) {
     Plan p(c, u);
     std::vector<int> slots(p.ring, -1);
@@ -24,8 +46,11 @@ void check_ring(int c, int u) {
         int end = std::min(start + u, c);
         for (int t = start; t < end; ++t)
             slots[t % p.ring] = t;
-        for (int t = std::max(0, start - window + 1); t < end; ++t)
-            assert(slots[t % p.ring] == t);
+        for (int t = start; t < end; ++t) {
+            check_ranges(t, p.ring, true, 1, slots);
+            if (t >= 7 && (t == start || t == end - 1))
+                check_ranges(t, p.ring, true, 8, slots);
+        }
     }
 }
 
@@ -169,6 +194,10 @@ int main(int argc, char **argv) {
     for (int u : {1, 5, 64, 511, 512})
         check_ring(8193, u);
     check_ring(7, 7);
+    for (int pos : {0, 1, 2047, 2048, 2049, 4097, 8192, 131071, max_context - 1}) {
+        check_ranges(pos, max_context, false, 1);
+        check_ranges(pos, max_context, false, decode_splits(pos));
+    }
     Plan p(131072, 512);
     assert(p.kv_bytes() == 1847066624);
     assert(Plan(131072, 512, Cache::QG).kv_bytes() == 1029177344);

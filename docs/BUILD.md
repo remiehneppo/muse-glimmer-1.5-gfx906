@@ -40,9 +40,13 @@ Với file có ít nhất 1.798.370.400 byte đầu của revision đã ghim, ch
 OPENBLAS_NUM_THREADS=1 python -m tests.block0 .local/assets/muse.gguf.part
 # Khi đã có 2.070.681.696 byte đầu
 OPENBLAS_NUM_THREADS=1 python -m tests.block0 .local/assets/muse.gguf.part --layers 2 --fold
+# Dùng GGUF hoàn chỉnh hoặc bản thí nghiệm có đủ bốn vùng đã ghim
+for kv in P1 QG Q; do
+    OPENBLAS_NUM_THREADS=1 python -m tests.block0 .local/assets/muse.gguf --layers 4 --kv "$kv"
+done
 ~~~
 
-[Test block 0](../tests/block0.py) cũng nhận file hoàn chỉnh. SHA256 đoạn đầu được ghi từ lần tải thử, chỉ dùng để tái lập mẫu. Xem [kết quả](VERIFICATION_CHECKLIST.md#offline). Loader và chương trình sinh fixture chính luôn yêu cầu đủ 15.686.273.120 byte cùng SHA256 LFS.
+[Test block 0](../tests/block0.py) cũng nhận file hoàn chỉnh. Kiểm SHA256 từng vùng. Lượt P1 so W4A8 với dequant, QG và Q so với W4A8 P1. Các block không liền nhau trong GGUF. [Chỉ mục](../muse-glimmer-ud-q4_k_xl-tensors.csv) xếp tên layer theo thứ tự từ điển. Test đọc vùng đầu 1.798.370.400 byte và ba vùng dài 272.311.296 byte lần lượt từ offset 1.798.370.400, 4.793.794.656, 7.789.218.912. Các hash cục bộ chỉ dùng để tái lập thí nghiệm. Xem [kết quả](VERIFICATION_CHECKLIST.md#offline). Loader và chương trình sinh fixture chính luôn yêu cầu đủ 15.686.273.120 byte cùng SHA256 LFS.
 
 ### GGUF đầy đủ và hai bộ logits CPU
 
@@ -53,9 +57,22 @@ curl -fLS --retry 3 -C - "$url" -o "$model.part" &&
     build/muse-check "$model.part" && mv -n "$model.part" "$model"
 python -m tools.reference "$model" .local/dequant
 python -m tools.reference "$model" .local/native --native
+python -m tools.score .local/dequant .local/native
 ~~~
 
 Dùng tệp hoàn chỉnh bất biến trong suốt lần chạy. Mỗi lượt xác minh kích thước, header và SHA256 toàn file. Hai lần chạy [NumPy](../tools/reference.py) dùng cùng tám ID trong [nghiên cứu](RESEARCH.md#cpu-w4a8), cùng KV FP16 và mask. Bản dequant giữ activation FP32. Bản native dùng INT8 nhóm 32, dx half và tổng nguyên. Có thể thay prompt bằng --ids trỏ tới file ID cách nhau bằng whitespace. Chọn thư mục kết quả mới mỗi lượt. blocks.npz lưu ID, hash, chế độ, activation và mẫu FFN ở block 0–3, 48, 51. head-N.npz lưu logits và negative log likelihood dự đoán ID kế tiếp, mỗi shard tối đa 16 hàng.
+
+[Công cụ chấm điểm](../tools/score.py) kiểm cùng SHA model, cùng ID và tính lại NLL từ logits để bắt lỗi lệch nhãn. So theo từng shard, bỏ đúng hàng cuối của cả chuỗi. Với tám ID có bảy vị trí chấm. JSON báo cosine trung bình, top-1, tỷ lệ giao top-5, PPL và thay đổi PPL tương đối. first_different_target_index là chỉ số ID đích đầu tiên có dự đoán top-1 khác nhau khi dùng cùng prefix thật, đánh số từ 0. Đây là teacher forcing, khác với sinh tự do.
+
+Muốn tách riêng sai số KV trên cùng ID, sinh thêm hai bộ tham chiếu sau khi đã có native P1.
+
+~~~sh
+python -m tools.reference "$model" .local/qg --native --kv QG
+python -m tools.reference "$model" .local/q --native --kv Q
+python -m tools.score .local/native .local/qg
+python -m tools.score .local/qg .local/q
+python -m tools.score .local/native .local/q
+~~~
 
 Công cụ này dành cho fixture ngắn. Chia ma trận theo 256 hàng, vẫn giữ activation của cả prompt và các block mẫu trên host. Không dùng cho 128K. Chưa khóa tập tuning, holdout hoặc xác nhận chất lượng.
 
@@ -96,7 +113,7 @@ python -m tools.chat "$MUSE_ASSETS" 'Xin chào!' --model "$model" --tokens 128
 
 Dừng và điều tra nếu bất kỳ phép kiểm nào lỗi. Probe chạy cộng 65537 phần tử, dot có dấu, chuỗi dot, đọc 1 GiB, copy và launch rỗng. [Test HIP](../tests/kernels.hip.cpp) kiểm softcap, tie, mask qua hai vòng ring, merge, KV FP16/Q8 và GEMV/GEMM. Khi truyền model, test từng layout B/C/D/E FP32 với A trên FFN thật block 0 và cùng mã activation tổng hợp, M=1/16/64/65/512, hai lượt warm-up và năm cặp đổi thứ tự. B và C giữ thứ tự hàng như A. D ghép hàng theo cặp. E FP32 dùng 192 B. [E FP16 dừng ở CPU](VERIFICATION_CHECKLIST.md#layout-host). Mỗi log gồm thời gian pack CPU riêng, byte logic, byte layout và thời gian projection chưa gồm K03, repack hay SwiGLU. Lượt ghép Gate/Up thay đổi cả số launch. Chưa dùng kết quả này để chọn layout mặc định.
 
-[So logits](../tools/compare.py) kiểm hàng cuối với CPU native, atol=rtol=1e-4 và greedy ID. Chunk được giới hạn theo chiều dài prompt. Sai khác tích lũy phải khoanh vùng theo layer trước khi kết luận. Không dùng một ID để nghiệm thu T22.
+[So logits](../tools/compare.py) đọc chế độ KV từ blocks.npz, kiểm hàng cuối với CPU native, atol=rtol=1e-4 và greedy ID. Chunk được giới hạn theo chiều dài prompt. Sai khác tích lũy phải khoanh vùng theo layer trước khi kết luận. Không dùng một ID để nghiệm thu T22.
 
 ### CLI nhận ID
 

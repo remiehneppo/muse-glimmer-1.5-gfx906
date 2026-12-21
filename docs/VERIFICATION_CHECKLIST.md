@@ -59,6 +59,27 @@ Mã máy từ ROCm 7.14.0-3 sau khi dùng chung công thức K04. Cả năm GEMM
 | D ghép hàng 148 B | 29 | 75 |
 | E hệ số FP32 192 B | 23 | 72 |
 
+<a id="group-host"></a>
+
+## T03, T11–12, T15, T21 · Nhóm 0–3 và cache · 21/12/2026
+
+Kiểm tra sau khi cập nhật attention và bộ chấm fixture ngày 21/12/2026 đạt 14/14 unittest Python với tài sản thật, 3/3 CTest cho từng bản Release và ASan/UBSan, 4/4 CTest trên host cho cả hai thư mục build HIP. Kiểm ISA xác nhận Wave64 cho 14 kernel engine, 6 kernel probe và 21 kernel test. Chưa chạy kernel trên MI50.
+
+[Thí nghiệm CPU](BUILD.md) chạy cả chuỗi 0–3 bằng NumPy, tám ID như phép đo block 0. Dùng các vùng thật theo offset CSV, ghim [SHA256 từng vùng](../tests/block0.py) từ bản tải dở và HTTP Range của revision đã chọn. Mỗi đường chạy truyền residual của chính nó sang block tiếp. Sai số L2 tương đối của residual được tính trên 8 × 6656 phần tử sau mỗi block.
+
+| Block | W4A8 P1 so với dequant P1 | W4A8 QG so với W4A8 P1 | W4A8 Q so với W4A8 P1 |
+|---|---:|---:|---:|
+| 0 local | 0,40885% | 0% | 0,47903% |
+| 1 local | 0,39242% | 0% | 0,44574% |
+| 2 local | 0,49031% | 0% | 0,59495% |
+| 3 global | 0,51782% | 0,16083% | 0,60692% |
+
+Cosine ở block 3 tương ứng 0,999986642, 0,999998707 và 0,999981582. QG chỉ thay KV ở block global nên ba hàng đầu khớp P1. Giữ P1 mặc định. Chưa thể suy chất lượng ở context dài hoặc sau 52 block từ mẫu này.
+
+[Giới hạn đọc KV](../src/attention.hpp) dùng chung cho test host và kernel. Kiểm mọi query đến vị trí 8192 với chunk 1, 5, 64, 511, 512 và C nhỏ hơn W. Đối chiếu với vị trí tuyệt đối sau ghi cả chunk. Kiểm phân đoạn global đến vị trí 1.048.575. Scratch partial cho C=8192 giảm từ 8.519.680 xuống 66.560 byte theo công thức 32 × ceil(C/2048) × 520. Chưa đo peak VRAM hoặc tốc độ trên GPU.
+
+[Chấm fixture](../tools/score.py) đã kiểm trên logits tổng hợp, gồm nhãn ở biên hai shard, tie top-5, lỗi NLL và chuỗi ID khác nhau. Không tính hàng cuối thiếu nhãn. Chưa có số đo PPL của Muse.
+
 Còn thiếu xác minh toàn GGUF và hai lượt fixture T03, kiểm từng lớp trên card, xác nhận prefix khi nối lượt, autotuning và dữ liệu holdout. Cần ghi log theo [benchmark](BENCHMARK.md) trước khi chốt lựa chọn.
 
 ## Đường chính

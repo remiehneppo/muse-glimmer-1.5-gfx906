@@ -2,6 +2,8 @@
 
 ACTIVE · Chính · Phụ thuộc [T10](T10-qkvg.md)
 
+[Tiến độ ngoại tuyến ngày 21/12/2026](../VERIFICATION_CHECKLIST.md#group-host) · Chưa nghiệm thu toàn ticket.
+
 ## Thực hiện
 
 Dùng chung phép tích lũy FP32 với K11. Ghi trước chunk, đọc tối đa hai dải theo R, chỉ xét 2048 key hợp lệ gần nhất mỗi query. Mốc đầu FP16 trực tiếp không chia đoạn. Đo thêm g=2,S=4 và g=4,S=8 khi đã có merge, tính cả chi phí merge.

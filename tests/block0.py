@@ -14,6 +14,8 @@ from tools.reference import IDS, block, dequant, group_dot, rms, unpack
 HASHES = [
     "9bbaab2d65c9cc1e86453e2b16736cf51604cd48dea11fea05e2498428f1e3f6",
     "6fd81c108d6879f61c50fce58f9887dce29fc52bc6126334fed9fbafdae703b4",
+    "31e96380feba95b079de73bd5c58230ad103027b8fddff713f39aaf07fb858b6",
+    "74bd0a332d675d297fdff52195e285eaea70cb7be382745bb41673b6deab91d4",
 ]
 
 
@@ -53,13 +55,13 @@ def folding_error(weights, act):
     return failed, worst
 
 
-def experiment(weights, layers, fold):
+def experiment(weights, layers, fold, kv):
     outputs = []
-    for native in (False, True):
+    for native, mode in [(kv != "P1", "P1"), (True, kv)]:
         save = {}
         x = rms(dequant(weights["token_embd"][IDS]))
         for i in range(layers):
-            block(weights, i, x, native, save)
+            block(weights, i, x, native, save, mode)
         outputs.append(save)
     for i in range(layers):
         prefix = f"blk.{i}."
@@ -87,9 +89,22 @@ def main():
     parser.add_argument("gguf", type=Path)
     parser.add_argument("--layers", type=int, default=1, choices=range(1, len(HASHES) + 1))
     parser.add_argument("--fold", action="store_true")
+    parser.add_argument(
+        "--kv",
+        choices=["P1", "QG", "Q"],
+        default="P1",
+        help="QG/Q compare native cache to P1, otherwise compare W4A8 to dequant",
+    )
     args = parser.parse_args()
+    if args.fold and args.kv != "P1":
+        parser.error("coefficient comparison requires P1")
+    print(
+        "baseline=dequant-P1 candidate=W4A8-P1"
+        if args.kv == "P1"
+        else f"baseline=W4A8-P1 candidate=W4A8-{args.kv}"
+    )
     with args.gguf.open("rb") as f:
-        experiment(load_layers(f, args.layers), args.layers, args.fold)
+        experiment(load_layers(f, args.layers), args.layers, args.fold, args.kv)
 
 
 if __name__ == "__main__":
