@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "trace.hpp"
 #include <charconv>
 #include <chrono>
 #include <iostream>
@@ -44,9 +45,9 @@ static void benchmark(Engine &model, std::span<const int> ids) {
 int main(int argc, char **argv) try {
     if (argc < 3 || argc > 6)
         throw std::invalid_argument(
-            "usage: muse MODEL TOKENS|bench|logits [CAPACITY [CHUNK [P1|QG|Q]]] < prompt.ids");
+            "usage: muse MODEL TOKENS|bench|logits|trace [CAPACITY [CHUNK [P1|QG|Q]]] < prompt.ids");
     std::string_view action = argv[2];
-    bool bench = action == "bench", dump = action == "logits";
+    bool bench = action == "bench", trace = action == "trace", dump = trace || action == "logits";
     int limit = bench || dump ? 0 : number(action);
     int capacity = argc >= 4 ? number(argv[3]) : 8192;
     int chunk = argc >= 5 ? number(argv[4]) : std::min(512, capacity);
@@ -68,7 +69,15 @@ int main(int argc, char **argv) try {
     }
     if (dump) {
         std::vector<float> logits(vocab);
-        int id = model.forward(prompt, logits);
+        if (trace && model.plan().chunk != chunk)
+            throw std::runtime_error("trace requires the requested chunk size");
+        int id = model.forward(prompt, logits, nullptr, trace ? &std::cout : nullptr);
+        if (trace) {
+            int pos = int(prompt.size()) - 1;
+            write_record(std::cout, "logits", pos, 1, std::as_bytes(std::span(logits)));
+            write_record(std::cout, "greedy", pos, 1, std::as_bytes(std::span(&id, 1)));
+            return std::cout.flush() ? 0 : 1;
+        }
         std::cerr << "greedy=" << id << '\n';
         std::cout.write(reinterpret_cast<const char *>(logits.data()), vocab * sizeof(float));
         return std::cout ? 0 : 1;

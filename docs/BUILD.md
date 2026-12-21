@@ -37,12 +37,12 @@ uv venv --python 3.12
 uv pip install -r requirements.txt
 python -m tools.assets .local/assets
 export MUSE_ASSETS=.local/assets OPENBLAS_NUM_THREADS=1 HF_HUB_OFFLINE=1
-python -m unittest discover -v
+MUSE_TRACE_TEST=build/trace-test python -m unittest discover -v
 build/host-test "$MUSE_ASSETS/ffn.bin"
 python -m tools.chat "$MUSE_ASSETS" 'Xin chào!' --date 2026-12-21
 ~~~
 
-[tools/assets.py](../tools/assets.py) tải tokenizer và chỉ các vùng K/V, embedding, FFN cần kiểm. Nếu có model, thêm --model với đường dẫn để trích các vùng tại chỗ. Kiểm SHA256 trước khi lưu. Không ghi đè file có hash sai. Không đặt MUSE_ASSETS thì unittest bỏ qua ba bài cần dữ liệu thật. Thông báo Transformers thiếu torch khi render là bình thường.
+[tools/assets.py](../tools/assets.py) tải tokenizer và chỉ các vùng K/V, embedding, FFN cần kiểm. Nếu có model, thêm --model với đường dẫn để trích các vùng tại chỗ. Kiểm SHA256 trước khi lưu. Không ghi đè file có hash sai. Không đặt MUSE_ASSETS thì unittest bỏ qua ba bài cần dữ liệu thật. Không đặt MUSE_TRACE_TEST thì bỏ qua bài kiểm tra giao tiếp C++ và Python. Thông báo Transformers thiếu torch khi render là bình thường.
 
 ### Thí nghiệm riêng trên các block đầu
 
@@ -54,7 +54,7 @@ OPENBLAS_NUM_THREADS=1 python -m tests.block0 .local/assets/muse.gguf.part
 OPENBLAS_NUM_THREADS=1 python -m tests.block0 .local/assets/muse.gguf.part --layers 2 --fold
 # Dùng GGUF hoàn chỉnh hoặc bản thí nghiệm có đủ bốn vùng đã ghim
 for kv in P1 QG Q; do
-    OPENBLAS_NUM_THREADS=1 python -m tests.block0 .local/assets/muse.gguf --layers 4 --kv "$kv"
+    OPENBLAS_NUM_THREADS=1 python -m tests.block0 .local/assets/muse.gguf --layers 4 --kv "$kv" --trace-test build/trace-test
 done
 ~~~
 
@@ -127,6 +127,22 @@ Dừng và điều tra nếu bất kỳ phép kiểm nào lỗi. Probe chạy c�
 
 [So logits](../tools/compare.py) đọc chế độ KV từ blocks.npz, kiểm hàng cuối với CPU native, atol=rtol=1e-4 và greedy ID. Chunk được giới hạn theo chiều dài prompt. Sai khác tích lũy phải khoanh vùng theo layer trước khi kết luận. Không dùng một ID để nghiệm thu T22.
 
+<a id="layer-trace"></a>
+
+### Đối chiếu từng block trên MI50
+
+~~~sh
+python -m tools.compare "$model" .local/native --chunk 1 --trace
+python -m tools.compare "$model" .local/native --chunk 5 --trace
+python -m tools.compare "$model" .local/native --chunk 512 --trace
+~~~
+
+[Chế độ trace](../tools/trace.py) dành cho fixture native ngắn. Dùng .local/qg hoặc .local/q để kiểm cùng định dạng cache với CPU. Với tám ID, chunk yêu cầu 512 được giới hạn thành 8. Nếu runtime phải giảm thêm chunk khi cấp phát, trace dừng và báo lỗi. Mỗi chunk xuất các block 0–3, 48 và 51 theo thứ tự chạy. Q sau chuẩn bị, K/V đọc lại từ cache, b sau RMS trước FFN, z sau SwiGLU, x sau residual. Kết thúc bằng logits cuối và ID greedy do GPU chọn.
+
+[Định dạng](../src/trace.hpp) gồm tên tensor, vị trí token đầu từ 0, số hàng và số byte dưới dạng ASCII cách nhau một dấu cách, xuống dòng LF rồi đến đúng số byte little-endian. Giá trị float32, ID int32. Sau b và z có thêm bản ghi A8 mỗi nhóm 36 byte gồm dx FP16, tổng INT16 và 32 mã INT8. Công cụ kiểm theo thứ tự, báo vị trí sai đầu tiên trong tensor. Dòng K03 so với phép lượng tử lại chính đầu vào GPU, dòng fixture so với chuẩn CPU. Khi lỗi chỉ ở fixture cần kiểm đầu vào nằm sát biên làm tròn. Kiểm tra cuối đối chiếu cả ID greedy trên thiết bị với argmax logits và CPU.
+
+Trace đồng bộ stream và sao chép về host ở từng mốc. Không đo tốc độ bằng đường này. [Kiểm tra ngoại tuyến](VERIFICATION_CHECKLIST.md#trace-host) dùng trace-test thay cho GPU để kiểm định dạng và làm tròn.
+
 ### CLI nhận ID
 
 ~~~sh
@@ -136,6 +152,6 @@ python -c 'print(*([200000]+[13]*639))' > .local/bench.ids
 build-hip/muse "$model" bench 8192 512 P1 < .local/bench.ids
 ~~~
 
-Sau đường dẫn model là giới hạn ID sinh, logits hoặc bench. Ba tham số tùy chọn lần lượt là capacity, chunk và P1/QG/Q. Mặc định 8192, min(512,capacity), P1. Dùng chunk 1 khi đối chiếu M=1. Trong [API C++](../src/engine.hpp), forward nhận phần nối mới, prefill nhận toàn lịch sử đã render. Nếu trùng hoàn toàn, prefill trả lại ID greedy đã lưu. Nếu lịch sử đã commit thay đổi, prefill reset và chạy lại từ đầu. Gọi reset khi đổi cấu hình render hoặc khi lượt chạy hỏng. CLI hiện xử lý một yêu cầu mỗi tiến trình. Log ghi stderr. Stdout chứa ID, một hàng 202048 float32 little-endian hoặc JSON Lines tùy chế độ. EOS/EOT mới sinh được tính vào ngân sách. Frontend bỏ ID dừng khi hiển thị.
+Sau đường dẫn model là giới hạn ID sinh, logits, trace hoặc bench. Ba tham số tùy chọn lần lượt là capacity, chunk và P1/QG/Q. Mặc định 8192, min(512,capacity), P1. Dùng chunk 1 khi đối chiếu M=1. Trong [API C++](../src/engine.hpp), forward nhận phần nối mới, prefill nhận toàn lịch sử đã render. Nếu trùng hoàn toàn, prefill trả lại ID greedy đã lưu. Nếu lịch sử đã commit thay đổi, prefill reset và chạy lại từ đầu. Gọi reset khi đổi cấu hình render hoặc khi lượt chạy hỏng. CLI hiện xử lý một yêu cầu mỗi tiến trình. Log ghi stderr. Stdout chứa ID, một hàng 202048 float32 little-endian, các bản ghi trace hoặc JSON Lines tùy chế độ. EOS/EOT mới sinh được tính vào ngân sách. Frontend bỏ ID dừng khi hiển thị.
 
 Bench lấy 128 ID cuối làm đầu vào decode cố định, phần trước làm prompt. Ví dụ trên đo pp512 và tg128@512. Mỗi mẫu reset KV. Hai lượt khởi động rồi năm mẫu. Thời gian pp trên device bắt đầu sau upload ID và kết thúc khi có logits đã softcap. TTFT tính từ ID trên host đến ID trả về. tg128 báo tổng thời gian event sau upload từng ID tới khi trả kết quả và wall time toàn vòng. Cần ghi thêm telemetry, manifest, cặp đối chứng và chất lượng theo [benchmark](BENCHMARK.md) để kết luận.

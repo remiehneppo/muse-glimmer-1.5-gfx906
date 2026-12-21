@@ -2,7 +2,12 @@
 
 Cập nhật trang này cùng mỗi mốc code. Ghi ngày, ticket, phạm vi thực sự đã chạy, bằng chứng tái lập, phần còn thiếu và bước kế tiếp. Tra lịch sử bằng `git log --oneline -- docs/PROGRESS.md`. Trạng thái nghiệm thu nằm trong [bảng ticket](tickets/README.md) và [checklist](VERIFICATION_CHECKLIST.md).
 
-## 21/12/2026 · T16 · Sau d5c8c41
+## 21/12/2026 · T03, T05, T15, T17–18 · Sau 32289f9
+
+- [Đối chiếu từng block](VERIFICATION_CHECKLIST.md#trace-host) đã qua 9 phép thử trên CPU. C++ tính lại mã, scale và tổng nhóm của activation FFN từ bốn block đầu. Tách lỗi K03 khỏi sai lệch tích lũy từ đầu vào.
+- Đã cross-compile đường đọc lại cache và ghi trace cho block 0–3, 48, 51. Chờ GGUF đầy đủ, SHA256, fixture T03 và MI50. Khi có card, kiểm T00/T02 rồi dùng [lệnh trace](BUILD.md#layer-trace) sau các kiểm thử kernel.
+
+## 21/12/2026 · T16 · 32289f9
 
 - [Dự toán VRAM và kiểm tra thiếu bộ nhớ](VERIFICATION_CHECKLIST.md#arena-host) dùng chung layout với HIP. Đã kiểm biên cấp phát trên CPU và cross-compile. Giảm 27.095.552 byte scratch ở C=8192, U=512.
 - Chờ đo upload, RSS, peak VRAM và xác nhận kết quả sau khi dùng chung scratch trên MI50.

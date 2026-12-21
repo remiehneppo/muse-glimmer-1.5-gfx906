@@ -32,6 +32,8 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+  add_executable(trace-test tests/trace.cpp)
+  target_link_libraries(trace-test PRIVATE muse_model)
   add_executable(host-test tests/host.cpp)
   target_link_libraries(host-test PRIVATE muse_model)
   target_compile_options(host-test PRIVATE -UNDEBUG -Wall -Wextra)

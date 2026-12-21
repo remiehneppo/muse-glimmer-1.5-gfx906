@@ -2,6 +2,8 @@
 
 ACTIVE · Chính · Phụ thuộc [T07](T07-gemv.md), [T09](T09-norm.md)
 
+[Kiểm tra trace và K03 trên host](../VERIFICATION_CHECKLIST.md#trace-host) · Chưa chạy trên GPU.
+
 ## Thực hiện
 
 RMS cuối, GEMV 6656 → 202048, scale rồi tanh. Reduce argmax theo wave rồi toàn GPU, ưu tiên ID nhỏ khi hòa. Bản đầu chỉ sinh greedy. Cho phép lấy logits để kiểm thử.

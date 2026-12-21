@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import io
 from pathlib import Path
 
 import numpy as np
@@ -55,7 +56,7 @@ def folding_error(weights, act):
     return failed, worst
 
 
-def experiment(weights, layers, fold, kv):
+def experiment(weights, layers, fold, kv, trace_test):
     outputs = []
     for native, mode in [(kv != "P1", "P1"), (True, kv)]:
         save = {}
@@ -63,6 +64,18 @@ def experiment(weights, layers, fold, kv):
         for i in range(layers):
             block(weights, i, x, native, save, mode)
         outputs.append(save)
+    if trace_test:
+        from tests.test_trace import replay
+        from tools.trace import check_layer
+
+        for chunk in (1, 5, len(IDS)):
+            stream = io.BytesIO(replay(trace_test, outputs[1], len(IDS), range(layers), chunk))
+            for start in range(0, len(IDS), chunk):
+                for i in range(layers):
+                    check_layer(stream, outputs[1], i, start, min(chunk, len(IDS) - start))
+            if stream.read(1):
+                raise ValueError("extra records")
+            print(f"CPU K03 and trace replay passed for chunk={chunk}")
     for i in range(layers):
         prefix = f"blk.{i}."
         for role in ("q", "k", "v", "b", "z", "x"):
@@ -71,11 +84,16 @@ def experiment(weights, layers, fold, kv):
             cosine = a @ b / (np.linalg.norm(a) * np.linalg.norm(b))
             if not np.isfinite([distance, cosine]).all():
                 raise ValueError("invalid block output")
-            print(f"{prefix}{role} relative_l2={distance:.9f} cosine={cosine:.9f}", flush=True)
+            print(
+                f"{prefix}{role} relative_l2={distance:.9f} cosine={cosine:.9f}",
+                flush=True,
+            )
         if fold:
             for role in ("ffn_gate", "ffn_up", "ffn_down"):
                 source = "z" if role == "ffn_down" else "b"
-                act = tuple(outputs[1][prefix + source + "." + key] for key in ("codes", "dx", "sum"))
+                act = tuple(
+                    outputs[1][prefix + source + "." + key] for key in ("codes", "dx", "sum")
+                )
                 w = weights[prefix + role]
                 failed, worst = folding_error(w, act)
                 print(
@@ -88,6 +106,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("gguf", type=Path)
     parser.add_argument("--layers", type=int, default=1, choices=range(1, len(HASHES) + 1))
+    parser.add_argument("--trace-test", type=Path, help="C++ CPU trace-test executable")
     parser.add_argument("--fold", action="store_true")
     parser.add_argument(
         "--kv",
@@ -104,7 +123,13 @@ def main():
         else f"baseline=W4A8-P1 candidate=W4A8-{args.kv}"
     )
     with args.gguf.open("rb") as f:
-        experiment(load_layers(f, args.layers), args.layers, args.fold, args.kv)
+        experiment(
+            load_layers(f, args.layers),
+            args.layers,
+            args.fold,
+            args.kv,
+            args.trace_test,
+        )
 
 
 if __name__ == "__main__":

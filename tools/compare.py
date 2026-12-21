@@ -2,12 +2,14 @@
 
 import argparse
 import subprocess
+import tempfile
 from pathlib import Path
 
 import numpy as np
 
 from .index import SHA
 from .reference import SHARD_ROWS
+from .trace import read_trace
 
 
 def compare(reference, observed):
@@ -40,6 +42,9 @@ def main():
     parser.add_argument("fixture", type=Path)
     parser.add_argument("--engine", default="build-hip/muse")
     parser.add_argument("--chunk", type=int, default=1)
+    parser.add_argument(
+        "--trace", action="store_true", help="check layer tensors and device greedy"
+    )
     args = parser.parse_args()
     with np.load(args.fixture / "blocks.npz") as fixture:
         if not fixture["native"] or fixture["sha"] != SHA:
@@ -48,16 +53,49 @@ def main():
         if kv not in ("P1", "QG", "Q"):
             parser.error("unknown fixture KV mode")
         ids = fixture["ids"]
+        if (
+            ids.ndim != 1
+            or not 1 <= len(ids) <= 1048576
+            or ids.dtype.kind not in "iu"
+            or np.any((ids < 0) | (ids >= 202048))
+        ):
+            parser.error("bad fixture IDs")
     with np.load(args.fixture / f"head-{(len(ids) - 1) // SHARD_ROWS}.npz") as head:
-        ref = head["logits"][-1]
+        logits = head["logits"]
+        if logits.shape != ((len(ids) - 1) % SHARD_ROWS + 1, 202048):
+            parser.error("wrong shape for final logits shard")
+        ref = logits[-1]
     chunk = min(len(ids), args.chunk)
-    run = subprocess.run(
-        [args.engine, args.model, "logits", str(len(ids)), str(chunk), kv],
-        input=" ".join(map(str, ids)).encode(),
-        stdout=subprocess.PIPE,
-        check=True,
-    )
-    compare(ref, np.frombuffer(run.stdout, dtype="<f4"))
+    if not 1 <= chunk <= 512:
+        parser.error("invalid chunk")
+    cmd = [
+        args.engine,
+        args.model,
+        "trace" if args.trace else "logits",
+        str(len(ids)),
+        str(chunk),
+        kv,
+    ]
+    prompt = " ".join(map(str, ids)).encode()
+    if args.trace:
+        with (
+            tempfile.TemporaryFile() as source,
+            np.load(args.fixture / "blocks.npz") as fixture,
+        ):
+            source.write(prompt)
+            source.seek(0)
+            with subprocess.Popen(cmd, stdin=source, stdout=subprocess.PIPE) as proc:
+                try:
+                    observed = read_trace(proc.stdout, fixture, chunk)
+                except BaseException:
+                    proc.kill()
+                    raise
+                if proc.wait():
+                    raise subprocess.CalledProcessError(proc.returncode, cmd)
+    else:
+        run = subprocess.run(cmd, input=prompt, stdout=subprocess.PIPE, check=True)
+        observed = np.frombuffer(run.stdout, dtype="<f4")
+    compare(ref, observed)
 
 
 if __name__ == "__main__":

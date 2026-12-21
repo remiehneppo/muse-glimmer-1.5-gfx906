@@ -1,5 +1,6 @@
 #pragma once
 #include "model.hpp"
+#include <iosfwd>
 #include <vector>
 
 namespace muse {
@@ -21,7 +22,8 @@ class Engine {
     ~Engine();
     // The prompt contains the entire rendered history for this session.
     int prefill(std::span<const int> prompt);
-    int forward(std::span<const int> ids, std::span<float> logits = {}, Timing *timing = nullptr);
+    int forward(std::span<const int> ids, std::span<float> logits = {}, Timing *timing = nullptr,
+                std::ostream *trace = nullptr);
     void reset();
     int position() const;
     Plan plan() const;

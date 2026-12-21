@@ -4,6 +4,8 @@ ACTIVE · Chính · Phụ thuộc [T13](T13-gate.md), [T14](T14-ffn.md), [T16](T
 
 [Tiến độ ngoại tuyến ngày 21/12/2026](../VERIFICATION_CHECKLIST.md#group-host) · Chưa nghiệm thu toàn ticket.
 
+[Kiểm tra trace và K03 trên host](../VERIFICATION_CHECKLIST.md#trace-host) · Chưa chạy trên GPU.
+
 ## Thực hiện
 
 Ghép attention, gate, FFN và hai residual, kiểm local 0, global 3 rồi cả chuỗi 0–3 và block cuối. So từng tensor với T03 trước khi chạy 52 layer.

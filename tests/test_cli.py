@@ -12,6 +12,7 @@ if __name__ == "__main__":
         (["1", "2"], "1 2", "context overflow"),
         (["1", "8", "9"], "1", "chunk"),
         (["1", "8", "1", "other"], "1", "unknown KV"),
+        (["trace"], "", "empty input"),
         (["bench"], "1 " * 128, "invalid input"),
         (["0"], "1", "generation limit"),
     ]:

@@ -59,6 +59,15 @@ Mã máy từ ROCm 7.14.0-3 sau khi dùng chung công thức K04. Cả năm GEMM
 | D ghép hàng 148 B | 29 | 75 |
 | E hệ số FP32 192 B | 23 | 72 |
 
+<a id="trace-host"></a>
+
+## T03, T05, T15, T17–18 · Đối chiếu từng tensor · 21/12/2026
+
+- [Thí nghiệm bốn block](BUILD.md) dùng tám ID, cùng vùng GGUF đã kiểm từng SHA như [mốc trước](#group-host). P1, QG, Q đều qua ba cách chia bản ghi 1, 5+3 và 8. NumPy tính forward một lần cho mỗi đường. Chia bản ghi chỉ kiểm truyền và ghép theo vị trí.
+- [C++ trên CPU](../tests/trace.cpp) tính lại K03 từ b và z bằng std::round và _Float16. Với từng tổ hợp, 8 × 4 × (6656 + 19968) / 32 = 26.624 nhóm khớp NumPy về mã INT8, dx và tổng nguyên. Các tensor float còn lại được truyền nguyên trạng để kiểm thứ tự và kích thước. Chưa có kết quả forward độc lập trên GPU.
+- [Bộ kiểm tra tổng hợp](../tests/test_trace.py) dùng sáu block mẫu, kiểm dữ liệu cắt ngắn, sai header, sai scale, tổng, mã, residual ở chunk cuối, dữ liệu thừa và tie greedy. Đã chạy cả CLI với dữ liệu phát lại qua pipe. 16/16 unittest Python khi đặt hai biến môi trường trong [hướng dẫn build](BUILD.md). CTest đạt 4/4 Release và ASan/UBSan, 5/5 ở hai thư mục build HIP trên host. Kiểm ISA có 15 kernel engine Wave64, gồm một kernel đọc lại cache chỉ khi trace, 6 probe và 21 test.
+- Còn thiếu đối chiếu trên MI50, timing từng block và T03 toàn model. [Cách chạy](BUILD.md#layer-trace).
+
 <a id="arena-host"></a>
 
 ## T16 · Vùng nhớ tạm dùng chung · 21/12/2026

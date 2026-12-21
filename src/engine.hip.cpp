@@ -1,11 +1,20 @@
 #include "engine.hpp"
 #include "graph.hpp"
+#include "trace.hpp"
 #include <array>
 #include <chrono>
 #include <string>
 
 namespace muse {
 namespace {
+// Only used in trace mode. Read the actual cache before the next chunk can wrap it.
+__global__ void inspect_cache(KV kv, int pos, float *k, float *v) {
+    int h = blockIdx.x, m = blockIdx.y, i = threadIdx.x;
+    int slot = (pos + m) % kv.slots;
+    int index = (h * kv.slots + slot) * 128 + i;
+    (h < 2 ? k : v)[m * 256 + (h % 2) * 128 + i] = kv.read(index);
+}
+
 struct Layer {
     const float *pre, *post, *pre_ffn, *post_ffn, *qw, *kw;
     const Q4 *q, *k, *v, *gate, *wo, *up, *fg, *down;
@@ -95,7 +104,7 @@ struct Engine::State {
         }
     }
 
-    void run(int pos, int offset, int m, bool head, bool timed) {
+    void run(int pos, int offset, int m, bool head, bool timed, std::ostream *trace) {
         auto s = stream.handle;
         auto &w = ws;
         int *err = w.status + 1;
@@ -116,7 +125,15 @@ struct Engine::State {
                 gemm<<<dim3(n / 64, (m + 63) / 64), 256, 0, s>>>(a, w.a, y, m, n, k / 256);
             HIP(hipGetLastError());
         };
+        std::vector<std::byte> buffer;
         for (int i = 0; i < layers; ++i) {
+            const bool capture = trace && (i < 4 || i == 48 || i == 51);
+            auto emit = [&]<class T>(const char *name, const T *ptr, int width) {
+                buffer.resize(size_t(m) * width * sizeof(T));
+                HIP(hipMemcpyAsync(buffer.data(), ptr, buffer.size(), hipMemcpyDeviceToHost, s));
+                HIP(hipStreamSynchronize(s));
+                write_record(*trace, "blk." + std::to_string(i) + "." + name, pos, m, buffer);
+            };
             auto &b = layer[i];
             bool local = !Plan::global(i);
             norm<<<m, 256, 0, s>>>(w.x, b.pre, nullptr, w.u);
@@ -130,6 +147,13 @@ struct Engine::State {
             HIP(hipGetLastError());
             append<<<dim3(4, m), 128, 0, s>>>(b.kv, pos, w.k, w.v, err);
             HIP(hipGetLastError());
+            if (capture) {
+                inspect_cache<<<dim3(4, m), 128, 0, s>>>(b.kv, pos, w.k, w.v);
+                HIP(hipGetLastError());
+                emit("q", w.q, 4096);
+                emit("k", w.k, 256);
+                emit("v", w.v, 256);
+            }
             int splits = (m == 1 && !local) ? decode_splits(pos) : 1;
             attention<<<dim3(32, m, splits), 64, 0, s>>>(w.q, b.kv, pos, local, w.partial, w.att);
             HIP(hipGetLastError());
@@ -145,14 +169,24 @@ struct Engine::State {
             norm<<<m, 256, 0, s>>>(w.x, b.pre_ffn, nullptr, w.u);
             HIP(hipGetLastError());
             quant(w.u, m * hidden);
+            if (capture) {
+                emit("b", w.u, hidden);
+                emit("b.a8", w.a, hidden / 32);
+            }
             project(b.fg, w.gate, hidden, ffn);
             project(b.up, w.up, hidden, ffn);
             gated<<<m * ffn / 256, 256, 0, s>>>(w.up, w.gate, true);
             HIP(hipGetLastError());
             quant(w.up, m * ffn);
+            if (capture) {
+                emit("z", w.up, ffn);
+                emit("z.a8", w.a, ffn / 32);
+            }
             project(b.down, w.u, ffn, hidden);
             norm<<<m, 256, 0, s>>>(w.u, b.post_ffn, w.x, w.x);
             HIP(hipGetLastError());
+            if (capture)
+                emit("x", w.x, hidden);
         }
         if (head) {
             norm<<<1, 256, 0, s>>>(w.x + (m - 1) * hidden, final_norm, nullptr, w.u);
@@ -204,7 +238,10 @@ int Engine::prefill(std::span<const int> prompt) {
     return suffix.empty() ? state->last : forward(suffix);
 }
 
-int Engine::forward(std::span<const int> ids, std::span<float> logits, Timing *timing) {
+int Engine::forward(std::span<const int> ids, std::span<float> logits, Timing *timing,
+                    std::ostream *trace) {
+    if (timing && trace)
+        throw std::invalid_argument("timing and trace are mutually exclusive");
     auto &t = *state;
     if (!t.valid)
         throw std::runtime_error("invalid context, reset required");
@@ -221,7 +258,8 @@ int Engine::forward(std::span<const int> ids, std::span<float> logits, Timing *t
             HIP(hipEventRecord(t.begin.handle, s));
         for (int offset = 0; offset < int(ids.size());) {
             int m = std::min(int(ids.size()) - offset, t.plan.chunk);
-            t.run(position() + offset, offset, m, offset + m == int(ids.size()), timing != nullptr);
+            t.run(position() + offset, offset, m, offset + m == int(ids.size()), timing != nullptr,
+                  trace);
             offset += m;
         }
         HIP(hipMemcpyAsync(status, t.ws.status, sizeof(status), hipMemcpyDeviceToHost, s));
