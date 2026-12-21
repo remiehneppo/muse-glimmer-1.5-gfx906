@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "layouts.hpp"
 #include "model.hpp"
 #include "quant.hpp"
 #include <cassert>
@@ -58,23 +59,100 @@ void check_generation() {
     });
 }
 
+template <class Layout, bool Paired = false>
+void check_layout(const std::vector<Q4> &source, int blocks, const std::vector<A8> &x) {
+    size_t count = source.size();
+    std::vector<uint8_t> storage(count * Layout::bytes);
+    auto w = Layout::view(storage.data(), count);
+    assert(uintptr_t(storage.data()) % 16 == 0);
+    for (size_t i = 0; i < count; ++i) {
+        size_t idx = Paired ? paired_index(i / blocks, blocks, i % blocks) : i;
+        assert(idx < count);
+        w.put(idx, source[i]);
+    }
+    for (size_t i = 0; i < count; ++i) {
+        size_t idx = Paired ? (i / (2 * blocks)) * 2 * blocks + 2 * (i % blocks) + (i / blocks) % 2 : i;
+        const auto &original = source[i];
+        if constexpr (requires { w.unpack(idx); }) {
+            auto restored = w.unpack(idx);
+            assert(!memcmp(&restored, &original, sizeof(Q4)));
+        }
+        for (int g = 0; g < 8; ++g) {
+            const auto &a = x[8 * (i % blocks) + g];
+            auto v = group(w, idx, g);
+            auto f = factors(original, g);
+            float alpha = float(original.d) * f.scale, beta = float(original.dmin) * f.min;
+            if constexpr (Layout::bytes == 160) {
+                alpha = float(_Float16(alpha));
+                beta = float(_Float16(beta));
+            }
+            assert(v.alpha == alpha && v.beta == beta);
+            int dot = 0, ref = 0;
+            for (int j = 0; j < 32; ++j) {
+                int offset = (g / 2) * 32 + j;
+                int shift = 4 * (g % 2);
+                dot += ((v.codes[offset] >> shift) & 15) * a.codes[j];
+                ref += ((original.codes[offset] >> shift) & 15) * a.codes[j];
+            }
+            assert(dot == ref);
+            float dx = float(a.dx);
+            assert(v.apply(a, dot) == alpha * dx * ref - beta * (dx * a.sum));
+        }
+    }
+}
+
+void layouts(const std::vector<Q4> &source, int blocks) {
+    std::mt19937 rng(906);
+    std::vector<A8> x(8 * blocks);
+    for (auto &a : x) {
+        a.dx = _Float16(.125f);
+        for (auto &code : a.codes) {
+            code = int(rng() % 255) - 127;
+            a.sum += code;
+        }
+    }
+    check_layout<Split>(source, blocks, x);
+    check_layout<Packed>(source, blocks, x);
+    check_layout<Packed, true>(source, blocks, x);
+    check_layout<Folded<_Float16>>(source, blocks, x);
+    check_layout<Folded<float>>(source, blocks, x);
+}
+
+void check_folded() {
+    alignas(16) uint8_t buf[160];
+    auto layout = Folded<_Float16>::view(buf, 1);
+    Q4 w{};
+    w.d = _Float16(65504);
+    w.meta[0] = 2;
+    try {
+        layout.put(0, w);
+        assert(false);
+    } catch (const std::overflow_error &) {
+    }
+    std::mt19937 rng(906);
+    for (int k : {4096, 6656, 19968}) {
+        std::vector<Q4> source(4 * k / 256);
+        for (auto &block : source) {
+            block.d = _Float16(.001f);
+            block.dmin = _Float16(.007f);
+            for (auto &byte : block.meta)
+                byte = rng();
+            for (auto &byte : block.codes)
+                byte = rng();
+        }
+        layouts(source, k / 256);
+    }
+    static_assert(sizeof(size_t) >= 8);
+    assert(paired_index(202047, 256, 255) * 128 == size_t(202048) * 256 * 128 - 128);
+}
+
 void real_rows(const char *path) {
     FILE *f = fopen(path, "rb");
     assert(f);
     for (int blocks : {26, 78}) {
         std::vector<Q4> source(2 * blocks);
         assert(fread(source.data(), sizeof(Q4), source.size(), f) == source.size());
-        std::vector<uint8_t> payload(2 * blocks * 128);
-        std::vector<Factors> meta(2 * blocks * 8);
-        std::vector<Scales> scales(2 * blocks);
-        Packed p{payload.data(), meta.data(), scales.data()};
-        for (int b = 0; b < blocks; ++b)
-            for (int r = 0; r < 2; ++r)
-                p.put(2 * b + r, source[r * blocks + b]);
-        for (int i = 0; i < blocks * 2; ++i) {
-            auto w = p.unpack(i);
-            assert(!memcmp(&w, &source[(i % 2) * blocks + i / 2], sizeof(w)));
-        }
+        layouts(source, blocks);
     }
     assert(fgetc(f) == EOF);
     fclose(f);
@@ -84,6 +162,7 @@ int main(int argc, char **argv) {
     if (argc == 2)
         real_rows(argv[1]);
     check_generation();
+    check_folded();
     assert(tensors().size() == 731);
     assert(tensor("output_norm.weight").offset + hidden * 4 == file_bytes);
     reject([] { tensor("blk.52.attn_q.weight"); });
@@ -133,7 +212,7 @@ int main(int argc, char **argv) {
                 dot += a * ((w.codes[32 * (g / 2) + j] >> (4 * (g % 2))) & 15);
                 ref += decode(w, g * 32 + j) * a * float(x.dx);
             }
-            assert(corrected(w.d, w.dmin, factors(w, g), x, dot) == ref);
+            assert(group(&w, 0, g).apply(x, dot) == ref);
         }
     }
 }

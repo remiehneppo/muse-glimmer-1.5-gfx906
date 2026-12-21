@@ -11,7 +11,7 @@ Gắn log đúng cấp kiểm tra. Đối chứng ngoài không phải điều k
 
 <a id="offline"></a>
 
-## Bản thử nghiệm ngoại tuyến · 21/12/2026
+## Bản thử nghiệm ngoại tuyến · 21/12/2026 · b057362
 
 [Quy trình build và test](BUILD.md). Các kết quả dưới đây chỉ áp dụng cho môi trường host, không thay trạng thái nghiệm thu phần cứng.
 
@@ -36,7 +36,30 @@ Gắn log đúng cấp kiểm tra. Đối chứng ngoài không phải điều k
 
 Đây là mẫu chẩn đoán, chưa đánh giá được sai số tích lũy qua 52 block. Khi có đủ GGUF, kiểm lại mẫu và so hai bộ logits cuối trước khi chọn precision.
 
-Còn thiếu xác minh toàn GGUF và hai lượt fixture T03, kiểm từng lớp trên card, so layout tách 144 B và hệ số gộp 160/192 B, xác nhận prefix khi nối lượt, autotuning và dữ liệu holdout. Cần ghi log theo [benchmark](BENCHMARK.md) trước khi chốt lựa chọn.
+<a id="layout-host"></a>
+
+## T08 · Layout FFN trên host · 21/12/2026
+
+[Chạy lại](BUILD.md) với hai block đầu, cùng tám ID và KV FP16. Đầu vào FFN và SwiGLU lấy từ lần chạy W4A8. Giữ nguyên mã, dx, tổng và thứ tự reduction khi thay α và β FP32 bằng hệ số đã làm tròn FP16. Đếm từng phần tử Y vượt 1e−4 + 1e−4·|Y gốc|, trên **toàn bộ hàng** của ba phép chiếu. Tỷ lệ này chỉ đo tác động của layout 160 B.
+
+| Block | Gate trên 159.744 | Up trên 159.744 | Down trên 53.248 | Sai khác tuyệt đối lớn nhất |
+|---|---:|---:|---:|---:|
+| 0 | 75.340 | 119.225 | 24.799 | 0,005813 |
+| 1 | 77.674 | 111.032 | 27.005 | 0,009882 |
+
+**Dừng layout 160 B** theo [tiêu chí T08](BENCHMARK.md#layout-ab). Giữ phép kiểm làm tròn và overflow trên CPU. Các biến thể còn lại vẫn cần MI50 để kiểm Y và đo. C++ kiểm mã, dot INT32, correction, cặp hàng, khôi phục byte 144/148 và hệ số 192 B trên ba K tổng hợp cùng bốn hàng FFN thật. CTest Release và ASan/UBSan qua 3/3, build HIP qua 4/4 kiểm tra host, unittest qua 12/12.
+
+Mã máy từ ROCm 7.14.0-3 sau khi dùng chung công thức K04. Cả năm GEMM dùng 19.456 B LDS, metadata báo 0 byte private. Số thanh ghi chỉ để theo dõi khi đổi kernel.
+
+| Biến thể | VGPR GEMV | VGPR GEMM |
+|---|---:|---:|
+| A gốc 144 B | 21 | 72 |
+| B tách 144 B | 24 | 72 |
+| C tách 148 B | 25 | 73 |
+| D ghép hàng 148 B | 29 | 75 |
+| E hệ số FP32 192 B | 23 | 72 |
+
+Còn thiếu xác minh toàn GGUF và hai lượt fixture T03, kiểm từng lớp trên card, xác nhận prefix khi nối lượt, autotuning và dữ liệu holdout. Cần ghi log theo [benchmark](BENCHMARK.md) trước khi chốt lựa chọn.
 
 ## Đường chính
 

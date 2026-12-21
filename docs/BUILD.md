@@ -32,12 +32,14 @@ python -m tools.chat "$MUSE_ASSETS" 'Xin chào!' --date 2026-12-21
 
 [tools/assets.py](../tools/assets.py) tải tokenizer và chỉ các vùng K/V, embedding, FFN cần kiểm. Nếu có model, thêm --model với đường dẫn để trích các vùng tại chỗ. Kiểm SHA256 trước khi lưu. Không ghi đè file có hash sai. Không đặt MUSE_ASSETS thì unittest bỏ qua ba bài cần dữ liệu thật. Thông báo Transformers thiếu torch khi render là bình thường.
 
-### Thí nghiệm riêng trên block 0
+### Thí nghiệm riêng trên các block đầu
 
 Với file có ít nhất 1.798.370.400 byte đầu của revision đã ghim, chạy lệnh sau để kiểm một block đầy đủ bằng hai đường NumPy.
 
 ~~~sh
 OPENBLAS_NUM_THREADS=1 python -m tests.block0 .local/assets/muse.gguf.part
+# Khi đã có 2.070.681.696 byte đầu
+OPENBLAS_NUM_THREADS=1 python -m tests.block0 .local/assets/muse.gguf.part --layers 2 --fold
 ~~~
 
 [Test block 0](../tests/block0.py) cũng nhận file hoàn chỉnh. SHA256 đoạn đầu được ghi từ lần tải thử, chỉ dùng để tái lập mẫu. Xem [kết quả](VERIFICATION_CHECKLIST.md#offline). Loader và chương trình sinh fixture chính luôn yêu cầu đủ 15.686.273.120 byte cùng SHA256 LFS.
@@ -92,7 +94,7 @@ python -m tools.compare "$model" .local/native --chunk 512
 python -m tools.chat "$MUSE_ASSETS" 'Xin chào!' --model "$model" --tokens 128
 ~~~
 
-Dừng và điều tra nếu bất kỳ phép kiểm nào lỗi. Probe chạy cộng 65537 phần tử, dot có dấu, chuỗi dot, đọc 1 GiB, copy và launch rỗng. [Test HIP](../tests/kernels.hip.cpp) kiểm softcap, tie, mask qua hai vòng ring, merge, KV FP16/Q8 và GEMV/GEMM. Khi truyền model, test thêm hai layout FFN thật block 0 trên cùng mã activation tổng hợp, M=1/16/64/65/512, hai lượt warm-up và năm cặp đổi thứ tự. Đây là thời gian projection, chưa gồm K03, repack hay SwiGLU. Lượt ghép Gate/Up thay đổi cả số launch. Chưa dùng kết quả này để chọn layout mặc định.
+Dừng và điều tra nếu bất kỳ phép kiểm nào lỗi. Probe chạy cộng 65537 phần tử, dot có dấu, chuỗi dot, đọc 1 GiB, copy và launch rỗng. [Test HIP](../tests/kernels.hip.cpp) kiểm softcap, tie, mask qua hai vòng ring, merge, KV FP16/Q8 và GEMV/GEMM. Khi truyền model, test từng layout B/C/D/E FP32 với A trên FFN thật block 0 và cùng mã activation tổng hợp, M=1/16/64/65/512, hai lượt warm-up và năm cặp đổi thứ tự. B và C giữ thứ tự hàng như A. D ghép hàng theo cặp. E FP32 dùng 192 B. [E FP16 dừng ở CPU](VERIFICATION_CHECKLIST.md#layout-host). Mỗi log gồm thời gian pack CPU riêng, byte logic, byte layout và thời gian projection chưa gồm K03, repack hay SwiGLU. Lượt ghép Gate/Up thay đổi cả số launch. Chưa dùng kết quả này để chọn layout mặc định.
 
 [So logits](../tools/compare.py) kiểm hàng cuối với CPU native, atol=rtol=1e-4 và greedy ID. Chunk được giới hạn theo chiều dài prompt. Sai khác tích lũy phải khoanh vùng theo layer trước khi kết luận. Không dùng một ID để nghiệm thu T22.
 

@@ -2,6 +2,8 @@
 
 **Quyết định nghiên cứu.** Thử layout trước khi cố định loader và kernel. Giữ nguyên GGUF UD, mã 4 bit, nhóm lượng tử và thứ tự logic của các hàng. Bắt buộc đo layout gốc và phương án 148 B. Chỉ dùng repack trong sản phẩm nếu có lợi sau khi tính cả prefill, decode và chi phí nạp.
 
+**21/12/2026** — [Kiểm CPU](../VERIFICATION_CHECKLIST.md#layout-host) loại 160 B vì vượt ngưỡng khi làm tròn α, β. Giữ 192 B trong benchmark và 144 B gốc trong engine. Chờ số đo MI50.
+
 ## Bộ nhớ thường trú
 
 Một tensor chỉ có một biểu diễn weight trên GPU cho cả M=1 và M>1. Loader chọn theo vai trò khi tạo lịch, không phân nhánh layout trong vòng dot. Đọc GGUF theo phần có giới hạn. Chuyển trực tiếp vào vùng cuối cùng, giải phóng staging khi xong. Không nhân đôi model để đổi chế độ.

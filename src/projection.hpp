@@ -59,15 +59,16 @@ __device__ inline int dot4(int q, int x, int acc = 0) {
 }
 
 // Each 8-lane subgroup owns one correction. Only lane zero contributes it.
-__global__ void gemv(const Q4 *w, const A8 *x, float *y, int blocks) {
+template <class Weights>
+__global__ void gemv(Weights w, const A8 *x, float *y, int blocks, int start = 0) {
     int row = blockIdx.x, l = threadIdx.x, g = l / 8, t = l % 8;
     float acc = 0;
     for (int b = 0; b < blocks; ++b) {
-        const Q4 &v = w[row * blocks + b];
+        auto v = group(w, (start + row) * blocks + b, g);
         const A8 &a = x[8 * b + g];
         int d = reduce<8>(dot4(nibbles(v.codes, g, t), word(a.codes + 4 * t)));
         if (!t)
-            acc += corrected(v.d, v.dmin, factors(v, g), a, d);
+            acc += v.apply(a, d);
     }
     acc = reduce<64>(acc);
     if (!l)
@@ -76,9 +77,9 @@ __global__ void gemv(const Q4 *w, const A8 *x, float *y, int blocks) {
 
 // 64 tokens by 64 rows, BK=128. Four 32-element groups per tile.
 // All lanes, including those past M, participate in both barriers.
-template <class Weights>
-__global__ __launch_bounds__(256) void gemm(Weights w, const A8 *x, float *y, int m, int n,
-                                            int blocks) {
+template <bool Paired = false, class Weights>
+__global__ __launch_bounds__(256) void gemm(Weights w, const A8 *x, float *y, int m, int n, int blocks,
+                                            int start = 0) {
     __shared__ int weights[64][4][8];
     __shared__ A8 acts[64][4];
     __shared__ float2 coeff[64][4];
@@ -87,23 +88,13 @@ __global__ __launch_bounds__(256) void gemm(Weights w, const A8 *x, float *y, in
     int mi = tid / 16, ni = tid % 16;
     float acc[4][4] = {};
     for (int half = 0; half < 2 * blocks; ++half) {
-        int row = base + r;
-        int group = (half % 2) * 4 + g;
-        const uint8_t *codes;
-        if constexpr (std::is_same_v<Weights, Packed>) {
-            int idx = 2 * ((row / 2) * blocks + half / 2) + row % 2;
-            auto f = w.meta[8 * idx + group];
-            auto scale = w.scales[idx];
-            coeff[r][g] = make_float2(float(scale.d) * f.scale, float(scale.dmin) * f.min);
-            codes = w.data + 128 * idx;
-        } else {
-            const Q4 &v = w[row * blocks + half / 2];
-            auto f = factors(v, group);
-            coeff[r][g] = make_float2(float(v.d) * f.scale, float(v.dmin) * f.min);
-            codes = v.codes;
-        }
+        int row = start + base + r;
+        int j = (half % 2) * 4 + g;
+        size_t idx = Paired ? paired_index(row, blocks, half / 2) : size_t(row) * blocks + half / 2;
+        auto v = group(w, idx, j);
+        coeff[r][g] = make_float2(v.alpha, v.beta);
         for (int i = 0; i < 8; ++i)
-            weights[r][g][i] = nibbles(codes, group, i);
+            weights[r][g][i] = nibbles(v.codes, j, i);
         if (first + r < m)
             acts[r][g] = x[(first + r) * blocks * 8 + half * 4 + g];
         else
@@ -140,14 +131,14 @@ __global__ void paired_gemv(Packed p, const A8 *x, float *y, int blocks) {
     int g = 2 * (lane / 8), t = lane % 8;
     float acc = 0;
     for (int b = 0; b < blocks; ++b) {
-        int idx = 2 * (blockIdx.x * blocks + b) + row;
-        auto scale = p.scales[idx];
+        size_t idx = paired_index(blockIdx.x * 2 + row, blocks, b);
         for (int i = g; i < g + 2; ++i) {
             auto &a = x[8 * b + i];
-            int q = nibbles(p.data + 128 * idx, i, t);
+            auto v = group(p, idx, i);
+            int q = nibbles(v.codes, i, t);
             int d = reduce<8>(dot4(q, word(a.codes + 4 * t)));
             if (!t)
-                acc += corrected(scale.d, scale.dmin, p.meta[8 * idx + i], a, d);
+                acc += v.apply(a, d);
         }
     }
     acc = reduce<32>(acc);

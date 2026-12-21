@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+from tests.block0 import folding_error
 from tools.reference import (
     FREQ,
     attention,
@@ -62,6 +63,22 @@ class Math(unittest.TestCase):
         l = np.concatenate([a for a, _ in batches])[:-1].astype("f8")
         expected = np.log(np.exp(l).sum(1)) - l[np.arange(4), [0, 2, 1, 0]]
         np.testing.assert_allclose(np.concatenate([b for _, b in batches]), expected)
+
+    def test_folded_coefficients(self):
+        # Dot is 127 and dx is 1/127. The FP16 product 63*d is not always exact.
+        raw = np.zeros((257, 1, 144), dtype="u1")
+        raw[..., 4] = 63
+        raw[..., 16] = 1
+        raw[..., :2] = np.array([0.125], "<f2").view("u1")
+        x = np.zeros((1, 256), "f4")
+        x[0, 0] = 1
+        act = quant(x)
+        self.assertEqual(folding_error(raw, act), (0, 0))
+        raw[-1, 0, :2] = np.array([0.1234], "<f2").view("u1")
+        self.assertEqual(folding_error(raw, act)[0], 1)
+        raw[-1, 0, :2] = np.array([65504], "<f2").view("u1")
+        with self.assertRaises(FloatingPointError):
+            folding_error(raw, act)
 
     def test_random(self):
         rng = np.random.default_rng(42)

@@ -2,6 +2,8 @@
 
 ACTIVE · Chính · Phụ thuộc [T06](T06-dot.md)
 
+**21/12/2026** — [Kiểm CPU](../VERIFICATION_CHECKLIST.md#layout-host) loại 160 B vì vượt ngưỡng khi làm tròn α, β. Giữ 192 B trong benchmark và 144 B gốc trong engine. Chờ số đo MI50.
+
 ## Thực hiện
 
 1. Dùng mẫu T03, không phụ thuộc loader T16. Dựng mốc 144 B gốc, 144 B tách vùng và 148 B theo [K06](../KERNEL_SPEC.md). So hàng kề với cặp Gate/Up. Kiểm cả hai chiều K=6656 và 19968, K=4096 cho Wo.

@@ -1,4 +1,6 @@
 #include "graph.hpp"
+#include "layouts.hpp"
+#include <chrono>
 #include <cmath>
 #include <random>
 #include <vector>
@@ -84,7 +86,7 @@ void projection_test(int blocks) {
             if (!(fabsf(got[i] - ref[i]) <= 1e-4f * (1 + fabsf(ref[i]))))
                 throw std::runtime_error(std::string(name) + " mismatch at " + std::to_string(i));
     };
-    gemv<<<rows, 64>>>(w.as<Q4>(), act.as<A8>(), out.as<float>(), blocks);
+    gemv<<<rows, 64>>>(w.as<const Q4>(), act.as<A8>(), out.as<float>(), blocks);
     verify(1, "GEMV");
     paired_gemv<<<rows / 2, 64>>>(device, act.as<A8>(), out.as<float>(), blocks);
     verify(1, "paired GEMV");
@@ -92,7 +94,7 @@ void projection_test(int blocks) {
         dim3 grid(1, (m + 63) / 64);
         gemm<<<grid, 256>>>(w.as<const Q4>(), act.as<A8>(), out.as<float>(), m, rows, blocks);
         verify(m, "GEMM");
-        gemm<<<grid, 256>>>(device, act.as<A8>(), out.as<float>(), m, rows, blocks);
+        gemm<true><<<grid, 256>>>(device, act.as<A8>(), out.as<float>(), m, rows, blocks);
         verify(m, "paired GEMM");
     }
     std::cout << "projection K=" << blocks * 256 << " PASS\n";
@@ -188,7 +190,107 @@ void sample_test() {
         throw std::runtime_error("softcap failed");
 }
 
-// Projection-only A/B. Keep both representations of one layer, never two models.
+// Keep only the baseline and one candidate on device, including during validation.
+template <class Layout, bool Paired = false>
+void compare_layout(const std::vector<Q4> &raw, const Q4 *original, const A8 *x, float *out, bool down,
+                    const char *name) {
+    const int n = down ? hidden : 2 * ffn, blocks = (down ? ffn : hidden) / 256;
+    const size_t bytes = raw.size() * Layout::bytes;
+    std::vector<uint8_t> packed(bytes);
+    auto host = Layout::view(packed.data(), raw.size());
+    auto source = [&](int r) { return !Paired || down ? r : r / 2 + (r % 2) * (n / 2); };
+    auto start = std::chrono::steady_clock::now();
+    for (int r = 0; r < n; ++r)
+        for (int b = 0; b < blocks; ++b) {
+            size_t idx = Paired ? paired_index(r, blocks, b) : size_t(r) * blocks + b;
+            host.put(idx, raw[source(r) * blocks + b]);
+        }
+    std::chrono::duration<double, std::milli> pack_time = std::chrono::steady_clock::now() - start;
+    Buffer storage;
+    upload(storage, packed);
+    auto candidate = Layout::view(storage.as<uint8_t>(), raw.size());
+    const char *shape = down ? "down" : "gate_up";
+    std::cout << "ffn=" << shape << " layout=" << name << " pack_ms=" << pack_time.count()
+              << " payload_bytes=" << raw.size() * sizeof(Q4) << " layout_bytes=" << bytes
+              << " padding=0\n";
+
+    // A, B, C, E use separate Gate and Up launches. Only D changes the mapping.
+    auto run = [&](int m, bool alternate) {
+        if constexpr (Paired) {
+            if (alternate) {
+                if (m == 1)
+                    paired_gemv<<<n / 2, 64>>>(candidate, x, out, blocks);
+                else
+                    gemm<true><<<dim3(n / 64, (m + 63) / 64), 256>>>(candidate, x, out, m, n, blocks);
+                HIP(hipGetLastError());
+                return;
+            }
+        }
+        int rows = down ? n : n / 2;
+        auto separate = [&](auto w) {
+            for (int r = 0; r < n; r += rows) {
+                auto *y = out + r * m;
+                if (m == 1)
+                    gemv<<<rows, 64>>>(w, x, y, blocks, r);
+                else
+                    gemm<<<dim3(rows / 64, (m + 63) / 64), 256>>>(w, x, y, m, rows, blocks, r);
+                HIP(hipGetLastError());
+            }
+        };
+        if (alternate)
+            separate(candidate);
+        else
+            separate(original);
+    };
+    constexpr int sizes[] = {1, 16, 64, 65, 512};
+    for (int m : sizes) {
+        std::vector<float> ref(m * n), got(m * n);
+        for (bool alt : {false, true}) {
+            HIP(hipMemset(out, 0xff, ref.size() * sizeof(float)));
+            run(m, alt);
+            HIP(hipMemcpy((alt ? got : ref).data(), out, ref.size() * sizeof(float),
+                          hipMemcpyDeviceToHost));
+        }
+        float worst = 0;
+        for (int t = 0; t < m; ++t)
+            for (int i = 0; i < n; ++i) {
+                int a = t * n + i;
+                int b = Paired && !down ? (i % 2) * (m * n / 2) + t * (n / 2) + i / 2 : a;
+                float err = fabsf(got[a] - ref[b]);
+                if (!std::isfinite(ref[b]) || !std::isfinite(got[a]))
+                    throw std::runtime_error("nonfinite FFN output");
+                worst = std::max(worst, err);
+                if (err > 1e-4f * (1 + fabsf(ref[b]))) {
+                    std::cout << "layout=" << name << " m=" << m << " index=" << a
+                              << " abs_error=" << err << '\n';
+                    throw std::runtime_error("FFN layout mismatch");
+                }
+            }
+        std::cout << "layout=" << name << " m=" << m << " max_abs=" << worst << '\n';
+    }
+    hipEvent_t begin, end;
+    HIP(hipEventCreate(&begin));
+    HIP(hipEventCreate(&end));
+    for (int m : sizes)
+        for (int rep = -2; rep < 5; ++rep)
+            for (int pass = 0; pass < 2; ++pass) {
+                bool alternate = (rep + pass + 2) % 2;
+                HIP(hipEventRecord(begin));
+                run(m, alternate);
+                HIP(hipEventRecord(end));
+                HIP(hipEventSynchronize(end));
+                float ms;
+                HIP(hipEventElapsedTime(&ms, begin, end));
+                if (rep >= 0)
+                    std::cout << "ffn=" << shape << " m=" << m << " candidate=" << name
+                              << " layout=" << (alternate ? name : "A_raw144") << " pair=" << rep
+                              << " ms=" << ms << " payload_GB_s=" << (raw.size() * 144.0) / (ms * 1e6)
+                              << '\n';
+            }
+    HIP(hipEventDestroy(begin));
+    HIP(hipEventDestroy(end));
+}
+
 void compare_ffn(Model &model, bool down) {
     int k = down ? ffn : hidden;
     int n = down ? hidden : 2 * ffn;
@@ -203,14 +305,6 @@ void compare_ffn(Model &model, bool down) {
             model.read(w.offset, raw.data() + i * count / 2, w.bytes);
         }
     }
-    std::vector<uint8_t> payload(count * 128);
-    std::vector<Factors> meta(count * 8);
-    std::vector<Scales> scales(count);
-    Packed packed{payload.data(), meta.data(), scales.data()};
-    auto row = [=](int i) { return down ? i : i / 2 + (i % 2) * (n / 2); };
-    for (int i = 0; i < n; ++i)
-        for (int b = 0; b < blocks; ++b)
-            packed.put(2 * ((i / 2) * blocks + b) + i % 2, raw[row(i) * blocks + b]);
     std::mt19937 rng(906);
     std::vector<A8> input(512 * k / 32);
     for (auto &a : input) {
@@ -220,69 +314,18 @@ void compare_ffn(Model &model, bool down) {
             a.sum += v;
         }
     }
-    Buffer w, d, p, s, x, out;
+    Buffer w, x, out;
     upload(w, raw);
-    upload(d, payload);
-    upload(p, meta);
-    upload(s, scales);
     upload(x, input);
-    Packed device{d.as<uint8_t>(), p.as<Factors>(), s.as<Scales>()};
     out.allocate(512 * n * sizeof(float));
-    hipEvent_t begin, end;
-    HIP(hipEventCreate(&begin));
-    HIP(hipEventCreate(&end));
-    for (int m : {1, 16, 64, 65, 512}) {
-        auto run = [&](bool paired) {
-            if (paired) {
-                if (m == 1)
-                    paired_gemv<<<n / 2, 64>>>(device, x.as<A8>(), out.as<float>(), blocks);
-                else
-                    gemm<<<dim3(n / 64, (m + 63) / 64), 256>>>(device, x.as<A8>(), out.as<float>(), m,
-                                                               n, blocks);
-            } else {
-                int rows = down ? n : n / 2;
-                for (int r = 0; r < n; r += rows) {
-                    auto *a = w.as<const Q4>() + r * blocks;
-                    auto *y = out.as<float>() + r * m;
-                    if (m == 1)
-                        gemv<<<rows, 64>>>(a, x.as<A8>(), y, blocks);
-                    else
-                        gemm<<<dim3(rows / 64, (m + 63) / 64), 256>>>(a, x.as<A8>(), y, m, rows,
-                                                                      blocks);
-                }
-            }
-            HIP(hipGetLastError());
-        };
-        std::vector<float> ref(m * n), got(m * n);
-        run(false);
-        download(ref, out);
-        run(true);
-        download(got, out);
-        for (int t = 0; t < m; ++t)
-            for (int i = 0; i < n; ++i) {
-                int j = down ? t * n + i : (i % 2) * (m * n / 2) + t * (n / 2) + i / 2;
-                if (!std::isfinite(ref[j]) ||
-                    !(fabsf(got[t * n + i] - ref[j]) <= 1e-4f * (1 + fabsf(ref[j]))))
-                    throw std::runtime_error("FFN layout mismatch at M=" + std::to_string(m) +
-                                             " row=" + std::to_string(i));
-            }
-        for (int rep = -2; rep < 5; ++rep)
-            for (int pass = 0; pass < 2; ++pass) {
-                bool paired = (rep + pass + 2) % 2;
-                HIP(hipEventRecord(begin));
-                run(paired);
-                HIP(hipEventRecord(end));
-                HIP(hipEventSynchronize(end));
-                float ms;
-                HIP(hipEventElapsedTime(&ms, begin, end));
-                if (rep >= 0)
-                    std::cout << "ffn=" << (down ? "down" : "gate_up") << " m=" << m
-                              << " layout=" << (paired ? 148 : 144) << " pair=" << rep << " ms=" << ms
-                              << " payload_GB_s=" << (count * 144.0) / (ms * 1e6) << '\n';
-            }
-    }
-    HIP(hipEventDestroy(begin));
-    HIP(hipEventDestroy(end));
+    auto compare = [&]<class Layout, bool Paired = false>(const char *name) {
+        compare_layout<Layout, Paired>(raw, w.as<const Q4>(), x.as<A8>(), out.as<float>(), down, name);
+    };
+    compare.template operator()<Split>("B_split144");
+    compare.template operator()<Packed>("C_split148");
+    compare.template operator()<Packed, true>("D_paired148");
+    // E_fp16 failed the block 0 host projection tolerance (T08).
+    compare.template operator()<Folded<float>>("E_fp32");
 }
 
 int main(int argc, char **argv) try {

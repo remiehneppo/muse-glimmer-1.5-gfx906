@@ -47,7 +47,10 @@ def quant(x):
 
 
 def dot(rows, act):
-    q, alpha, beta = unpack(rows)
+    return group_dot(*unpack(rows), act)
+
+
+def group_dot(q, alpha, beta, act):
     codes, dx, sums = act
     dx = dx.astype("f4")
     result = np.empty((len(codes), len(q)), dtype="f4")
