@@ -1,6 +1,6 @@
 # T08 — K06 · Layout Wave64 trước GEMV và GEMM
 
-TODO · Chính · Phụ thuộc [T06](T06-dot.md)
+ACTIVE · Chính · Phụ thuộc [T06](T06-dot.md)
 
 ## Thực hiện
 

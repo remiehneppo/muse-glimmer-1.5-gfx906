@@ -1,6 +1,6 @@
 # T18 — CLI text độc lập
 
-TODO · Chính · Phụ thuộc [T15](T15-block.md), [T17](T17-sampling.md)
+ACTIVE · Chính · Phụ thuộc [T15](T15-block.md), [T17](T17-sampling.md)
 
 ## Thực hiện
 

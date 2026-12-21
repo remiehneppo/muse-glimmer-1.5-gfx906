@@ -1,6 +1,6 @@
 # T13 — K12 Attention output
 
-TODO · Chính · Phụ thuộc [T11](T11-local.md), [T12](T12-global.md)
+ACTIVE · Chính · Phụ thuộc [T11](T11-local.md), [T12](T12-global.md)
 
 ## Thực hiện
 

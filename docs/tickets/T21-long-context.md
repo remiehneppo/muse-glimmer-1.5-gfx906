@@ -1,6 +1,6 @@
 # T21 — K19 · KV Q8_0 và FP16
 
-TODO · Chính · Phụ thuộc [T20](T20-prefill.md)
+ACTIVE · Chính · Phụ thuộc [T20](T20-prefill.md)
 
 ## Thực hiện
 

@@ -2,6 +2,16 @@
 
 **Đích nghiệm thu** — Build sạch và sinh text trên MI50 32 GiB với Muse-Glimmer 1.5 UD-Q4_K_XL. Không cần checkout, cài đặt, artifact sinh bởi hay tiến trình llama.cpp/GGML/Furnace. [21 ticket chính và 7 tùy chọn](tickets/README.md). Các mã giữ nguyên để truy vết, thứ tự theo phụ thuộc.
 
+## Triển khai khi chưa có card
+
+Phụ thuộc trong sơ đồ bên dưới điều khiển thứ tự **nghiệm thu**. Có thể viết code, làm mẫu CPU và cross-compile trước khi T00/T02 qua trên card. ACTIVE chỉ ghi nhận đã bắt đầu. Giữ nguyên ô nghiệm thu chưa qua. Xem [cách tái lập](BUILD.md) và [bằng chứng](VERIFICATION_CHECKLIST.md#offline).
+
+- Kiểm host gồm chỉ mục, từ chối file lỗi, số học, repack, tokenizer và lịch 52 block thu nhỏ. Mốc T03 đầy đủ cần hash toàn file, hai bộ fixture thật và dữ liệu đánh giá đã ghim.
+- Kiểm compiler gồm build, link và đọc ISA. Dùng Q4_K gốc trong engine, P1 mặc định, QG/Q và layout 148 B là thử nghiệm. Chưa quyết định tối ưu dựa trên số thanh ghi.
+- Khi có MI50, chạy T00 → T02 trước, kiểm projection và attention riêng, đối chiếu T15/T18 trước khi đánh giá prefill. Chỉ đóng T20a khi đã đo hai đường trên cùng card. T22 vẫn chờ khóa cấu hình.
+
+## Các mốc nghiệm thu
+
 | Gate | Việc bắt buộc | Bằng chứng |
 |---|---|---|
 | G0 · Dữ liệu và GPU | T00, T03 độc lập. T02 sau HIP smoke. | Nhận diện MI50, dot4, băng thông, hash GGUF, token và fixture CPU tự tái tạo. T01 chỉ để đối chiếu ngoài. |

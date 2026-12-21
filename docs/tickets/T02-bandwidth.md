@@ -1,6 +1,6 @@
 # T02 — K01 HBM và ISA
 
-TODO · Chính · Phụ thuộc [T00](T00-environment.md)
+ACTIVE · Chính · Phụ thuộc [T00](T00-environment.md)
 
 ## Thực hiện
 

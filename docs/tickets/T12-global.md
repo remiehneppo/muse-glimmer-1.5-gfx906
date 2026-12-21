@@ -1,6 +1,6 @@
 # T12 — K11 Global GQA
 
-TODO · Chính · Phụ thuộc [T10](T10-qkvg.md)
+ACTIVE · Chính · Phụ thuộc [T10](T10-qkvg.md)
 
 ## Thực hiện
 

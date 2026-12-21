@@ -1,6 +1,6 @@
 # T11 — K10 Local GQA
 
-TODO · Chính · Phụ thuộc [T10](T10-qkvg.md)
+ACTIVE · Chính · Phụ thuộc [T10](T10-qkvg.md)
 
 ## Thực hiện
 

@@ -1,6 +1,6 @@
 # T06 — K04 Dot W4A8
 
-TODO · Chính · Phụ thuộc [T04](T04-q4k.md), [T05](T05-q8.md)
+ACTIVE · Chính · Phụ thuộc [T04](T04-q4k.md), [T05](T05-q8.md)
 
 ## Thực hiện
 

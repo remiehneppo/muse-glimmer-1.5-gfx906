@@ -1,6 +1,6 @@
 # T07 — K05 GEMV Wave64
 
-TODO · Chính · Phụ thuộc [T08](T08-repack.md)
+ACTIVE · Chính · Phụ thuộc [T08](T08-repack.md)
 
 ## Thực hiện
 

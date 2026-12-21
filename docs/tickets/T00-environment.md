@@ -1,6 +1,6 @@
 # T00 — Kiểm kê môi trường
 
-TODO · Chính · Phụ thuộc —
+ACTIVE · Chính · Phụ thuộc —
 
 ## Thực hiện
 

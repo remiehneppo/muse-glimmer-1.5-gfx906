@@ -1,6 +1,6 @@
 # T20 — K17 và K18 · Tối ưu prefill và TTFT
 
-TODO · Chính · Phụ thuộc a sau [T07](T07-gemv.md), b sau a và [T18](T18-cli.md)
+ACTIVE · Chính · Phụ thuộc a sau [T07](T07-gemv.md), b sau a và [T18](T18-cli.md)
 
 ## Thực hiện
 

@@ -1,6 +1,6 @@
 # T16 — Loader cố định và bộ nhớ
 
-TODO · Chính · Phụ thuộc [T00](T00-environment.md), [T03](T03-fixtures.md), [T20a](T20-prefill.md#t20a)
+ACTIVE · Chính · Phụ thuộc [T00](T00-environment.md), [T03](T03-fixtures.md), [T20a](T20-prefill.md#t20a)
 
 ## Thực hiện
 

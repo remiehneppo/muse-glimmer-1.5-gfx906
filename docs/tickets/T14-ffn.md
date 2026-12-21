@@ -1,6 +1,6 @@
 # T14 — K13 và K14 SwiGLU
 
-TODO · Chính · Phụ thuộc [T09](T09-norm.md), [T20a](T20-prefill.md#t20a)
+ACTIVE · Chính · Phụ thuộc [T09](T09-norm.md), [T20a](T20-prefill.md#t20a)
 
 ## Thực hiện
 

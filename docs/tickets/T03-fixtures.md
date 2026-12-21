@@ -1,6 +1,6 @@
 # T03 — Chuẩn CPU độc lập và tokenizer
 
-TODO · Chính · Phụ thuộc —
+ACTIVE · Chính · Phụ thuộc —
 
 ## Thực hiện
 

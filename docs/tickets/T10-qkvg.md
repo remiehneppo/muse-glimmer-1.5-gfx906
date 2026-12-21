@@ -1,6 +1,6 @@
 # T10 — K08 và K09 Chuẩn bị attention
 
-TODO · Chính · Phụ thuộc [T07](T07-gemv.md), [T09](T09-norm.md)
+ACTIVE · Chính · Phụ thuộc [T07](T07-gemv.md), [T09](T09-norm.md)
 
 ## Thực hiện
 

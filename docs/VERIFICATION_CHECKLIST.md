@@ -9,6 +9,35 @@ Gắn log đúng cấp kiểm tra. Đối chứng ngoài không phải điều k
 - [x] [Mẫu CPU](RESEARCH.md) · Hai ma trận K/V block 0, tám ID. Kiểm giải mã, dot INT32 và hiệu chỉnh min. Chưa nghiệm thu W4A8 toàn model.
 - [x] [Layout FFN](RESEARCH.md#layout-ffn) · Mẫu tổng hợp trên CPU, khôi phục 144 B từ 148 B và khớp 53.248 dot nhóm 32. Trên bốn hàng FFN thật, 1.664 nhóm với mã activation tổng hợp khớp cả hiệu chỉnh min ở FP64. Chưa nghiệm thu T08 trên GPU.
 
+<a id="offline"></a>
+
+## Bản thử nghiệm ngoại tuyến · 21/12/2026
+
+[Quy trình build và test](BUILD.md). Các kết quả dưới đây chỉ áp dụng cho môi trường host, không thay trạng thái nghiệm thu phần cứng.
+
+| Mức | Kết quả | Giới hạn |
+|---|---|---|
+| C++ và chỉ mục | GCC 13.3, CMake 3.28.3. CTest qua 3/3 ở Release và ASan/UBSan, 4/4 ở build HIP. CTest kiểm bảng 731 tensor, offset 64 bit, shape, thiếu/thừa, file cắt ngắn, magic, header sai, ring và điều kiện sinh greedy. Bản HIP thêm kiểm đầu vào CLI. | Chưa upload hoặc đo peak. |
+| Dữ liệu thật | SHA khớp ba tài sản tokenizer, ba chuỗi ID, mẫu K/V và FFN. Trên tám ID, sai số K và V block 0 lần lượt 0,17171% và 0,39341%. Repack rồi khôi phục bốn hàng Gate/Up/Down khớp byte. | Chưa có logits của 52 block thật. |
+| NumPy | 11/11 unittest với MUSE_ASSETS. Kiểm tie, scale hỏng, RoPE, GQA, teacher forcing qua biên chunk, đối chiếu logits. Lịch 52 block chạy với cả hai precision trên trọng số tổng hợp thu nhỏ, projection residual bằng zero. | Không đại diện cho chất lượng model. |
+| HIP compiler | Sáu SHA gói AMD 7.14.0-3 khớp. Link libamdhip64.so.7, 14 entry kernel Wave64 của engine trong ELF riêng, dot4 và probe dot2. GEMV gốc 25 VGPR. GEMM 64×64×128 dùng 19456 B LDS, 72 VGPR gốc, 73 VGPR khi repack trong bộ test. Metadata engine báo 0 byte private và 0 spill. | Chưa đo occupancy, GB/s, latency hay throughput. |
+| Runtime | Thiếu /dev/kfd. Probe, test HIP và CLI hợp lệ dừng ở hipSetDevice(0) với lỗi no ROCm-capable device is detected. | Chờ MI50 32 GiB. Không có kernel nào đã dispatch trên card. |
+
+**Thí nghiệm block 0 trên CPU** — NumPy 1.26.4, một luồng OpenBLAS, [tám ID](RESEARCH.md#cpu-w4a8). SHA256 của 1.798.370.400 byte đầu là `9bbaab2d65c9cc1e86453e2b16736cf51604cd48dea11fea05e2498428f1e3f6`. Header cùng hai mẫu K/V và FFN trích lại khớp hash trước đó. Đối chiếu W4A8 với activation FP32, giữ KV FP16 trên cả hai đường. Tính trên toàn bộ phần tử của tám hàng. K/V trong bảng sau đã qua bước chuẩn bị cache nên khác phép đo projection phía trên.
+
+| Vị trí | Sai số L2 tương đối | Cosine |
+|---|---:|---:|
+| Q sau RoPE | 0,32561% | 0,999994699 |
+| K sau RoPE và ép half | 0,26142% | 0,999996583 |
+| V sau ép half | 0,39499% | 0,999992199 |
+| Đầu vào FFN sau RMS | 0,53334% | 0,999985781 |
+| SwiGLU trước Down | 1,01246% | 0,999953261 |
+| Residual ra khỏi block 0 | 0,40885% | 0,999991730 |
+
+Đây là mẫu chẩn đoán, chưa đánh giá được sai số tích lũy qua 52 block. Khi có đủ GGUF, kiểm lại mẫu và so hai bộ logits cuối trước khi chọn precision.
+
+Còn thiếu xác minh toàn GGUF và hai lượt fixture T03, kiểm từng lớp trên card, so layout tách 144 B và hệ số gộp 160/192 B, xác nhận prefix khi nối lượt, autotuning và dữ liệu holdout. Cần ghi log theo [benchmark](BENCHMARK.md) trước khi chốt lựa chọn.
+
 ## Đường chính
 
 - [ ] [T00](tickets/T00-environment.md) · Host + GPU · Tách compile/link khỏi launch. Xác nhận MI50, code object gfx906, cộng đúng 65537 phần tử và ghi ma trận từng stack.

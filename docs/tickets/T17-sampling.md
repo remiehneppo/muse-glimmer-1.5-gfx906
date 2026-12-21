@@ -1,6 +1,6 @@
 # T17 — K15 và K16 LM Head
 
-TODO · Chính · Phụ thuộc [T07](T07-gemv.md), [T09](T09-norm.md)
+ACTIVE · Chính · Phụ thuộc [T07](T07-gemv.md), [T09](T09-norm.md)
 
 ## Thực hiện
 

@@ -1,6 +1,6 @@
 # T09 — K07 Embedding và norm
 
-TODO · Chính · Phụ thuộc [T04](T04-q4k.md)
+ACTIVE · Chính · Phụ thuộc [T04](T04-q4k.md)
 
 ## Thực hiện
 

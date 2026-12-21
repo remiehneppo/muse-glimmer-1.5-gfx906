@@ -1,6 +1,6 @@
 # MI-Kernel độc lập cho MI50 × Muse-Glimmer 1.5
 
-**Phạm vi** — Linux, một MI50 32 GiB gfx906 Wave64, một sequence text, một [GGUF UD-Q4_K_XL đã ghim](RESEARCH.md). Engine sở hữu toàn bộ forward pass. C++ và HIP cho core, không có registry model, backend đa GPU, graph tổng quát, fallback CPU hay nhánh tương thích llama.cpp. Đây là thiết kế, chưa có binary.
+**Phạm vi** — Linux, một MI50 32 GiB gfx906 Wave64, một sequence text, một [GGUF UD-Q4_K_XL đã ghim](RESEARCH.md). Engine sở hữu toàn bộ forward pass. C++ và HIP cho core, không có registry model, backend đa GPU, graph tổng quát, fallback CPU hay nhánh tương thích llama.cpp. Đây là kiến trúc đích. [Bản thử nghiệm](BUILD.md) đã cross-compile, còn chờ kiểm chứng trên thiết bị.
 
 ```mermaid
 flowchart TD

@@ -2,7 +2,16 @@
 
 Thiết kế engine HIP độc lập cho Muse-Glimmer-1.5-30B-UD-Q4_K_XL trên một AMD MI50 32GB (gfx906). Ưu tiên giảm thời gian đến token đầu, tăng tốc decode và tiết kiệm VRAM cho một người dùng. Giữ model trên GPU.
 
-**Trạng thái** — Đã đối chiếu [731 tensor](muse-glimmer-ud-q4_k_xl-tensors.csv) với header GGUF và kiểm ba mẫu tokenizer offline. Đã đo sai số CPU trên K/V block 0 với tám ID và [kiểm repack 148 B](docs/RESEARCH.md#layout-ffn) trên bốn hàng FFN thật với activation tổng hợp. Bộ AMD ROCm 7.14.0-3 đã biên dịch probe thành ELF gfx906 Wave64 có dot4 và dot2, link được HIP. Chưa hash toàn file, build engine hoặc chạy trên card. Bắt đầu song song [T00 môi trường](docs/tickets/T00-environment.md) và [T03 mẫu CPU](docs/tickets/T03-fixtures.md).
+**Bản thử nghiệm C++20/HIP** — [Tiến độ](docs/PROGRESS.md) · [Build và chạy](docs/BUILD.md) · [Bằng chứng kiểm tra](docs/VERIFICATION_CHECKLIST.md#offline). Đã build và link engine cho gfx906 bằng ROCm 7.14.0-3. Có loader GGUF cố định, lịch 52 block, greedy, CLI ID/text, benchmark và hai chuẩn NumPy. Chưa nghiệm thu trên MI50. Không công bố tốc độ, chất lượng toàn model hay mức hỗ trợ runtime từ kết quả cross-compile.
+
+~~~sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j4
+ctest --test-dir build --output-on-failure
+build/muse-check
+~~~
+
+Các lệnh trên chạy được khi chưa có card. [Hướng dẫn HIP](docs/BUILD.md#cross-compile-gfx906) tạo thêm muse, muse-probe và muse-kernel-test. Frontend và fixture dùng [gói Python đã ghim](requirements.txt).
 
 **Quyết định nghiên cứu** — Đưa [T08](docs/tickets/T08-repack.md) lên trước GEMV và GEMM. FFN chiếm 78,2% byte weight đọc mỗi bước decode và 82,4% phép tính projection khi prefill. So Q4_K gốc với layout 148 B trên cả hai đường rồi mới chốt loader. Dùng chung attention online và ring đủ chỗ ghi một chunk. Chốt FP16 trước, thử Q8_0 global rồi Q8_0 toàn bộ. Core sở hữu loader, lịch 52 block, cache và sampler. llama.cpp, GGML và Furnace chỉ phục vụ đối chứng ngoài tùy chọn. Thử host, bộ AMD 7.14.0 tối thiểu rồi 6.4.3. MI50 có trong bảng thông số 7.14.0, nằm ngoài ma trận hỗ trợ chính thức.
 

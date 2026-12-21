@@ -1,6 +1,6 @@
 # T15 — Ghép và kiểm nhóm bốn block
 
-TODO · Chính · Phụ thuộc [T13](T13-gate.md), [T14](T14-ffn.md), [T16](T16-runtime.md)
+ACTIVE · Chính · Phụ thuộc [T13](T13-gate.md), [T14](T14-ffn.md), [T16](T16-runtime.md)
 
 ## Thực hiện
 
