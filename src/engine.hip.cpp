@@ -6,7 +6,6 @@
 
 namespace muse {
 namespace {
-constexpr int groups = (vocab + 255) / 256;
 struct Layer {
     const float *pre, *post, *pre_ffn, *post_ffn, *qw, *kw;
     const Q4 *q, *k, *v, *gate, *wo, *up, *fg, *down;
@@ -25,38 +24,6 @@ struct Event {
     ~Event() { (void)hipEventDestroy(handle); }
 };
 
-struct Workspace {
-    float *x, *u, *q, *k, *v, *g, *att, *gate, *up, *logits;
-    A8 *a;
-    float2 *rope;
-    Partial *partial;
-    Candidate *winners;
-    int *ids, *status;
-    size_t layout(uint8_t *base, int m, int capacity) {
-        size_t offset = 0;
-        auto take = [&]<class T>(T *&ptr, size_t n) {
-            ptr = base ? reinterpret_cast<T *>(base + offset) : nullptr;
-            offset = (offset + n * sizeof(T) + 255) & ~size_t(255);
-        };
-        take(x, m * hidden);
-        take(u, m * hidden);
-        take(q, m * 4096);
-        take(k, m * 256);
-        take(v, m * 256);
-        take(g, m * 4096);
-        take(att, m * 4096);
-        take(gate, m * ffn);
-        take(up, m * ffn);
-        take(a, m * ffn / 32);
-        take(rope, m * 64);
-        take(partial, decode_splits(capacity - 1) * 32);
-        take(logits, vocab);
-        take(winners, groups);
-        take(ids, capacity);
-        take(status, 2);
-        return offset;
-    }
-};
 } // namespace
 
 struct Engine::State {
@@ -74,32 +41,25 @@ struct Engine::State {
 
     State(Model &model, Plan p, size_t available) : plan(p.capacity, p.chunk, p.cache) {
         history.reserve(plan.capacity);
-        constexpr size_t weights = file_bytes - header_bytes;
-        size_t bytes;
         for (;;) {
-            bytes = weights + plan.kv_bytes() + ws.layout(nullptr, plan.chunk, plan.capacity);
-            auto rc = bytes > available ? hipErrorOutOfMemory : hipMalloc(&memory.ptr, bytes);
+            plan = fit(plan, available);
+            auto rc = hipMalloc(&memory.ptr, Allocation(plan).bytes());
             if (rc == hipSuccess)
                 break;
-            if (rc != hipErrorOutOfMemory)
+            if (rc != hipErrorOutOfMemory || plan.chunk == 1)
                 HIP(rc);
-            if (plan.chunk == 1)
-                throw std::runtime_error("VRAM allocation failed, need " + std::to_string(bytes) +
-                                         " bytes, available " + std::to_string(available));
             (void)hipGetLastError();
-            int next = 1;
-            while (2 * next < plan.chunk)
-                next *= 2;
-            plan = Plan(plan.capacity, next, plan.cache);
+            plan = smaller_chunk(plan);
         }
+        Allocation layout(plan);
         auto *base = memory.as<uint8_t>();
-        auto *cache = base + weights;
-        ws.layout(cache + plan.kv_bytes(), plan.chunk, plan.capacity);
-        std::cerr << "allocation=" << bytes << " KV=" << plan.kv_bytes() << " chunk=" << plan.chunk
-                  << '\n';
-        std::vector<uint8_t> staging(8 << 20);
-        for (size_t off = 0; off < weights;) {
-            size_t n = std::min(staging.size(), weights - off);
+        auto *cache = base + weight_bytes;
+        ws.layout(plan, base + layout.scratch_offset);
+        std::cerr << "allocation=" << layout.bytes() << " KV=" << plan.kv_bytes()
+                  << " scratch=" << layout.scratch_bytes << " chunk=" << plan.chunk << '\n';
+        std::vector<uint8_t> staging(staging_bytes);
+        for (size_t off = 0; off < weight_bytes;) {
+            size_t n = std::min(staging.size(), weight_bytes - off);
             model.read(header_bytes + off, staging.data(), n);
             HIP(hipMemcpy(base + off, staging.data(), n, hipMemcpyHostToDevice));
             off += n;
@@ -200,7 +160,7 @@ struct Engine::State {
             quant(w.u, hidden);
             gemv<<<vocab, 64, 0, s>>>(output, w.a, w.logits, hidden / 256);
             HIP(hipGetLastError());
-            greedy<false><<<groups, 256, 0, s>>>(w.logits, w.winners, w.status, err);
+            greedy<false><<<winner_groups, 256, 0, s>>>(w.logits, w.winners, w.status, err);
             HIP(hipGetLastError());
             if (timed)
                 HIP(hipEventRecord(ready.handle, s));

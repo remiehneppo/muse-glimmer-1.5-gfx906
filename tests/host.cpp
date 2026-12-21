@@ -3,6 +3,7 @@
 #include "layouts.hpp"
 #include "model.hpp"
 #include "quant.hpp"
+#include "workspace.hpp"
 #include <cassert>
 #include <cmath>
 #include <random>
@@ -183,7 +184,53 @@ void real_rows(const char *path) {
     fclose(f);
 }
 
+void check_workspace() {
+    for (int c : {1, 13, 2049, 8192, max_context}) {
+        for (int m : {1, 5, 64, 511, 512}) {
+            if (m > c)
+                continue;
+            Plan p(c, m, Cache::Q);
+            Allocation layout(p);
+            assert(layout.scratch_offset % 256 == 0);
+            assert(layout.scratch_offset >= weight_bytes + p.kv_bytes());
+            assert(layout.scratch_offset < weight_bytes + p.kv_bytes() + 256);
+            assert(fit(p, layout.bytes()).chunk == m);
+            if (m > 1) {
+                auto smaller = fit(p, layout.bytes() - 1);
+                assert(smaller.chunk == smaller_chunk(p).chunk);
+                assert(smaller.capacity == c && smaller.cache == p.cache);
+            }
+            auto storage = std::make_unique_for_overwrite<uint8_t[]>(layout.scratch_bytes);
+            Workspace w;
+            assert(w.layout(p, storage.get()) == layout.scratch_bytes);
+            auto addr = [&](auto *ptr) { return reinterpret_cast<uint8_t *>(ptr) - storage.get(); };
+            auto after = [&](auto *ptr, size_t count, auto *next) {
+                assert(addr(ptr) >= 0 && addr(ptr) % 256 == 0);
+                assert(size_t(addr(ptr)) + sizeof(*ptr) * count <= size_t(addr(next)));
+            };
+            after(w.x, m * hidden, w.u);
+            after(w.u, m * hidden, w.a);
+            after(w.a, m * ffn / 32, w.rope);
+            after(w.rope, m * 64, w.ids);
+            after(w.ids, c, w.status);
+            after(w.status, 2, w.q);
+            assert(w.q == w.gate && w.q == w.logits);
+            auto end = storage.get() + layout.scratch_bytes;
+            after(w.q, m * 4096, w.k);
+            after(w.k, m * 256, w.v);
+            after(w.v, m * 256, w.g);
+            after(w.g, m * 4096, w.att);
+            after(w.att, m * 4096, w.partial);
+            after(w.partial, 32 * decode_splits(c - 1), end);
+            after(w.gate, m * ffn, w.up);
+            after(w.up, m * ffn, end);
+            after(w.logits, vocab, w.winners);
+            after(w.winners, winner_groups, end);
+        }
+    }
+}
 int main(int argc, char **argv) {
+    check_workspace();
     if (argc == 2)
         real_rows(argv[1]);
     check_generation();

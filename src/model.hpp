@@ -29,6 +29,12 @@ class Model {
 };
 
 enum class Cache { P1, QG, Q };
+inline Cache parse_cache(std::string_view mode) {
+    return mode == "P1"   ? Cache::P1
+           : mode == "QG" ? Cache::QG
+           : mode == "Q"  ? Cache::Q
+                          : throw std::invalid_argument("unknown KV format");
+}
 struct Plan {
     int capacity, chunk, ring;
     Cache cache;

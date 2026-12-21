@@ -1,6 +1,6 @@
 #pragma once
-#include "attention.hpp"
 #include "projection.hpp"
+#include "workspace.hpp"
 
 namespace muse {
 __global__ void gather(const Q4 *w, const int *ids, float *out) {
@@ -29,10 +29,10 @@ __global__ void norm(const float *x, const float *weight, const float *skip, flo
             x[start + i] * inv * (weight ? weight[i] : 1.f) + (skip ? skip[start + i] : 0.f);
 }
 
-__global__ void rope_table(float2 *table, int pos) {
+__global__ void rope_table(Rotation *table, int pos) {
     int j = threadIdx.x;
     float freq = float(pow(500000.0, -double(j) / 64));
-    float2 cs;
+    Rotation cs;
     sincosf(float(pos + blockIdx.x) * freq, &cs.y, &cs.x);
     table[blockIdx.x * 64 + j] = cs;
 }
@@ -63,7 +63,7 @@ struct KV {
 };
 
 // Normalize Q and K per head. Each lane owns a pair in GGUF order.
-__global__ void prepare(float *q, float *k, const float *qw, const float *kw, const float2 *table) {
+__global__ void prepare(float *q, float *k, const float *qw, const float *kw, const Rotation *table) {
     int h = blockIdx.x, m = blockIdx.y, l = threadIdx.x;
     float *x = (h < 32 ? q + (32 * m + h) * 128 : k + (2 * m + h - 32) * 128) + l * 2;
     auto *w = (h < 32 ? qw : kw) + l * 2;
@@ -72,7 +72,7 @@ __global__ void prepare(float *q, float *k, const float *qw, const float *kw, co
     a *= inv * w[0];
     b *= inv * w[1];
     if (table) {
-        float2 cs = table[m * 64 + l];
+        Rotation cs = table[m * 64 + l];
         x[0] = a * cs.x - b * cs.y;
         x[1] = a * cs.y + b * cs.x;
     } else {
@@ -88,9 +88,6 @@ __global__ void append(KV kv, int pos, const float *k, const float *v, int *erro
 }
 
 // One wave per query/head/segment. Only committed or causal slots are read.
-struct Partial {
-    float peak, mass, value[128];
-};
 __global__ void attention(const float *q, KV kv, int pos, bool local, Partial *parts, float *out) {
     int h = blockIdx.x, m = blockIdx.y, s = blockIdx.z, l = threadIdx.x;
     auto spans = key_ranges(pos + m, kv.slots, local, s, gridDim.z);
@@ -146,10 +143,6 @@ __global__ void gated(float *x, const float *gate, bool silu) {
     x[i] *= silu ? g * sigmoid : sigmoid;
 }
 
-struct Candidate {
-    float score;
-    int id;
-};
 __device__ inline Candidate best(Candidate a, Candidate b) {
     return (b.score > a.score || (b.score == a.score && b.id < a.id)) ? b : a;
 }

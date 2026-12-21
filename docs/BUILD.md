@@ -15,6 +15,18 @@ build/muse-check
 
 Lệnh cuối báo số tensor, byte weight và dung lượng KV theo capacity. Đây là phép tính trước cấp phát. Truyền đường dẫn GGUF để kiểm cả file.
 
+### Dự toán bộ nhớ trước khi nạp
+
+~~~sh
+build/muse-check --plan 8192 512 P1
+build/muse-check --plan 8192 512 P1 16000000000
+build/muse-check --plan 131072 512 QG
+~~~
+
+Tham số là capacity, chunk, chế độ cache và tùy chọn số byte VRAM trống. JSON ghi chunk sau khi giảm nếu cần. [Bộ cấp phát](../src/workspace.hpp) dùng chung với engine, giữ nguyên capacity và độ chính xác, thử lũy thừa hai thấp hơn cho đến 1. Nếu vẫn thiếu, lệnh trả mã 1. Trên GPU, hipMalloc còn có thể thất bại do phân mảnh.
+
+device_bytes là một lần cấp phát gồm payload GGUF gốc, 39 cache local, 13 cache global, padding và scratch. Hai buffer host dùng ở hai giai đoạn khác nhau. Số liệu chưa gồm driver, thư viện, page cache hoặc bộ nhớ frontend. Xem [kiểm tra T16](VERIFICATION_CHECKLIST.md#arena-host).
+
 ### Mẫu số học và frontend
 
 Bước tải tường minh dùng curl và [revision GGUF](RESEARCH.md) cùng [tokenizer đã ghim](ARCHITECTURE.md). Có thể bỏ bước tải nếu đã chuẩn bị đủ năm file. Dùng Python 3.12 với [requirements](../requirements.txt).

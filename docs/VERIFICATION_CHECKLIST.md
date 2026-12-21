@@ -59,6 +59,22 @@ Mã máy từ ROCm 7.14.0-3 sau khi dùng chung công thức K04. Cả năm GEMM
 | D ghép hàng 148 B | 29 | 75 |
 | E hệ số FP32 192 B | 23 | 72 |
 
+<a id="arena-host"></a>
+
+## T16 · Vùng nhớ tạm dùng chung · 21/12/2026
+
+[Lệnh dự toán](BUILD.md) dùng layout 144 B, U=512. Các số trong bảng là byte của một lần hipMalloc theo code. Chưa đo peak.
+
+| C | Scratch | Tổng P1 | Tổng QG | Tổng Q |
+|---:|---:|---:|---:|---:|
+| 8.192 | 120.848.640 | 16.005.286.144 | 15.954.168.064 | 15.906.244.864 |
+| 131.072 | 121.340.160 | 17.641.556.224 | 16.823.666.944 | 16.775.743.744 |
+| 1.048.576 | 125.010.176 | 29.859.039.488 | 23.315.925.248 | 23.268.002.048 |
+
+Attention, FFN và head chạy nối tiếp trong cùng stream nên dùng chung vùng tạm. Cần giữ thứ tự này khi đổi lịch. Tại C=8192, scratch giảm từ 147.944.192 xuống 120.848.640 byte. Với 16.000.000.000 byte trống giả lập và P1, U giảm từ 512 xuống 256, R=2304, tổng 15.934.654.720 byte.
+
+[Test C++](../tests/host.cpp) kiểm giới hạn và vị trí từng vùng trong ba giai đoạn. [Test CLI](../tests/test_plan.py) kiểm 15 cấu hình ở đúng ngân sách và thiếu một byte, gồm QG cần 96 byte padding tại C=8193, U=511. CTest đạt 4/4 Release, 4/4 ASan/UBSan, 5/5 build HIP trên host. ISA vẫn có 14 kernel engine, 6 probe và 21 test Wave64.
+
 <a id="group-host"></a>
 
 ## T03, T11–12, T15, T21 · Nhóm 0–3 và cache · 21/12/2026

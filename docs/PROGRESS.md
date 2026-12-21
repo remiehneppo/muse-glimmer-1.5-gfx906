@@ -2,7 +2,12 @@
 
 Cập nhật trang này cùng mỗi mốc code. Ghi ngày, ticket, phạm vi thực sự đã chạy, bằng chứng tái lập, phần còn thiếu và bước kế tiếp. Tra lịch sử bằng `git log --oneline -- docs/PROGRESS.md`. Trạng thái nghiệm thu nằm trong [bảng ticket](tickets/README.md) và [checklist](VERIFICATION_CHECKLIST.md).
 
-## 21/12/2026 · T03, T11–12, T15, T21 · Sau 6a881c1
+## 21/12/2026 · T16 · Sau d5c8c41
+
+- [Dự toán VRAM và kiểm tra thiếu bộ nhớ](VERIFICATION_CHECKLIST.md#arena-host) dùng chung layout với HIP. Đã kiểm biên cấp phát trên CPU và cross-compile. Giảm 27.095.552 byte scratch ở C=8192, U=512.
+- Chờ đo upload, RSS, peak VRAM và xác nhận kết quả sau khi dùng chung scratch trên MI50.
+
+## 21/12/2026 · T03, T11–12, T15, T21 · d5c8c41
 
 - [Chuỗi bốn block thật](VERIFICATION_CHECKLIST.md#group-host) đã chạy trên CPU với tám ID. Đã thêm mô phỏng KV QG/Q và đối chiếu với P1. File đầy đủ vẫn đang tải, chưa nghiệm thu T03.
 - [Kernel attention](../src/graph.hpp) duyệt tối đa hai vùng liên tiếp, tính scratch theo capacity. Đã kiểm chỉ số trên CPU và cross-compile. Chưa đo trên MI50.

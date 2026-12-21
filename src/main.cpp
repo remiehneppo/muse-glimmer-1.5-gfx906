@@ -51,11 +51,7 @@ int main(int argc, char **argv) try {
     int capacity = argc >= 4 ? number(argv[3]) : 8192;
     int chunk = argc >= 5 ? number(argv[4]) : std::min(512, capacity);
     std::string_view mode = argc == 6 ? argv[5] : "P1";
-    Cache format = mode == "P1"   ? Cache::P1
-                   : mode == "QG" ? Cache::QG
-                   : mode == "Q"  ? Cache::Q
-                                  : throw std::invalid_argument("unknown KV format");
-    Plan plan(capacity, chunk, format);
+    Plan plan(capacity, chunk, parse_cache(mode));
     std::vector<int> prompt;
     for (std::string s; std::cin >> s;) {
         if (int(prompt.size()) >= capacity)
