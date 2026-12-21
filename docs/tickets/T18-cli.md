@@ -1,0 +1,15 @@
+# T18 — CLI text độc lập
+
+TODO · Chính · Phụ thuộc [T15](T15-block.md), [T17](T17-sampling.md)
+
+## Thực hiện
+
+Build sạch core và frontend offline. Chạy 52 block M=1 tuần tự trên prompt ngắn. So ID và logits với T03. Kiểm sai số W4A8 so dequant FP32 riêng với sai số triển khai. Test greedy, EOT trong prompt, ID cuối chưa forward, hit prefix, reset, hết context và lỗi sau ghi KV. Kiểm dependency theo [benchmark](../BENCHMARK.md).
+
+Xem [kế hoạch](../IMPLEMENTATION_PLAN.md) và [hợp đồng kernel](../KERNEL_SPEC.md).
+
+## Nghiệm thu
+
+- [ ] Build và chạy offline thiếu llama.cpp/GGML. Sinh đủ 128 bước đo, kiểm hai chuẩn số học, EOS/EOT, BOS, prefix, reset và lỗi biên.
+- [ ] Lưu lệnh, manifest, log và kết quả T18 theo [quy trình đo](../BENCHMARK.md).
+- [ ] Cập nhật [trạng thái](README.md) và [checklist](../VERIFICATION_CHECKLIST.md) kèm đường dẫn bằng chứng.

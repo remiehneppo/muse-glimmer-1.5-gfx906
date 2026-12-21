@@ -1,0 +1,14 @@
+categories:
+  - name: Khả năng chạy
+    detail_level: detailed
+    fields: [distribution, package_version, package_sha256, resolved_prefix, kernel, amdgpu, ROCr, HIP, target_features, device_lib_906, compile_link, launch_sync, dot4, model_pass, build_inputs, link_map, runtime_dependencies, code_object, fallback]
+  - name: Kiểm đúng
+    detail_level: detailed
+    fields: [engine_sha, gguf_sha256, template_sha256, tokenizer_version, token_ids, reference_precision, activation_precision, rope_position, eog, cosine, top1, ppl, retrieval]
+  - name: Hiệu năng
+    detail_level: detailed
+    fields: [depth, prefix_tokens_reused, microbatch, max_microbatch, ring_slots, local_kv_type, global_kv_type, query_heads_per_group, splits, workgroups, merge_ms, ffn_ms, attention_kernel, rope, dispatch, placement, layout_bytes, kv_bytes, scratch_bytes, peak_vram, pp512, pp2048, pp8192, tg128, load_ms, cold_ttft_ms, warm_ttft_ms, p95, ms_per_committed_token]
+uncertain_fields:
+  - Khả năng chạy từng stack trên đúng MI50
+  - Lợi ích repack và fusion cho UD
+  - Chất lượng và chi phí KV dài, DFlash

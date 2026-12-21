@@ -1,0 +1,31 @@
+# Tiến độ triển khai
+
+TODO → ACTIVE → VERIFIED. Ghi BLOCKED khi thiếu điều kiện. Ticket tùy chọn có thể SKIPPED kèm lý do. T20a khảo sát FFN sớm. T20b chốt FP16, sau đó T21 so QG và Q. T22 kiểm tổ hợp. Không dùng T01 thay chuẩn CPU.
+
+| ID | Công việc | Phụ thuộc | Phạm vi | Trạng thái |
+|---|---|---|---|---|
+| [T00](T00-environment.md) | Kiểm kê môi trường | — | Chính | TODO |
+| [T03](T03-fixtures.md) | Chuẩn CPU độc lập và tokenizer | — | Chính | TODO |
+| [T02](T02-bandwidth.md) | K01 HBM và ISA | [T00](T00-environment.md) | Chính | TODO |
+| [T16](T16-runtime.md) | Loader cố định và bộ nhớ | [T00](T00-environment.md), [T03](T03-fixtures.md) | Chính | TODO |
+| [T04](T04-q4k.md) | K02 Giải mã Q4_K | [T02](T02-bandwidth.md), [T03](T03-fixtures.md) | Chính | TODO |
+| [T05](T05-q8.md) | K03 Lượng tử activation | [T02](T02-bandwidth.md), [T03](T03-fixtures.md) | Chính | TODO |
+| [T06](T06-dot.md) | K04 Dot W4A8 | [T04](T04-q4k.md), [T05](T05-q8.md) | Chính | TODO |
+| [T07](T07-gemv.md) | K05 GEMV Wave64 | [T06](T06-dot.md) | Chính | TODO |
+| [T09](T09-norm.md) | K07 Embedding và norm | [T04](T04-q4k.md) | Chính | TODO |
+| [T10](T10-qkvg.md) | K08 và K09 Chuẩn bị attention | [T07](T07-gemv.md), [T09](T09-norm.md) | Chính | TODO |
+| [T11](T11-local.md) | K10 Local GQA | [T10](T10-qkvg.md) | Chính | TODO |
+| [T12](T12-global.md) | K11 Global GQA | [T10](T10-qkvg.md) | Chính | TODO |
+| [T13](T13-gate.md) | K12 Attention output | [T11](T11-local.md), [T12](T12-global.md) | Chính | TODO |
+| [T14](T14-ffn.md) | K13 và K14 SwiGLU | [T07](T07-gemv.md), [T09](T09-norm.md) | Chính | TODO |
+| [T15](T15-block.md) | Ghép và kiểm nhóm bốn block | [T13](T13-gate.md), [T14](T14-ffn.md), [T16](T16-runtime.md) | Chính | TODO |
+| [T17](T17-sampling.md) | K15 và K16 LM Head | [T07](T07-gemv.md), [T09](T09-norm.md) | Chính | TODO |
+| [T18](T18-cli.md) | CLI text độc lập | [T15](T15-block.md), [T17](T17-sampling.md) | Chính | TODO |
+| [T20](T20-prefill.md) | K17 và K18 · Tối ưu prefill và TTFT | a sau [T07](T07-gemv.md), b sau a và [T18](T18-cli.md) | Chính | TODO |
+| [T21](T21-long-context.md) | K19 · KV Q8_0 và FP16 | [T20](T20-prefill.md) | Chính | TODO |
+| [T22](T22-tuning.md) | Chốt cấu hình và holdout | [T20](T20-prefill.md), [T21](T21-long-context.md) | Chính | TODO |
+| [T01](T01-baseline.md) | Đối chứng ngoài tùy chọn | [T00](T00-environment.md), [T03](T03-fixtures.md) | Tùy chọn | TODO |
+| [T08](T08-repack.md) | K06 Repack | [T07](T07-gemv.md), [T20](T20-prefill.md) | Tùy chọn | TODO |
+| [T19](T19-graph.md) | HIP Graph | [T18](T18-cli.md) | Tùy chọn | TODO |
+| [T23](T23-speculative.md) | K20 Xác minh nhiều token | [T22](T22-tuning.md) | Tùy chọn | TODO |
+| [T24](T24-multimodal.md) | K21 Vision | [T22](T22-tuning.md) | Tùy chọn | TODO |
