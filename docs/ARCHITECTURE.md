@@ -1,5 +1,18 @@
 # Kiến trúc MI50 Native W4A8
 
+## Phần đã có trong repo
+
+| Mã nguồn | Phạm vi đã triển khai |
+|---|---|
+| [quant.py](../tools/quant.py) | `interleave` đổi thứ tự nibble. `activation` trả mã INT8 và scale FP16 theo token. `project` tính tổng nhóm nội bộ, trả ma trận FP32 [M,N]. Chưa có đường cast BF16 tham chiếu |
+| [check_meta.py](../tools/check_meta.py) | Đọc header ba shard và mẫu 64 hàng gate lớp 0 qua HTTP Range. Đảo layout mẫu và đối chiếu phép chiếu với FP64 dùng chung A8 |
+| [plan.hpp](../src/plan.hpp) và [attention.hpp](../src/attention.hpp) | Kiểm giới hạn context, tính số slot, khoảng chỉ số ring và phân đoạn global. Chưa cấp phát KV hoặc tính softmax |
+| [generation.hpp](../src/generation.hpp) | `extends` so tiền tố ID. `generate` gọi callback để lấy token, dừng ở 200001, 200008 hoặc giới hạn sinh. [Test host](../tests/host.cpp) dùng callback giả |
+| [device.hpp](../src/device.hpp) và [probe.hip.cpp](../src/probe.hip.cpp) | Xác minh thiết bị, kiểm phép cộng, dot4, dot2 và đo launch, copy, đọc HBM khi có card |
+| [score.py](../tools/score.py) | So hai bộ logits đã có cùng chuỗi ID. [Test](../tests/test_score.py) dùng fixture tổng hợp |
+
+Các mục dưới đây mô tả hợp đồng của model và thiết kế đích. Xem [checklist](tickets/README.md) để phân biệt phần đã kiểm trên host, phần đã cross-compile và phần cần chạy trên GPU.
+
 ## Nguồn và phạm vi
 
 Chỉ dùng hai checkpoint QAT của Meta. Converter chỉ đổi cách lưu, không tìm lại lưới, scale hay offset. Lượng tử activation và KV trong lúc suy luận theo recipe của target là thao tác riêng.
@@ -20,12 +33,12 @@ Target có 52 block, hidden 6656, FFN 19968, vocab 202048. Có 418 ma trận × 
 ## Hợp đồng số học
 
 - **W4.** Mỗi hàng chia nhóm 256 theo K. Cột chẵn nằm ở nibble thấp. Mã 0–15, scale và offset phân số FP16. Giải mã bằng `(q + offset) * scale` trong FP32. Chuẩn dequant Meta có bước cast BF16. Giữ nguyên bit của cả ba tensor khi repack.
-- **A8.** Mỗi token có một `sx = fp16(max(amax / 127, 2^-24))` trên toàn K. Làm tròn `x / sx` đến số nguyên gần nhất, hòa chọn số chẵn, chặn trong [-127,127]. Tính tổng mã INT32 riêng từng nhóm 256 và dùng lại giữa các hàng.
+- **A8.** Mỗi token có một `sx = fp16(max(amax / 127, 2^-24))` trên toàn K. Làm tròn `x / sx` đến số nguyên gần nhất, hòa chọn số chẵn, chặn trong [-127,127]. Tính tổng mã INT32 riêng từng nhóm 256. Kernel dự kiến dùng lại tổng giữa các hàng trọng số.
 - **Projection.** [Chuẩn CPU](../tools/quant.py) tính `sx * Σg scale[g] * (dot_i32[g] + offset[g] * sum_i32[g])` với tích lũy ngoài nhóm FP32. So kernel với chuẩn này. Đánh giá riêng độ lệch so với graph có cast BF16. Embedding chỉ giải mã hàng được chọn.
 
 ## Layout và kernel dự kiến
 
-Converter ngoại tuyến tạo `glimmer-target.mi50`. Mỗi 256 weight dùng 128 byte mã và 4 byte metadata. Layout tham chiếu tách mảng mã và mảng cặp FP16 (scale, offset). Trong mỗi từ 32 bit, byte i chứa `q[i] | (q[i+4] << 4)` với i từ 0 đến 3. Hai phép tách nibble tạo hai toán hạng cho dot4. Thử gộp theo hàng Q/K/V/gate và gate/up FFN, giữ đúng thứ tự hàng của metadata.
+Converter ngoại tuyến dự kiến tạo `glimmer-target.mi50`. Mỗi 256 weight dùng 128 byte mã và 4 byte metadata. Layout tham chiếu tách mảng mã và mảng cặp FP16 (scale, offset). Trong mỗi từ 32 bit, byte i chứa `q[i] | (q[i+4] << 4)` với i từ 0 đến 3. Hai phép tách nibble tạo hai toán hạng cho dot4. Thử gộp theo hàng Q/K/V/gate và gate/up FFN, giữ đúng thứ tự hàng của metadata.
 
 Định dạng trên đĩa phải có version, revision nguồn, checksum, shape, dtype, offset và chiều dài từng vùng. Ghi little-endian với offset tường minh, không ghi trực tiếp struct C++. Thử căn vùng dữ liệu 4096 byte và tensor 256 byte. Chốt layout sau benchmark, cho phép loader từ chối version không tương thích.
 
@@ -91,7 +104,7 @@ Prefill thông thường chỉ chiếu vị trí cuối. Khi cần trace, chấm
 
 Khởi đầu bằng một HIP stream, cấp phát workspace trước decode, không cấp phát hay đồng bộ host theo layer. Truyền vị trí, độ dài và trạng thái sampler qua buffer thiết bị. Đo khoảng trống giữa launch trước khi thử HIP Graphs với shape cố định. Khi shape, địa chỉ hoặc cấu hình thay đổi, dùng đường chạy thường hoặc capture lại. Chỉ thử persistent kernel nếu vẫn còn chi phí điều phối đáng kể sau các bước trên.
 
-## KV và ngữ cảnh
+## Thiết kế KV và ngữ cảnh
 
 Chuẩn Meta dùng BF16 cho SWA và fractional Q4 nhóm 32 cho global, K sau QK norm và V sau projection. Trên MI50 đo FP16 toàn bộ trước, sau đó thay riêng global bằng Q4. Kiểm chứng sai lệch khi thay BF16 bằng FP16.
 
@@ -102,6 +115,6 @@ Chuẩn Meta dùng BF16 cho SWA và fractional Q4 nhóm 32 cho global, K sau QK 
 - **Chia sẻ KV.** Cho 1, 2, 4 hoặc 8 Q head cùng KV head dùng chung tile trong workgroup. Với Q4, thử giải mã một lần rồi dùng lại. Kết hợp chia đoạn global và gộp softmax bằng max, tổng mũ và tổng vector có trọng số của từng đoạn. So với một head/workgroup theo context, kiểm mặt nạ, LDS, VGPR, số workgroup và thời gian.
 - **Tái sử dụng trong phiên.** Lưu chuỗi ID đã thực sự ghi KV và vị trí tuyệt đối. Chỉ xử lý hậu tố nếu toàn bộ lịch sử đã ghi là tiền tố chính xác của prompt mới và model, tokenizer, chế độ KV còn khớp. Token vừa lấy mẫu nhưng chưa ghi KV vẫn thuộc hậu tố. Nếu hậu tố rỗng, dùng lại logits cuối hợp lệ hoặc tính lại. Nếu prompt ngắn hơn, phân nhánh, đổi cấu hình hoặc reset, xóa trạng thái và tính lại. Không lùi con trỏ qua dữ liệu SWA đã bị ghi đè. Hoãn snapshot và chia sẻ nhiều phiên.
 
-## Drafter W4A16 tùy chọn
+## Thiết kế drafter W4A16 tùy chọn
 
 [meta-models/Muse-Glimmer-1.5-30B-INT4-assistant tại 1966a87](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant/blob/1966a87abdb368b106ae19d1382667ecf6d0b928/packed_quant_config.json) có 36 ma trận W4, 45 tensor BF16, activation và KV BF16. Đóng gói riêng. [Config DFlash-2](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant/blob/1966a87abdb368b106ae19d1382667ecf6d0b928/config.json) dùng block 16, tap 1/13/25/37/49 và selector top-16. Trường target của assistant chỉ định đúng checkpoint trên. Giữ activation và KV BF16, không áp A8 của target cho assistant. Đo block 8 riêng sau khi xác minh block 16. Giữ đường autoregressive độc lập.

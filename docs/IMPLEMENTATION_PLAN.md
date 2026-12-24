@@ -1,6 +1,6 @@
 # Kế hoạch triển khai
 
-Ưu tiên target text trên một MI50 32 GiB, batch một người dùng. [Kiến trúc](ARCHITECTURE.md) quy định dữ liệu và số học. [Bảng ticket](tickets/README.md) là nơi duy nhất cập nhật tiến độ.
+Ưu tiên target text trên một MI50 32 GiB, batch một người dùng. [Kiến trúc](ARCHITECTURE.md) quy định dữ liệu và số học. [Bảng tiến độ](tickets/README.md) tổng hợp checklist của từng giai đoạn. Cập nhật các ô và bằng chứng tại ticket tương ứng.
 
 ## Nguồn trọng số cố định
 
@@ -11,7 +11,9 @@ Dùng đúng [revision đã ghim](ARCHITECTURE.md) của từng model. Chỉ rep
 
 ## Lộ trình
 
-| Giai đoạn | Kết quả cần có trước khi đi tiếp |
+Bảng mô tả mục tiêu nghiệm thu. Các bước độc lập có thể triển khai song song theo phụ thuộc từng ticket. [Mã hiện có](ARCHITECTURE.md) cho phép kiểm mẫu và chuẩn CPU trước khi có MI50. [P0-05](tickets/P0-foundation.md#p0-05) cần hoàn tất trước khi lấy mốc phần cứng.
+
+| Giai đoạn | Kết quả cần đạt |
 |---|---|
 | P0 · Nguồn và thiết bị | Ghim và kiểm checkpoint, tokenizer. Chạy probe GPU trước benchmark. Có thể làm P1 trên CPU trong lúc chờ card |
 | P1 · Converter và chuẩn CPU | Đảo được toàn bộ layout, bảo toàn bit, có chuẩn projection và trace theo lớp. Thử định dạng trong RAM trước khi khóa ABI |

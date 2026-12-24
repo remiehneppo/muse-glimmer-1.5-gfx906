@@ -1,14 +1,21 @@
 # MI-Kernel
 
-Engine suy luận văn bản cho **Muse Glimmer 1.5 30B trên một AMD Instinct MI50 32 GiB** (gfx906). Chỉ dùng trọng số QAT chính thức của Meta. Giữ nguyên mã INT4, scale và offset khi đổi layout cho Wave64. Target dùng W4A8, assistant DFlash-2 tùy chọn dùng W4A16. Ưu tiên chất lượng, thời gian đến token đầu và tốc độ decode cho một người dùng.
+Dự án phát triển engine suy luận văn bản cho **Muse Glimmer 1.5 30B trên một AMD Instinct MI50 32 GiB (gfx906)**. Chỉ dùng trọng số QAT chính thức của Meta. Khi đổi layout cho Wave64 phải giữ nguyên mã INT4, scale và offset. Target dùng W4A8, assistant DFlash-2 tùy chọn dùng W4A16.
 
-**Đang ở P0.** Repo có chuẩn CPU cho một phép chiếu W4A8, kiểm tra mẫu Meta, logic cửa sổ attention và sinh token, công cụ so logits và probe HIP. Chưa có converter hoàn chỉnh, CLI suy luận hay số đo trên MI50.
+**Hiện có thể kiểm tra một phép chiếu W4A8 trên CPU và build probe HIP.** Chưa có converter toàn model, kernel suy luận HIP, CLI sinh văn bản hay số đo runtime trên MI50.
 
-| Tài liệu | Nội dung |
+| Muốn làm gì? | Bắt đầu ở đâu? |
 |---|---|
-| [Build và kiểm tra](docs/BUILD.md) | Test offline, mẫu thật, kiểm ISA, chạy probe |
-| [Kiến trúc](docs/ARCHITECTURE.md) | QAT, kernel, autotuner gfx906, KV và prefix cache |
-| [Kế hoạch](docs/IMPLEMENTATION_PLAN.md) | Lộ trình P0–P6, benchmark và kiểm tra hồi quy |
-| [Ticket](docs/tickets/README.md) | Trạng thái, phụ thuộc, tiêu chí nghiệm thu và bằng chứng |
+| Build, chạy test hoặc kiểm mẫu thật | [Hướng dẫn chạy](docs/BUILD.md) |
+| Xem code hiện có và thiết kế dự kiến | [Kiến trúc](docs/ARCHITECTURE.md) |
+| Chọn việc tiếp theo và ghi bằng chứng | [Bảng tiến độ](docs/tickets/README.md) |
+| Xem thứ tự triển khai và cách đo | [Kế hoạch P0–P6](docs/IMPLEMENTATION_PLAN.md) |
 
-Bắt đầu với [kiểm tra CPU](docs/BUILD.md). Việc tiếp theo là xác minh đầy đủ checkpoint text và tokenizer ở P0.
+Từ gốc repo, dùng Python 3.10 trở lên để xem checklist mà không cần cài NumPy, ROCm hay tải model.
+
+~~~sh
+python3 -m tools.progress
+python3 -m tools.progress --phase P0
+~~~
+
+Ưu tiên [xác minh ba shard text](docs/tickets/P0-foundation.md#p0-02), sau đó [kiểm tokenizer](docs/tickets/P0-foundation.md#p0-03). Trong lúc chờ MI50, có thể tiếp tục [chuẩn CPU và repack](docs/tickets/P1-converter.md).

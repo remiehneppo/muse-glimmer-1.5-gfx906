@@ -1,31 +1,49 @@
-# Ticket triển khai
+# Tiến độ triển khai
 
-Mỗi hàng là một ticket. Cột phụ thuộc ghi điều kiện nghiệm thu. Có thể thử nghiệm độc lập trước khi đủ dữ liệu. Dấu ✓ chỉ dùng khi có bằng chứng cho đủ tiêu chí của hàng đó. [Kế hoạch và quy trình đo](../IMPLEMENTATION_PLAN.md) · [Thiết kế và tham số thử](../ARCHITECTURE.md) · [Lệnh kiểm tra](../BUILD.md)
+Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối để tới thẳng việc có thể làm. Các ô trong file giai đoạn là nguồn tiến độ. Bảng đếm số bước đã kiểm, không ước lượng phần trăm công sức. P5 và P6 tính riêng.
 
-| ID | Trạng thái | Phụ thuộc | Việc cần làm và điều kiện nghiệm thu |
-|---|---|---|---|
-| P0-01 | ✓ | — | Kiểm 3 header text, số bộ W4, dtype và shape metadata, đảo layout và đối chiếu projection trên mẫu 64 hàng |
-| P0-02 | Tiếp theo | P0-01 | Kiểm hash đủ ba shard, index, config, generation config, tokenizer và template. Khớp danh sách tên, shape, offset và chiều dài theo kiến trúc. Lưu manifest có revision và mẫu ID hội thoại |
-| P0-03 | Chờ MI50 | — | Chạy probe trên card 32 GiB. Xác minh PCI, gfx906, 60 CU, Wave64, add/dot, copy, đọc HBM và thời gian launch. Lưu log và cấu hình ROCm |
-| P1-01 | Đang làm | P0-02 | Hoàn thiện chuẩn CPU. Đối chiếu A8 RTNE kể cả zero, tie, clipping và scale nhỏ. Kiểm từng projection, FFN và block 0–3 với dữ liệu thật sau P0-02 |
-| P1-02 | Chưa làm | P0-02 | Converter streaming cho 418 ma trận và 209 norm. Lưu mã layout từng tensor, kiểm đảo từng biến thể kể cả gate/up theo cặp. Đảo gộp QKVG, gate/up, so mọi mã và bit metadata. Loader từ chối sai hash, version, vùng chồng lấn, file cắt ngắn và tràn số |
-| P1-03 | Chưa làm | P1-01, P1-02 | Tạo fixture 52 block, tách graph BF16 của Meta và chuẩn tích lũy nhóm. Ghi ID, activation, KV, residual, logits, NLL, revision và mode |
-| P2a-01 | Chưa làm | P0-03, P1-01 | Khởi tạo muse-bench với probe, unpack, A8 và GEMV tham chiếu. Xuất JSON, kiểm kết quả trước khi đo. Test phát hiện sai số, thiếu mốc và hồi quy thời gian bằng dữ liệu giả lập |
-| P2a-02 | Chưa làm | P2a-01, P1-02 | HIP RMSNorm + A8 + tổng nhóm và GEMV M=1. So RTNE, scale, tổng, dot4 và output với CPU ở K=4096/6656/19968. Kiểm biên giữa các wave |
-| P2b-01 | Chưa làm | P2a-02 | Autotuner theo shape. So reduction từng nhóm với cuối hàng, chuyên biệt hóa 5 shape và thử layout cho từng loại phép toán. Lưu profile, đo tài nguyên và kiểm fallback khi đổi compiler, layout hoặc thiếu profile |
-| P2b-02 | Chưa làm | P2b-01 | So FFN tách kernel với từng bước fusion gate/up, SwiGLU, amax, down và post-norm. So trace, byte trung gian, số launch và tổng latency gồm A8 |
-| P2c-01 | Chưa làm | P2b-02 | Thêm small-M và GEMM prefill vào autotuner. Đo M=1/2/4/8/15/16/17/32/64 và chunk lẻ. Kiểm dispatch, giới hạn VRAM cho layout bổ sung, khóa version và đảo toàn file |
-| P3a-01 | Chưa làm | P1-03, P2c-01 | Loader GPU, workspace và graph 52 block KV FP16. Kiểm OOM, RoPE, gate, trace block 0–3, 48, 51, biên 2047–2049 và hai vòng ring. So chunk với từng token |
-| P3a-02 | Chưa làm | P3a-01 | So 1/2/4/8 Q head dùng chung tile KV, SWA và global chia đoạn. Kiểm mask, merge softmax và sai số. Đo attention, FFN, block, LDS và VGPR |
-| P3b-01 | Chưa làm | P3a-02 | CLI ID/text, LM head vị trí cuối, greedy và sampling GPU. So argmax khi hòa, softcap, top-k, seed, EOS/EOT và reset với đường đủ logits. Ghi mốc chất lượng, prefill, decode và VRAM |
-| P3c-01 | Chưa làm | P3b-01 | Prefix cache cùng phiên. So logits với chạy lại từ đầu khi nối, trùng, rút ngắn, phân nhánh, qua vòng SWA hoặc đổi mode. Kiểm token chưa ghi KV. Đo TTFT và số ID xử lý lại |
-| P3c-02 | Chưa làm | P3c-01 | Kiểm một stream, workspace cấp trước, không đồng bộ CPU theo lớp. Đo khoảng trống giữa launch. Nếu thử HIP Graphs, so đầu ra, p50/p95 và fallback khi đổi shape hoặc buffer |
-| P4-01 | Chưa làm | P3c-02 | Q4 global nhóm 32. Kiểm scale, offset, vị trí K/V, tái dùng tile giải mã và prefix cache. So FP16 về truy hồi, PPL, VRAM và tốc độ ở 8K/128K/512K/1M trong khả năng card |
-| P5-01 | Tùy chọn | P4-01 | Kiểm hash và trường target của assistant. Đảo repack 36 ma trận, so bit mã, scale, offset và 45 tensor BF16. Nạp riêng, giữ activation và KV BF16. Kiểm tap, conv, selector, rollback qua biên ring và greedy trùng target. So block 16/8, token chấp nhận, chi phí draft/verify và tok/s toàn chu kỳ |
-| P6-01 | Tùy chọn | P3c-02 | Chỉ mở nếu profiling cho thấy chi phí điều phối còn đáng kể. So persistent kernel với đường nhanh nhất đã kiểm, gồm đúng kết quả, an toàn đồng bộ, occupancy, p50/p95 và tốc độ toàn bước |
+<!-- progress -->
 
-## Bằng chứng ngày 24/12/2026
+| Giai đoạn | Ticket xong | Bước đã kiểm | Có thể tiếp tục |
+|---|---:|---:|---|
+| [P0 · Nguồn và thiết bị](P0-foundation.md) | 2/5 | 6/15 | [P0-02](P0-foundation.md#p0-02) |
+| [P1 · Converter và chuẩn CPU](P1-converter.md) | 0/8 | 7/24 | [P1-02](P1-converter.md#p1-02), [P1-03](P1-converter.md#p1-03), [P1-05](P1-converter.md#p1-05) |
+| [P2a · Microbenchmark và GEMV](P2a-gemv.md) | 0/7 | 0/21 | [P2a-01](P2a-gemv.md#p2a-01) |
+| [P2b · Autotuner và FFN](P2b-autotuner.md) | 0/7 | 0/21 | — |
+| [P2c · Small-M và prefill](P2c-gemm.md) | 0/5 | 0/15 | — |
+| [P3a · Graph target và attention](P3a-graph.md) | 0/9 | 3/27 | — |
+| [P3b · Sinh token và đối chứng](P3b-generation.md) | 0/5 | 2/15 | — |
+| [P3c · Phiên và điều phối](P3c-runtime.md) | 0/4 | 1/12 | — |
+| [P4 · KV global và context dài](P4-kv-cache.md) | 0/5 | 0/15 | — |
+| [P5 · DFlash-2 tùy chọn](P5-dflash.md) | 0/8 | 0/24 | — |
+| [P6 · Persistent kernel có điều kiện](P6-persistent.md) | 0/2 | 0/6 | — |
+| **Target P0–P4** | **2/55** | **19/165** | |
+| **Tùy chọn P5–P6** | **0/10** | **0/30** | |
 
-- **P0-01** · [check_meta](../../tools/check_meta.py) đọc 1463 tensor từ header và kiểm 418 bộ W4. Mẫu 64 hàng đầu của FFN gate lớp 0 khớp 425.984 mã. Với 8 vector tổng hợp seed 906, sai số L2 tương đối 1,05 × 10⁻⁷ so với phép nhân FP64 dùng cùng A8. Chưa đọc toàn payload.
-- **P0-03** · Build HIP Release và kiểm ISA của 6 kernel probe qua trên gfx906, Wave64, dot4 và dot2. Máy build thiếu `/dev/kfd`, chưa dispatch.
-- **P1-01** · [Test CPU](../../tests/test_quant.py) kiểm nibble, scale theo token, zero, tie, clipping với scale subnormal và phép chiếu nhiều nhóm. [Host test](../../tests/host.cpp) kiểm chỉ số attention, giới hạn prompt và điều kiện dừng. [Scoring](../../tests/test_score.py) kiểm NLL và top-k trên dữ liệu tổng hợp.
+- [P0-05](P0-foundation.md#p0-05) · Máy build chưa có /dev/kfd. Cần MI50 32 GiB để dispatch.
+
+- [P6-02](P6-persistent.md#p6-02) · Chỉ mở khi P6-01 xác nhận chi phí điều phối đủ lớn.
+
+<!-- progress -->
+
+## Cách cập nhật
+
+1. Mỗi ticket có mã riêng, đầu việc, phụ thuộc và các bước triển khai, kiểm thử, nghiệm thu. Phụ thuộc là điều kiện để đóng ticket. Có thể kiểm trước một phần độc lập trên CPU. Các mã đã được chia lại từ bản 19 ticket ở commit `226d250`.
+2. Sửa trực tiếp `- [ ]` thành `- [x]` cho bước đã kiểm. Ngay dưới checklist, thêm dòng `Bằng chứng: ...` ghi ngày, lệnh hoặc test, kết quả, revision và log khi có. Nêu rõ mức xác minh CPU, cross-compile, chạy GPU hay benchmark. Chỉ đánh dấu bước chạy GPU sau khi thử trên MI50.
+3. Dùng dòng `Chờ: ...` cho trở ngại ngoài dependency và xóa khi giải quyết xong. Nếu một phép thử thất bại, mở lại bước tương ứng và những ticket đã đóng phụ thuộc vào nó. Ghi nguyên nhân tại ticket.
+4. Chạy các lệnh dưới đây từ gốc repo. Chỉ phần giữa hai mốc HTML trong trang này được sinh tự động. Lưu thay đổi bảng cùng checklist.
+
+~~~sh
+python -m tools.progress
+python -m tools.progress --phase P1
+python -m tools.progress --write
+python -m tools.progress --check
+~~~
+
+Lệnh đầu đọc trực tiếp các ô vừa lưu. Cột việc có thể tiếp tục dựa trên phụ thuộc đã đóng và dòng chờ do người triển khai ghi. Công cụ không tự dò thiết bị hoặc chạy test thay người triển khai. Dùng `watch -n 5 python -m tools.progress --phase P1` để theo dõi liên tục trên Linux. `--write` cập nhật bảng cho GitHub. `--check` báo lỗi nếu bảng cũ, mã sai định dạng hoặc trùng, thiếu dòng bằng chứng cho ticket có bước đã đánh dấu, phụ thuộc không xuất hiện trước ticket hoặc ticket đóng khi còn vướng.
+
+## Quy ước nghiệm thu
+
+- Đóng ticket khi mọi bước và mọi phụ thuộc đã hoàn tất, có bằng chứng và không còn dòng chờ. Kiểm bằng mắt nội dung log, công cụ chỉ kiểm cấu trúc.
+- Dùng [kiến trúc](../ARCHITECTURE.md) làm chuẩn shape, dtype và số học. Giữ mã QAT, scale và offset của Meta. Không áp A8 của target lên assistant.
+- Chạy [test hiện có](../BUILD.md) và ghi lệnh mới khi triển khai. Trước khi tuning, chốt ngưỡng số học và hiệu năng theo [kế hoạch đo](../IMPLEMENTATION_PLAN.md). Báo riêng thất bại, chưa đo và không áp dụng.
