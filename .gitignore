@@ -5,3 +5,7 @@ __pycache__/
 *.gguf
 *.npz
 /.codegraph/
+
+*.mi50
+*.safetensors
+/.ruff_cache/

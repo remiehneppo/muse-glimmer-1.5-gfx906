@@ -1,72 +1,47 @@
-# MI-Kernel độc lập cho MI50 × Muse-Glimmer 1.5
+# Kiến trúc MI50 Native W4A8
 
-**Phạm vi** — Linux, một MI50 32 GiB gfx906 Wave64, một sequence text, một [GGUF UD-Q4_K_XL đã ghim](RESEARCH.md). Engine sở hữu toàn bộ forward pass. C++ và HIP cho core, không có registry model, backend đa GPU, graph tổng quát, fallback CPU hay nhánh tương thích llama.cpp. Đây là kiến trúc đích. [Bản thử nghiệm](BUILD.md) đã cross-compile, còn chờ kiểm chứng trên thiết bị.
+## Nguồn và phạm vi
 
-```mermaid
-flowchart TD
-    File[GGUF đã kiểm tra] --> Loader[Chỉ mục 731 tensor và upload]
-    Loader --> W[Weights cố định trên MI50]
-    CLI[Text CLI và tokenizer cục bộ] --> IDs[Token IDs]
-    IDs --> Run[MI-Kernel · 13 nhóm mỗi nhóm 3 local và 1 global]
-    W --> Run
-    Run --> PP[Prefill GEMM]
-    Run --> TG[Decode GEMV]
-    PP --> Attn[GQA online và FFN]
-    TG --> Attn
-    Attn <--> KV[39 ring và 13 global]
-    Attn --> Head[Norm cuối và LM head]
-    Head --> Sample[Softcap và greedy]
-    Sample --> IDs
-```
+Dùng [Meta INT4 tại a40eef9](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/tree/a40eef960bfbb0afd41ced4ba1fc168f46d968bf). Shard 1–3 chứa phần text. Bỏ shard 4 chứa vision. [Cấu hình](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/blob/a40eef960bfbb0afd41ced4ba1fc168f46d968bf/config.json), [layout](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/blob/a40eef960bfbb0afd41ced4ba1fc168f46d968bf/packed_quant_config.json) và [recipe QAT](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/blob/a40eef960bfbb0afd41ced4ba1fc168f46d968bf/qat_quantization_spec.json) là chuẩn đối chiếu. Dùng tokenizer và template cùng revision.
 
-## Ranh giới build và sử dụng
+Target có 52 block, hidden 6656, FFN 19968, vocab 202048. Có 418 ma trận × 3 tensor (packed, scale, offset) và 209 vector norm, tổng cộng 1463 tensor trước gộp. Payload text nguồn là 14.364.686.336 byte, xấp xỉ 13,38 GiB, chưa tính header, padding, KV hay scratch.
 
-- Core build với CMake, HIP/LLVM chỉ nhắm gfx906, thư viện chuẩn và API hệ thống. Dùng thư viện hệ thống cho SHA256 khi kiểm file. Không cần hipBLAS, rocBLAS, PyTorch, GGML, llama.cpp hay Furnace để build/chạy core. Không nhúng source, link tĩnh/động, tải plugin hay gọi CLI của các engine này. Các thuật toán và định dạng công khai là tài liệu đối chiếu. Ghi nguồn và giấy phép nếu tái sử dụng thành phần ngoài.
-- Core nhận ID nguyên trong [0,202048), kiểm chiều dài và sức chứa trước launch. Tạo context, prefill chuỗi ID, decode từng ID, reset và giải phóng. Trả ID greedy hoặc hàng logits theo yêu cầu kiểm thử. Không đưa kiểu dữ liệu của công cụ ngoài vào ABI. Cùng đường chạy cho CLI và benchmark native.
-- CLI text là lớp riêng. Dùng [Hugging Face Tokenizers](https://huggingface.co/docs/tokenizers/main/en/api/tokenizer) và [chat template](https://huggingface.co/docs/transformers/en/chat_templating) với [tokenizer.json, tokenizer_config.json và chat_template.jinja](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B/tree/a3695f989bc94d62ae63c59293f28e53c0a186de) lưu cục bộ, ghim hash và phiên bản thư viện. [LFS của tokenizer.json](https://huggingface.co/api/models/unsloth/Muse-Glimmer-1.5-30B/tree/a3695f989bc94d62ae63c59293f28e53c0a186de) công bố SHA256 `c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d`. Chạy offline, không tải weights BF16 hay mã model từ xa. Dùng trình render Transformers có hỗ trợ thẻ generation, sau đó encode với add_special_tokens=False. Kiểm [ba mẫu ID đã đo](RESEARCH.md), BOS duy nhất, EOT trong prompt và round-trip tiếng Việt/code. Giữ đường nhập ID hoạt động khi thiếu frontend, báo lỗi rõ nếu gọi text.
-- T01 dùng binary ngoài ở môi trường riêng để tạo bảng so sánh nếu có. Cả fixture, build, test bắt buộc và đóng gói phải chạy được khi không có các binary đó.
+| Ma trận | Số lượng | Shape [N, K] trước khi pack |
+|---|---:|---|
+| Embedding và lm_head độc lập | 2 | [202048, 6656] |
+| Q và gate attention | 104 | [4096, 6656] |
+| K và V | 104 | [256, 6656] |
+| O | 52 | [6656, 4096] |
+| Gate và up FFN | 104 | [19968, 6656] |
+| Down FFN | 52 | [6656, 19968] |
 
-## Loader chuyên biệt
+## Hợp đồng số học
 
-1. Kiểm đúng MI50 32 GiB bằng nhận diện thiết bị, PCI/subsystem và topology, target, Wave64, 60 CU và dung lượng khả dụng. gfx906 cũng có trên card khác. Ghi nhận diện không rõ và từ chối thiết bị ngoài phạm vi trước upload.
-2. Sinh bảng cố định lúc build từ [CSV](../muse-glimmer-ud-q4_k_xl-tensors.csv) đã kiểm với header. Ghim SHA256 CSV gốc `4aec83ccfcff779c01462e304e2f42b9c8140aab0d7058d6bb5c76ab9da66f1e` và bảo toàn byte xuống dòng khi đóng gói. Kiểm 731 tên duy nhất, 418 Q4_K và 313 F32, shape từng vai trò, K chia hết 256 cho Q4_K, offset tuyệt đối và số byte bằng phép toán 64 bit có kiểm tràn. Từ chối khoảng chồng, thiếu và thừa. Không cần parser GGUF tổng quát. Cache ngoại tuyến T25 chỉ xét sau T22.
-3. Mở file chỉ đọc, xác nhận 15.686.273.120 byte, magic, v3, số tensor, SHA256 header và toàn file theo [revision](RESEARCH.md). Dùng cùng file descriptor cho kiểm tra và nạp, tránh mở lại theo tên. Ghi chi phí xác minh riêng và tính vào cold start. Sai hash hoặc metadata thì dừng. Đổi revision cần xét lại bảng và fixture.
-4. Nạp từng phần qua staging có giới hạn. Embedding, 52 block, output và cache đều trên GPU. Dùng [layout theo vai trò](adr/0006-wave64-layout.md) được chọn từ T07 và T20a. Nếu chuyển Gate/Up, lấy các hàng tương ứng từ hai offset GGUF bằng cùng descriptor đã kiểm. Ghi thẳng vào đúng vùng đích hoặc ghép từng tile trong staging. Tính riêng kích thước GGUF và kích thước device. Kiểm mọi consumer kể cả phần dư prefill. Không giữ bản sao đầy đủ hay ghi ngược GGUF.
+- **W4.** Mỗi hàng chia nhóm 256 theo K. Cột chẵn nằm ở nibble thấp. Mã 0–15, scale và offset phân số FP16. Giải mã bằng `(q + offset) * scale` trong FP32. Chuẩn dequant Meta có bước cast BF16. Giữ nguyên bit của cả ba tensor khi repack.
+- **A8.** Mỗi token có một `sx = fp16(max(amax / 127, 2^-24))` trên toàn K. Làm tròn `x / sx` đến số nguyên gần nhất, hòa chọn số chẵn, chặn trong [-127,127]. Tính tổng mã INT32 riêng từng nhóm 256 và dùng lại giữa các hàng.
+- **Projection.** [Chuẩn CPU](../tools/quant.py) tính `sx * Σg scale[g] * (dot_i32[g] + offset[g] * sum_i32[g])` với tích lũy ngoài nhóm FP32. So kernel với chuẩn này. Đánh giá riêng độ lệch so với graph có cast BF16. Embedding chỉ giải mã hàng được chọn.
 
-## Lịch tính cố định
+## Layout và kernel dự kiến
 
-Theo đúng [công thức Muse](RESEARCH.md). Một HIP stream, hai residual luân phiên, scratch tái sử dụng theo thời gian sống. Gán layer 4g+3 là global ngay lúc tạo lịch. Khi nạp, cố định layout cho từng phép chiếu theo K06. Bộ QKVG có thể dùng chung activation dù bốn tensor riêng. Dùng năm nhóm shape trong [benchmark](BENCHMARK.md) với các projection con trỏ riêng. Q, K, V, gate và Gate/Up không mặc nhiên liên tiếp trong file. Giữ hai epsilon, scale Q/K đã gộp, RoPE chỉ local, sigmoid trước Wo, SiLU và softcap đúng thứ tự.
+Converter ngoại tuyến tạo `glimmer-target.mi50`. Mỗi 256 weight dùng 128 byte mã và 4 byte metadata. Tách mảng mã và mảng cặp FP16 (scale, offset). Trong mỗi từ 32 bit, byte i chứa `q[i] | (q[i+4] << 4)` với i từ 0 đến 3. Hai phép tách nibble tạo hai toán hạng cho dot4. Thử gộp theo hàng Q/K/V/gate và gate/up FFN, giữ đúng thứ tự hàng của metadata.
 
-- **M=1** dùng GEMV Q4_K × INT8 dot4 sau khi qua kiểm sai số. Có thể chạy tuần tự để làm chuẩn cho prompt ngắn. **M>1** dùng GEMM tiled cho prefill, thử tile 64×64×128 với 256 thread. Xử lý đuôi theo M thật, không thêm token giả. Tái dùng activation đã lượng tử khi input, scale và layout trùng. Một quy tắc hiệu chỉnh min cho cả hai đường theo [K04](KERNEL_SPEC.md). Khi tất cả projection chạy W4A8, mỗi block chỉ cần bốn lần chuẩn bị activation K03 cho QKVG, Wo, Gate/Up và Down, cộng một lần sau norm cuối cho LM head. Không tạo ma trận trọng số FP16 thường trú. Đường W4A16 dot2 chỉ mở cho shape cần điều tra nếu W4A8 làm giảm chất lượng.
-- K10, K11 và K18 dùng chung phép tích lũy attention online FP32. Local và global khác khoảng vị trí hợp lệ và ánh xạ slot. Với M=1 đo cả nhóm nhỏ và chia đoạn theo [số workgroup](RESEARCH.md). Với nhiều query ưu tiên song song theo M. Tile K+V FP16 dài 64 cho một KV head tốn 32 KiB, hai tile dùng hết LDS trước scratch. Chỉ giữ logits cuối khi sinh thường. LM head, scale, softcap, argmax trên GPU. Dừng EOS 200001 hoặc EOT 200008. Chế độ kiểm thử có thể yêu cầu logits nhiều hàng.
-- Giữ bảng sin/cos của tối đa Umax vị trí cho một chunk, dùng lại qua mọi local. Không cấp phát trong vòng decode. Eager trước, HIP Graph chỉ sau khi đo chi phí launch. Hủy capture khi đổi địa chỉ, layout hoặc grid. Lỗi sau khi có thể đã ghi KV làm mất hiệu lực toàn request. Reset trước khi dùng lại, hủy context nếu lỗi HIP không phục hồi.
+Định dạng trên đĩa phải có version, revision nguồn, checksum, shape, dtype, offset và chiều dài từng vùng. Ghi little-endian với offset tường minh, không ghi trực tiếp struct C++. Thử căn vùng dữ liệu 4096 byte và tensor 256 byte. Chốt layout sau benchmark, cho phép loader từ chối version không tương thích.
 
-## Cache và ngân sách VRAM
+[MI50](https://rocm.docs.amd.com/en/docs-7.2.3/reference/gpu-arch-specs.html) có 60 CU, Wave64 và 64 KiB LDS/CU. Dùng C++20/HIP, tích vô hướng bằng `v_dot4_i32_i8`. Thử 8 lane × 32 weight và 32 lane × 8 weight mỗi nhóm. Hiệu chỉnh offset đúng một lần cho mỗi nhóm trước khi cộng các nhóm khác scale. Reduction nhiều wave cần đồng bộ qua LDS. Đo riêng GEMV, small-M và GEMM prefill, gồm cả chi phí A8.
 
-C là sức chứa tổng, tối đa 1.048.576. Chọn Umax lúc tạo context, mặc định min(C,512), cố định suốt phiên. Mỗi chunk có 1 ≤ M ≤ Umax và p+M ≤ C với p là số token đã commit. Kiểm trước khi ghi. Tách K và V theo [KV head, slot, 128], chiều cuối liên tục hoặc bốn block Q8_0.
+## Graph target dự kiến
 
-### Ghi một lần cho cả decode và prefill
+1. Tra embedding, chuẩn hóa rồi vào 52 block. Xử lý hệ số RMSNorm centered đúng một lần. Epsilon thường 1e-5, post-norm 1e-8.
+2. Sau input norm, lượng tử A8 chung cho Q/K/V/gate. GQA 32 Q và 2 KV head, mỗi head 128 chiều. Chuẩn hóa Q/K theo head, áp hệ số Q 3,87 đúng một lần. Giữ thứ tự half-split của Meta.
+3. Block đánh số từ 0. Block có `i % 4 == 3` dùng global NoPE. 39 block còn lại dùng RoPE theta 500000 và cửa sổ 2048. Nhân kết quả attention với sigmoid(gate) trước A8 và O. Post-norm rồi cộng residual.
+4. Pre-FFN norm → A8 → gate/up → SwiGLU → A8 → down → post-norm → residual. Sau block cuối, final norm → A8 → lm_head, áp output multiplier 0,19611613513818404 và softcap 20. Kiểm tra từng điểm với graph tham chiếu trước khi fuse.
 
-- 13 global ghi thẳng vào C slot. 39 local có cửa sổ logic W=2048 và **R=min(C,W+Umax)** slot vật lý. Với local, ghi K,V mới của layer cho toàn chunk vào t mod R trước attention trên cùng stream. Với query i, local chỉ đọc [max(0,i−W+1),i], global [0,i]. Tách local thành tối đa hai dải liên tục tại biên R. Không áp dụng bitmask 2047. RoPE và mask luôn dùng vị trí tuyệt đối.
-- Chứng minh an toàn với p token cũ và M token mới. Hợp các key cần đọc nằm trong [max(0,p−W+1),p+M−1], dài tối đa min(C,W−1+M) ≤ R. Ánh xạ modulo đơn ánh trên khoảng này. Không cần staging hay kernel copy để commit. Với Umax=512, chi phí tăng 19,5 MiB FP16 cho cả 39 local so với ring 2048 slot. Thiết kế này cũng giữ được W vị trí trước chunk nếu cần bỏ suffix tại T23.
-- Chỉ commit độ dài sau khi cả 52 layer và phần đầu ra yêu cầu hoàn tất, không có lỗi HIP hay lỗi số học. Kiểm cờ lỗi device tại điểm đồng bộ trả kết quả, không đồng bộ host theo từng nhóm 32. Lỗi sau ghi có thể phá phiên, buộc reset. ID vừa được chọn chưa có KV cho tới khi forward chính ID đó. ID đầu lấy từ prefill. Với prompt P>0, giới hạn phiên ở P+N≤C cho N ID sinh theo ngân sách đã đặt, dù ID cuối chưa cần forward. Khi nối lượt, so khớp toàn bộ prefix đã commit, kể cả template và cấu hình. Mặc định khi đầu vào thay đổi phần đã commit, reset rồi prefill lại. Không tự lùi ring. Giữ logits cuối hoặc kết quả greedy để xử lý hit toàn prefix mà không forward trùng.
+## KV và ngữ cảnh
 
-<a id="prefix"></a>
+Chuẩn Meta dùng BF16 cho SWA và fractional Q4 nhóm 32 cho global, K sau QK norm và V sau projection. Trên MI50 đo FP16 toàn bộ trước, sau đó thay riêng global bằng Q4. Kiểm chứng sai lệch khi thay BF16 bằng FP16.
 
-### Một mốc phục hồi prefix trong phiên · T27 tùy chọn
+[Plan](../src/plan.hpp) cấp SWA `min(capacity, 2048 + chunk)` slot mỗi lớp để ghi trước chunk mà vẫn giữ lịch sử. [Key ranges](../src/attention.hpp) tách tối đa hai vùng khi vòng đệm quay đầu. Global giữ toàn bộ prefix. Tại 1.048.576 token, riêng 13 lớp global cần 13 GiB FP16 hoặc 4,0625 GiB Q4 (20 byte/32 giá trị). Đây là dự toán payload. Khả năng chạy còn phụ thuộc workspace, băng thông và chất lượng.
 
-Với prefix dài P token đã commit, giữ nguyên vùng [0,P) của 13 global. Các nhánh chỉ ghi từ P trở đi. Chụp riêng các vị trí [max(0,P−2048),P) của 39 local theo thứ tự tuyệt đối cùng cấu hình, ID và logits cuối hoặc kết quả greedy. Dung lượng KV tăng 39·min(P,2048)·b_local, tối đa 78 MiB FP16 hoặc 41,4375 MiB Q8_0. Cộng riêng chi phí ID, logits và metadata.
+## Drafter tùy chọn
 
-1. Ưu tiên nối tiếp lịch sử hiện tại nếu khớp toàn bộ. Nếu rẽ nhánh, chỉ phục hồi khi cùng phiên, cùng model, template, cấu hình tính toán, layout KV, R và khớp chính xác P ID đầu sau render. Nếu ngắn hơn P hoặc chỉ trùng một phần, xử lý như cache miss.
-2. Chờ các phép ghi hoàn tất, khôi phục từng slot local t mod R và kết quả cuối tại P. Vô hiệu suffix global cũ qua độ dài hợp lệ và mask. Chỉ công bố lại P khi khôi phục thành công. Forward đúng phần mới, trả kết quả đã lưu nếu suffix rỗng.
-3. Reset phiên, thay cấu hình, lỗi sau ghi hoặc lỗi phục hồi làm mất hiệu lực mốc. Không chia sẻ KV giữa phiên, không lưu cache này ra đĩa. Khi không có mốc hợp lệ, dùng prefill từ đầu trên context hợp lệ.
-
-### Precision và giới hạn
-
-- P1 dùng FP16. QG dùng Q8_0 cho 13 global, giữ 39 local FP16. Q dùng Q8_0 toàn bộ. T21 so từng bước trên cùng kernel theo dtype của layer, không tạo bộ chuyển đổi cache giữa phiên. Lượng tử K sau norm và RoPE nếu có, V sau projection. Attention đọc đúng byte vừa ghi, giải mã trong tile. Không dùng Hadamard.
-- KV thường trú = 39·R·b_local + 13·C·b_global, b=1024 B cho FP16 hoặc 544 B cho Q8_0. C=131072 và Umax=512 cho P1/QG/Q lần lượt 1,720 / 0,958 / 0,914 GiB. Cộng payload gốc 15.673.149.440 B, chênh lệch layout từng tensor, alignment, partial softmax, residual, activation, logits, staging loader và runtime theo peak thực. Đo cấp phát riêng với traffic đọc hữu ích vì local chỉ đọc tối đa W.
-- Nếu thiếu bộ nhớ khi tạo context, giảm Umax theo lũy thừa hai đến 1, tính lại R và toàn bộ scratch rồi báo số byte thiếu nếu vẫn thất bại. Giữ nguyên C và dtype. Ghi Umax thực, không coi hai lượt khác Umax là A/B cùng cấu hình.
-
-## Quyết định
-
-[HIP](adr/0001-hip-gfx906.md) · [Q4_K](adr/0002-q4k-w4a8.md) · [Độc lập](adr/0003-standalone.md) · [KV](adr/0004-hybrid-kv-cache.md) · [Lịch](adr/0005-static-execution.md) · [Layout Wave64](adr/0006-wave64-layout.md)
+[Assistant 1966a87](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant/blob/1966a87abdb368b106ae19d1382667ecf6d0b928/packed_quant_config.json) có 36 ma trận W4, 45 tensor BF16, activation và KV BF16. Đóng gói riêng. [Config DFlash-2](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant/blob/1966a87abdb368b106ae19d1382667ecf6d0b928/config.json) dùng block 16, tap 1/13/25/37/49 và selector top-16. Đo riêng tác động của block 8, FP16 và A8. Giữ đường autoregressive độc lập.

@@ -1,5 +1,5 @@
 #pragma once
-#include "model.hpp"
+#include "plan.hpp"
 
 namespace muse {
 constexpr int segment_size = 2048;

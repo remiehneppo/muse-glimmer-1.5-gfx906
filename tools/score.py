@@ -1,4 +1,4 @@
-"""Compare two CPU fixtures on the same next-token targets, one shard at a time."""
+"""Compare two logit fixtures on the same next-token targets, one shard at a time."""
 
 import argparse
 import json
@@ -7,14 +7,14 @@ from pathlib import Path
 
 import numpy as np
 
-from .index import SHA
-from .reference import SHARD_ROWS
+SHARD_ROWS = 16
 
 
 def metadata(folder):
     with np.load(folder / "blocks.npz") as f:
-        if str(f["sha"]) != SHA:
-            raise ValueError("wrong model SHA256")
+        source = str(f["source"])
+        if not source or not str(f["mode"]):
+            raise ValueError("missing checkpoint revision or mode")
         ids = f["ids"]
         if (
             ids.ndim != 1
@@ -23,7 +23,7 @@ def metadata(folder):
             or np.any((ids < 0) | (ids >= 202048))
         ):
             raise ValueError("expected at least two valid IDs")
-        return ids, ("W4A8" if f["native"] else "dequant") + "-" + str(f["kv"])
+        return ids, {"source": source, "mode": str(f["mode"])}
 
 
 def shard(folder, start, ids):

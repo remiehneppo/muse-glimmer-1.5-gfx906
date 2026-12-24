@@ -4,7 +4,6 @@ from pathlib import Path
 
 import numpy as np
 
-from tools.index import SHA
 from tools.score import score
 
 
@@ -15,7 +14,7 @@ class Scoring(unittest.TestCase):
             ids = np.zeros(17, dtype="i4")
             for f in (a, b):
                 f.mkdir()
-                np.savez(f / "blocks.npz", ids=ids, native=f == b, kv="P1", sha=SHA)
+                np.savez(f / "blocks.npz", ids=ids, source="test", mode=f.name)
                 x = np.zeros((16, 202048), "f4")
                 x[:, 0:5] = 1
                 if f == b:
@@ -33,6 +32,6 @@ class Scoring(unittest.TestCase):
             np.savez(b / "head-0.npz", logits=x, nll=loss + 1)
             with self.assertRaisesRegex(ValueError, "NLL inconsistent"):
                 score(a, b)
-            np.savez(b / "blocks.npz", ids=ids + 1, native=True, kv="P1", sha=SHA)
+            np.savez(b / "blocks.npz", ids=ids + 1, source="test", mode="b")
             with self.assertRaisesRegex(ValueError, "different token"):
                 score(a, b)
