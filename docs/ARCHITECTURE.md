@@ -2,7 +2,9 @@
 
 ## Nguồn và phạm vi
 
-Dùng [Meta INT4 tại a40eef9](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/tree/a40eef960bfbb0afd41ced4ba1fc168f46d968bf). Shard 1–3 chứa phần text. Bỏ shard 4 chứa vision. [Cấu hình](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/blob/a40eef960bfbb0afd41ced4ba1fc168f46d968bf/config.json), [layout](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/blob/a40eef960bfbb0afd41ced4ba1fc168f46d968bf/packed_quant_config.json) và [recipe QAT](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/blob/a40eef960bfbb0afd41ced4ba1fc168f46d968bf/qat_quantization_spec.json) là chuẩn đối chiếu. Dùng tokenizer và template cùng revision.
+Chỉ dùng hai checkpoint QAT của Meta. Converter chỉ đổi cách lưu, không tìm lại lưới, scale hay offset. Lượng tử activation và KV trong lúc suy luận theo recipe của target là thao tác riêng.
+
+Target [meta-models/Muse-Glimmer-1.5-30B-INT4 tại a40eef9](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/tree/a40eef960bfbb0afd41ced4ba1fc168f46d968bf). Shard 1–3 chứa phần text. Bỏ shard 4 chứa vision. [Cấu hình](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/blob/a40eef960bfbb0afd41ced4ba1fc168f46d968bf/config.json), [layout](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/blob/a40eef960bfbb0afd41ced4ba1fc168f46d968bf/packed_quant_config.json) và [recipe QAT](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/blob/a40eef960bfbb0afd41ced4ba1fc168f46d968bf/qat_quantization_spec.json) là chuẩn đối chiếu. Dùng tokenizer và template cùng revision.
 
 Target có 52 block, hidden 6656, FFN 19968, vocab 202048. Có 418 ma trận × 3 tensor (packed, scale, offset) và 209 vector norm, tổng cộng 1463 tensor trước gộp. Payload text nguồn là 14.364.686.336 byte, xấp xỉ 13,38 GiB, chưa tính header, padding, KV hay scratch.
 
@@ -23,11 +25,56 @@ Target có 52 block, hidden 6656, FFN 19968, vocab 202048. Có 418 ma trận × 
 
 ## Layout và kernel dự kiến
 
-Converter ngoại tuyến tạo `glimmer-target.mi50`. Mỗi 256 weight dùng 128 byte mã và 4 byte metadata. Tách mảng mã và mảng cặp FP16 (scale, offset). Trong mỗi từ 32 bit, byte i chứa `q[i] | (q[i+4] << 4)` với i từ 0 đến 3. Hai phép tách nibble tạo hai toán hạng cho dot4. Thử gộp theo hàng Q/K/V/gate và gate/up FFN, giữ đúng thứ tự hàng của metadata.
+Converter ngoại tuyến tạo `glimmer-target.mi50`. Mỗi 256 weight dùng 128 byte mã và 4 byte metadata. Layout tham chiếu tách mảng mã và mảng cặp FP16 (scale, offset). Trong mỗi từ 32 bit, byte i chứa `q[i] | (q[i+4] << 4)` với i từ 0 đến 3. Hai phép tách nibble tạo hai toán hạng cho dot4. Thử gộp theo hàng Q/K/V/gate và gate/up FFN, giữ đúng thứ tự hàng của metadata.
 
 Định dạng trên đĩa phải có version, revision nguồn, checksum, shape, dtype, offset và chiều dài từng vùng. Ghi little-endian với offset tường minh, không ghi trực tiếp struct C++. Thử căn vùng dữ liệu 4096 byte và tensor 256 byte. Chốt layout sau benchmark, cho phép loader từ chối version không tương thích.
 
-[MI50](https://rocm.docs.amd.com/en/docs-7.2.3/reference/gpu-arch-specs.html) có 60 CU, Wave64 và 64 KiB LDS/CU. Dùng C++20/HIP, tích vô hướng bằng `v_dot4_i32_i8`. Thử 8 lane × 32 weight và 32 lane × 8 weight mỗi nhóm. Hiệu chỉnh offset đúng một lần cho mỗi nhóm trước khi cộng các nhóm khác scale. Reduction nhiều wave cần đồng bộ qua LDS. Đo riêng GEMV, small-M và GEMM prefill, gồm cả chi phí A8.
+[MI50](https://rocm.docs.amd.com/en/docs-7.2.3/reference/gpu-arch-specs.html) có 60 CU, Wave64 và 64 KiB LDS/CU. Dùng C++20/HIP, tích vô hướng bằng `v_dot4_i32_i8`. Một wave thực hiện reduction trong các nhóm lane. Khi nhiều wave cùng tính một kết quả, dùng LDS và barrier trong workgroup hoặc tách kernel để gộp giữa các workgroup.
+
+### Layout và chuyên biệt hóa theo shape
+
+M là số hàng activation. N và K là số hàng và số cột của weight trước khi pack. Dùng template C++ cho các shape nóng, giữ kernel tổng quát cho M lẻ, phần dư và profile thiếu. Chỉ bỏ kiểm tra biên khi chứng minh tile phủ đúng shape.
+
+| Phép chiếu | N × K | Thứ tự hàng cần kiểm |
+|---|---|---|
+| QKVG | 8704 × 6656 | Q, K, V, gate |
+| O | 6656 × 4096 | Thứ tự head sau attention |
+| Gate/up | 39936 × 6656 | Hai vùng riêng hoặc từng cặp cùng chỉ số |
+| Down | 6656 × 19968 | Đầu vào sau SwiGLU |
+| LM head | 202048 × 6656 | Thứ tự token ID |
+
+Thử layout riêng cho GEMV (M=1), small-M (2–16), GEMM prefill (M>16), embedding và LM head. Đây là phân vùng khởi đầu. Đo cả hai phía của mỗi ngưỡng. Embedding cần truy cập một hàng, LM head thường quét toàn vocab. Mỗi tensor có mã layout và quy tắc đảo hoán vị. Chỉ giữ thêm bản sao cho ma trận có lợi ích toàn bước sau khi tính chi phí nạp, VRAM, KV và scratch ở context mục tiêu.
+
+### Reduction và fusion FFN
+
+So hai kernel trên cùng mã A8. Gọi D[g,l] là dot INT32 cục bộ của lane l trong nhóm g và S[g] là tổng A8 của cả nhóm.
+
+- **Theo nhóm** — cộng D[g,l] bằng INT32 trước khi áp scale và offset như chuẩn CPU.
+- **Cuối hàng** — mỗi lane tích lũy FP32 `scale[g] * D[g,l]`. Đúng một lane phụ trách mỗi nhóm cộng thêm `scale[g] * offset[g] * S[g]`. Cộng các lane của hàng rồi nhân sx. Kiểm cả nhóm chia qua nhiều vòng lặp. Đối chiếu dot cục bộ, sai số FP32 và thời gian, đặc biệt ở K=19968.
+
+Giữ đường FFN tách kernel làm chuẩn. Thử lần lượt năm bước sau, đo từng lần gộp.
+
+1. Gộp RMSNorm, lượng tử A8 và tổng nhóm sau khi đã có thống kê toàn hàng.
+2. Ghép hàng gate/up, tính SwiGLU ngay khi có cả hai kết quả, lưu z và amax cục bộ.
+3. Gộp amax trên đủ 19968 phần tử mỗi token rồi lượng tử z và tính tổng nhóm cho down.
+4. Tính down và tổng bình phương cục bộ.
+5. Gộp tổng bình phương, post-norm rồi cộng residual. Kiểm trace trước và sau từng điểm gộp.
+
+### Autotuner gfx906
+
+Sinh tổ hợp hợp lệ theo tài nguyên và shape. Đo từng nhóm tham số trước khi phối hợp các cấu hình tốt.
+
+| Tham số | Ứng viên ban đầu |
+|---|---|
+| Lane/hàng và hàng/wave | 8, 16, 32, 64 lane tương ứng 8, 4, 2, 1 hàng khi chia đều Wave64 |
+| Workgroup và vector load | 64, 128, 256 thread · 64 hoặc 128 bit nếu đủ căn chỉnh |
+| Vòng K | Unroll 1, 2, 4 · prefetch trước 0, 1, 2 tile |
+| Dữ liệu | A8 qua cache hoặc LDS · metadata tách hoặc xen kẽ · hai cách reduction |
+| Tile GEMM (M × N) | 32×64, 64×64, 64×128 |
+
+Loại cấu hình vượt LDS, sai căn chỉnh, sai shape hoặc sai kết quả trước khi xếp hạng. Ghi VGPR, SGPR, scratch và spill. So thời gian cả bước có A8 và chi phí chuyển layout. Giới hạn số specialization theo lợi ích đo được và kích thước binary.
+
+Profile dự kiến ở `profiles/gfx906/muse-glimmer-1.5-30b.json`. Khóa theo thiết bị, ROCm, compiler và flags, phiên bản kernel, revision model, layout, phép toán, M/N/K và dtype. Lưu mã kernel thắng, tham số, sai số và số đo lặp. Nếu profile thiếu, cũ hoặc không khớp layout đã nạp, chạy kernel tham chiếu tương thích. Kiểm lại khi đổi toolchain.
 
 ## Graph target dự kiến
 
@@ -36,12 +83,25 @@ Converter ngoại tuyến tạo `glimmer-target.mi50`. Mỗi 256 weight dùng 12
 3. Block đánh số từ 0. Block có `i % 4 == 3` dùng global NoPE. 39 block còn lại dùng RoPE theta 500000 và cửa sổ 2048. Nhân kết quả attention với sigmoid(gate) trước A8 và O. Post-norm rồi cộng residual.
 4. Pre-FFN norm → A8 → gate/up → SwiGLU → A8 → down → post-norm → residual. Sau block cuối, final norm → A8 → lm_head, áp output multiplier 0,19611613513818404 và softcap 20. Kiểm tra từng điểm với graph tham chiếu trước khi fuse.
 
+### LM head và sampling
+
+Prefill thông thường chỉ chiếu vị trí cuối. Khi cần trace, chấm PPL hoặc verify, trả đủ các vị trí cần thiết. Greedy gộp projection với argmax cục bộ rồi chọn toàn cục sau multiplier và softcap, hòa chọn ID nhỏ hơn. Sampling chạy top-k và lấy mẫu trên GPU theo cấu hình đã hỗ trợ, dùng đường logits đầy đủ nếu phép lọc cần cả phân phối. Giữ trạng thái RNG và token trên GPU, chỉ trả ID khi sinh thường. So với logits đầy đủ trên cùng dữ liệu và seed.
+
+### Lịch chạy
+
+Khởi đầu bằng một HIP stream, cấp phát workspace trước decode, không cấp phát hay đồng bộ host theo layer. Truyền vị trí, độ dài và trạng thái sampler qua buffer thiết bị. Đo khoảng trống giữa launch trước khi thử HIP Graphs với shape cố định. Khi shape, địa chỉ hoặc cấu hình thay đổi, dùng đường chạy thường hoặc capture lại. Chỉ thử persistent kernel nếu vẫn còn chi phí điều phối đáng kể sau các bước trên.
+
 ## KV và ngữ cảnh
 
 Chuẩn Meta dùng BF16 cho SWA và fractional Q4 nhóm 32 cho global, K sau QK norm và V sau projection. Trên MI50 đo FP16 toàn bộ trước, sau đó thay riêng global bằng Q4. Kiểm chứng sai lệch khi thay BF16 bằng FP16.
 
 [Plan](../src/plan.hpp) cấp SWA `min(capacity, 2048 + chunk)` slot mỗi lớp để ghi trước chunk mà vẫn giữ lịch sử. [Key ranges](../src/attention.hpp) tách tối đa hai vùng khi vòng đệm quay đầu. Global giữ toàn bộ prefix. Tại 1.048.576 token, riêng 13 lớp global cần 13 GiB FP16 hoặc 4,0625 GiB Q4 (20 byte/32 giá trị). Đây là dự toán payload. Khả năng chạy còn phụ thuộc workspace, băng thông và chất lượng.
 
-## Drafter tùy chọn
+### GQA và prefix cache
 
-[Assistant 1966a87](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant/blob/1966a87abdb368b106ae19d1382667ecf6d0b928/packed_quant_config.json) có 36 ma trận W4, 45 tensor BF16, activation và KV BF16. Đóng gói riêng. [Config DFlash-2](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant/blob/1966a87abdb368b106ae19d1382667ecf6d0b928/config.json) dùng block 16, tap 1/13/25/37/49 và selector top-16. Đo riêng tác động của block 8, FP16 và A8. Giữ đường autoregressive độc lập.
+- **Chia sẻ KV.** Cho 1, 2, 4 hoặc 8 Q head cùng KV head dùng chung tile trong workgroup. Với Q4, thử giải mã một lần rồi dùng lại. Kết hợp chia đoạn global và gộp softmax bằng max, tổng mũ và tổng vector có trọng số của từng đoạn. So với một head/workgroup theo context, kiểm mặt nạ, LDS, VGPR, số workgroup và thời gian.
+- **Tái sử dụng trong phiên.** Lưu chuỗi ID đã thực sự ghi KV và vị trí tuyệt đối. Chỉ xử lý hậu tố nếu toàn bộ lịch sử đã ghi là tiền tố chính xác của prompt mới và model, tokenizer, chế độ KV còn khớp. Token vừa lấy mẫu nhưng chưa ghi KV vẫn thuộc hậu tố. Nếu hậu tố rỗng, dùng lại logits cuối hợp lệ hoặc tính lại. Nếu prompt ngắn hơn, phân nhánh, đổi cấu hình hoặc reset, xóa trạng thái và tính lại. Không lùi con trỏ qua dữ liệu SWA đã bị ghi đè. Hoãn snapshot và chia sẻ nhiều phiên.
+
+## Drafter W4A16 tùy chọn
+
+[meta-models/Muse-Glimmer-1.5-30B-INT4-assistant tại 1966a87](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant/blob/1966a87abdb368b106ae19d1382667ecf6d0b928/packed_quant_config.json) có 36 ma trận W4, 45 tensor BF16, activation và KV BF16. Đóng gói riêng. [Config DFlash-2](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant/blob/1966a87abdb368b106ae19d1382667ecf6d0b928/config.json) dùng block 16, tap 1/13/25/37/49 và selector top-16. Trường target của assistant chỉ định đúng checkpoint trên. Giữ activation và KV BF16, không áp A8 của target cho assistant. Đo block 8 riêng sau khi xác minh block 16. Giữ đường autoregressive độc lập.

@@ -2,15 +2,43 @@
 
 Ưu tiên target text trên một MI50 32 GiB, batch một người dùng. [Kiến trúc](ARCHITECTURE.md) quy định dữ liệu và số học. [Bảng ticket](tickets/README.md) là nơi duy nhất cập nhật tiến độ.
 
+## Nguồn trọng số cố định
+
+- **P0–P4** dùng `meta-models/Muse-Glimmer-1.5-30B-INT4` (W4A8) cho target chạy độc lập.
+- **P5** nạp thêm `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant` (W4A16) để đề xuất token. Target xác minh kết quả.
+
+Dùng đúng [revision đã ghim](ARCHITECTURE.md) của từng model. Chỉ repack, không lượng tử lại trọng số. Nghiệm thu bằng cách đảo layout và so bit mã INT4, scale và offset với checkpoint gốc.
+
+## Lộ trình
+
 | Giai đoạn | Kết quả cần có trước khi đi tiếp |
 |---|---|
 | P0 · Nguồn và thiết bị | Ghim và kiểm checkpoint, tokenizer. Chạy probe GPU trước benchmark. Có thể làm P1 trên CPU trong lúc chờ card |
 | P1 · Converter và chuẩn CPU | Đảo được toàn bộ layout, bảo toàn bit, có chuẩn projection và trace theo lớp. Thử định dạng trong RAM trước khi khóa ABI |
-| P2 · HIP | Chọn layout theo phép đo FFN và attention projection, kiểm độ chính xác, đóng phiên bản file target đầu tiên |
-| P3 · Autoregressive | Chạy 52 block, CLI, prefill, decode và reset với KV FP16. Chốt chất lượng và hiệu năng target độc lập |
+| P2a · Microbenchmark | Có kernel tham chiếu, GEMV W4A8 và báo cáo đúng/sai trước khi đo tốc độ |
+| P2b · Autotuner | So layout, reduction, specialization và fusion FFN trên gfx906. Giữ cấu hình tốt cho decode |
+| P2c · Prefill | Đo small-M và GEMM, chốt ngưỡng dispatch, layout và phiên bản file sau khi tính cả VRAM |
+| P3a · Graph | Chạy 52 block với KV FP16, kiểm GQA dùng chung tile và trace từng lớp |
+| P3b · Sinh token | CLI, LM head, greedy và sampling trên GPU. Đo target độc lập với prefix cache tắt |
+| P3c · Phiên | Tái dùng prefix trước khi tích hợp drafter. Đo TTFT, giảm đồng bộ, thử HIP Graphs nếu cần |
 | P4 · Context dài | So KV global Q4 với FP16. Công bố context lớn nhất đã chạy đạt cả chất lượng và giới hạn VRAM |
 | P5 · DFlash-2 | Chỉ bật drafter nếu tăng tốc toàn chu kỳ và xác minh đúng token |
-| P6 · PTQ có điều kiện | Chỉ mở khi có bằng chứng nút thắt ở lưới weight, nguồn trước quant và dữ liệu calibration độc lập |
+| P6 · Tùy chọn | Thử persistent kernel khi profiler xác nhận chi phí điều phối còn lớn. Đánh giá trên target độc lập, không cần hoàn thành DFlash-2 |
+
+**Ngoài phạm vi hiện tại** gồm tự lượng tử hoặc huấn luyện lại trọng số, W4A4/W3A8/W2A8, multi-GPU, CPU offload, vision, GGUF tổng quát, nhiều kiến trúc model và continuous batching nhiều người dùng. Hoãn HTTP server đến khi engine ổn định. Chỉ xem xét assembly thủ công nếu có bằng chứng hạn chế từ compiler HIP.
+
+## Benchmark và kiểm tra hồi quy
+
+Xây `muse-bench` từ P2a và bổ sung phép đo khi từng thành phần chạy được. Đây là công cụ dự kiến. [Hướng dẫn build](BUILD.md) chỉ liệt kê lệnh hiện có.
+
+| Phạm vi | Phép đo bắt buộc khi có thành phần tương ứng |
+|---|---|
+| Thiết bị | hardware, bandwidth, dot4, launch rỗng và copy. Lưu log probe làm mốc trên từng stack |
+| Kernel | unpack, activation, GEMV, GEMM, attention. Đo thời gian, GB/s theo byte layout, TOPS logic theo 2MNK cho projection, VGPR, SGPR, LDS, scratch và spill |
+| Graph | FFN, block và cả 52 lớp. Ghi latency từng phần, số launch, khoảng trống GPU, peak VRAM và sai số so với chuẩn |
+| Ứng dụng | Prefill, decode, TTFT lạnh và khi nối prefix, tok/s, số token thực sự xử lý, token/J nếu đo được năng lượng, chất lượng và thời gian toàn chu kỳ draft/verify |
+
+Lưu báo cáo JSON theo revision, thiết bị, stack, shape, context, layout và chế độ KV. Giữ kernel đơn giản làm chuẩn số học và bản tốt đã đo làm mốc tốc độ. Chốt ngưỡng sai số và mức dao động thời gian từ các lần chạy lặp trước khi tuning. Loại mọi cấu hình sai số học. Khi p50 hoặc p95 xấu hơn mốc quá ngưỡng, đo lại xen kẽ cùng điều kiện và giữ mặc định cũ nếu xác nhận hồi quy. Profile không khớp phải dùng đường dự phòng đã kiểm.
 
 ## Đối chứng
 
@@ -24,7 +52,7 @@ Làm theo `docs/BUILD.md` trong worktree đó. Đối chứng này chưa đượ
 
 ## Quy trình nghiệm thu
 
-1. Ghi revision code, hash dữ liệu, compiler, driver, GPU, xung, nhiệt độ và cấu hình. Tách calibration, tuning và holdout. Chốt ngưỡng chất lượng trước khi mở holdout.
+1. Ghi revision code, hash dữ liệu, compiler, driver, GPU, xung, nhiệt độ và cấu hình. Tách tập tuning và holdout. Chốt ngưỡng chất lượng trước khi mở holdout.
 2. Kiểm tuyệt đối mã, bit scale/offset, tổng nhóm và dot INT32. Với output FP32 đo sai số L2 tương đối và sai số tuyệt đối cực đại, dùng sai số tuyệt đối khi chuẩn bằng 0. So riêng logits với chuẩn Meta, báo PPL, cosine, top-1, top-5 và vị trí lệch đầu tiên. Chấm thêm code, tiếng Việt và tool calling.
 3. Benchmark cùng đầu vào sau warm-up, xen kẽ các biến thể, ghi số lần và p50/p95. Tách thời gian convert, tải, TTFT, prefill, decode, peak VRAM và điện năng nếu đo được. Báo GB/s theo byte thực của layout. Đo cả thời gian toàn bước gồm A8, KV, lm_head và chọn token.
 4. Chỉ đổi mặc định khi đạt ngưỡng chất lượng và cải thiện thời gian hoặc bộ nhớ theo workload đã chốt. Ghi log và giới hạn còn lại vào ticket. Không dùng peak lý thuyết hoặc kết quả cross-compile làm số đo runtime.
