@@ -102,8 +102,8 @@ __global__ void pipeline_gemv(const uint32_t *codes, const Params *params, const
 
 // Four rows per block. Every lane in a half wave owns eight adjacent columns.
 template <Mode mode>
-__global__ void gemv(const uint32_t *codes, const Params *params, const uint32_t *a,
-                     const int32_t *sums, float sx, int groups, float *out) {
+__device__ __forceinline__ float gemv_row(const uint32_t *codes, const Params *params, const uint32_t *a,
+                     const int32_t *sums, float sx, int groups) {
     unsigned lane = threadIdx.x % 32, slot = threadIdx.x / 32, row = blockIdx.x * 4 + slot;
     __shared__ float lut[4][16];
     float total = 0;
@@ -148,7 +148,14 @@ __global__ void gemv(const uint32_t *codes, const Params *params, const uint32_t
     if constexpr (mode == GroupedRow)
         for (int d = 16; d; d /= 2)
             total += __shfl_down(total, d, 32);
-    if (!lane)
-        out[row] = total * sx;
+    return total * sx;
+}
+
+template <Mode mode>
+__global__ void gemv(const uint32_t *codes, const Params *params, const uint32_t *a,
+                     const int32_t *sums, float sx, int groups, float *out) {
+    float value = gemv_row<mode>(codes, params, a, sums, sx, groups);
+    if (threadIdx.x % 32 == 0)
+        out[blockIdx.x * 4 + threadIdx.x / 32] = value;
 }
 } // namespace muse

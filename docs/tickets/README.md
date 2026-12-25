@@ -9,7 +9,7 @@ Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối đ
 | [P0 · Nguồn và thiết bị](P0-foundation.md) | 4/5 | 12/15 | — |
 | [P1 · Converter và chuẩn CPU](P1-converter.md) | 8/8 | 24/24 | — |
 | [P2a · Microbenchmark và GEMV](P2a-gemv.md) | 0/7 | 4/21 | [P2a-01](P2a-gemv.md#p2a-01) |
-| [P2b · Autotuner và FFN](P2b-autotuner.md) | 0/7 | 11/21 | — |
+| [P2b · Autotuner và FFN](P2b-autotuner.md) | 0/7 | 13/21 | — |
 | [P2c · Small-M và prefill](P2c-gemm.md) | 0/5 | 0/15 | — |
 | [P3a · Graph target và attention](P3a-graph.md) | 0/9 | 3/27 | — |
 | [P3b · Sinh token và đối chứng](P3b-generation.md) | 0/5 | 2/15 | — |
@@ -17,7 +17,7 @@ Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối đ
 | [P4 · KV global và context dài](P4-kv-cache.md) | 0/5 | 2/15 | — |
 | [P5 · DFlash-2 tùy chọn](P5-dflash.md) | 0/8 | 0/24 | — |
 | [P6 · Persistent kernel có điều kiện](P6-persistent.md) | 0/2 | 0/6 | — |
-| **Target P0–P4** | **12/55** | **59/165** | |
+| **Target P0–P4** | **12/55** | **61/165** | |
 | **Tùy chọn P5–P6** | **0/10** | **0/30** | |
 
 - [P0-05](P0-foundation.md#p0-05) · Máy build chưa có /dev/kfd. Cần MI50 32 GiB để dispatch.

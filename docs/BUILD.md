@@ -399,3 +399,23 @@ Lệnh đầu kiểm đầu ra toàn 0, cực đại âm ở phần tử cuối 
 [CPU](results/p2b-swiglu-cpu.json) kiểm 406 ca. Đường tách và gộp phải khớp bit ở z, scale FP16, từng mã A8 và tổng INT32 của 78 nhóm. C++ kiểm lại bộ lượng tử hóa với kết quả NumPy trên cùng z chuẩn. Khi so z tính bằng C++ với chuẩn Meta, sai số L2 tương đối phải dưới 1e-5. Báo riêng các thay đổi sau lượng tử hóa qua `scale_changed`, `codes_changed` và `sums_changed`. Trên tập đã chạy, cả ba đều bằng 0.
 
 Trên MI50 thay `build-ref/muse-check-swiglu` bằng `build-native-hip/muse-swiglu` và đổi tệp đầu ra. Bộ đo kiểm từng cực đại cục bộ rồi đo 60 lượt xen kẽ sau 6 lượt làm nóng mỗi cách. Thời gian HIP event bao gồm ghi z 79.872 byte và các kernel nối tiếp trên cùng stream, từ gate/up đã có trong VRAM đến A8 và tổng nhóm. Chưa đo trên MI50.
+
+## Down và post-norm
+
+~~~sh
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=6 python -m tools.bench_down build-ref/muse-check-down \
+  --target .local/target --fixtures .local/fixtures --kernel build-ref/libmuse-reference.so \
+  > .local/down-cpu.jsonl
+~~~
+
+Trên MI50 thay chương trình kiểm CPU bằng `build-native-hip/muse-down` và đổi tệp đầu ra. Mỗi ca lấy token cuối của vi, code hoặc tool tại block 0, 1, 2, 3, 48 và 51. Bộ kiểm lấy SwiGLU từ trace Meta, lượng tử hóa A8 và dùng trọng số down từ checkpoint gốc. Trước khi tạo tệp tạm, phải khôi phục đúng từng byte của `ffn` và `x` bằng đường chuẩn Meta. Post-norm trước residual được tính lại bằng NumPy vì trace không lưu riêng điểm này.
+
+[Số liệu CPU](results/p2b-down-cpu.jsonl) gồm 18 vị trí × 3 chế độ. Bảng ghi sai số L2 tương đối lớn nhất so với chuẩn Meta tại từng điểm. Mỗi cột lấy cực đại riêng.
+
+| Chế độ | Down | Post-norm | Sau residual |
+|---|---:|---:|---:|
+| Meta | 4,62e-9 | 1,17e-7 | 6,40e-8 |
+| BF16 LUT | 4,62e-9 | 1,17e-7 | 6,40e-8 |
+| Grouped | 1,27e-3 | 1,44e-3 | 6,92e-4 |
+
+Bộ đo HIP so cách tách ba launch với cách gộp hai launch. Cả hai ghi 6.656 giá trị down FP32 và 1.664 tổng bình phương cục bộ FP32. Bản gộp tránh đọc lại 26.624 byte down để tính tổng cục bộ. Trước khi đo, hai cách phải khớp từng bit ở down, các tổng cục bộ, post-norm và đầu ra. Kiểm riêng phép cộng residual và đối chiếu với mô phỏng CPU. Mỗi cách chạy nóng 6 lượt rồi đo 60 lượt xen kẽ, gồm ghi post-norm để kiểm tra. Thời gian bắt đầu khi đã có A8 của SwiGLU. Còn đo FFN trọn vẹn và kiểm trên MI50.

@@ -5,11 +5,11 @@ R="${ROCM_PATH:-/opt/rocm}"
 out="${1:-build-hip/isa}"
 mkdir -p "$out"
 revision=$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("tools/target.json").read_text())["revision"])')
-for unit in probe bench unpack norm gate_up swiglu; do
+for unit in probe bench unpack norm gate_up swiglu down; do
     stem="$out/$unit"
     flags=()
     if [[ $unit == norm || $unit == swiglu ]]; then flags=(-ffp-contract=off); fi
-    if [[ $unit == bench || $unit == gate_up ]]; then
+    if [[ $unit == bench || $unit == down || $unit == gate_up ]]; then
         flags=(-ffp-contract=off "-DMUSE_REVISION=\"$revision\"" '-DMUSE_FLAGS="isa"')
     fi
     "$R/lib/llvm/bin/clang++" --rocm-path="$R" --offload-arch=gfx906 -O3 -std=gnu++20 \
@@ -93,3 +93,11 @@ done
 test "$(grep -c '\.wavefront_size:' "$out/swiglu.metadata")" -eq 4
 grep -q 'v_rndne_f32' "$out/swiglu.isa"
 grep -q 'v_cvt_f16_f32' "$out/swiglu.isa"
+for mode in 0 1 2; do
+    grep -q "down_partial.*ModeE${mode}E" "$out/down.metadata"
+done
+grep -q 'post_norm' "$out/down.metadata"
+grep -q 'separate_partial' "$out/down.metadata"
+awk '/>:/ {active = /down_partial.*ModeE1E/}
+     active && /v_dot4_i32_i8/ {++count}
+     END {exit !(count >= 2)}' "$out/down.isa"
