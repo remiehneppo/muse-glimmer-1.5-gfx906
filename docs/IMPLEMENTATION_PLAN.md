@@ -9,6 +9,8 @@
 
 Dùng đúng [revision đã ghim](ARCHITECTURE.md) của từng model. Chỉ repack, không lượng tử lại trọng số. Nghiệm thu bằng cách đảo layout và so bit mã INT4, scale và offset với checkpoint gốc.
 
+P7 thử adapter rời trên target, giữ nguyên hai checkpoint và định dạng `.mi50` v1.
+
 ## Lộ trình
 
 Bảng mô tả mục tiêu nghiệm thu. Các bước độc lập có thể triển khai song song theo phụ thuộc từng ticket. [Mã hiện có](ARCHITECTURE.md) cho phép kiểm mẫu và chuẩn CPU trước khi có MI50. [P0-05](tickets/P0-foundation.md#p0-05) cần hoàn tất trước khi lấy mốc phần cứng.
@@ -26,8 +28,29 @@ Bảng mô tả mục tiêu nghiệm thu. Các bước độc lập có thể tr
 | P4 · Context dài | So KV global Q4 với FP16. Công bố context lớn nhất đã chạy đạt cả chất lượng và giới hạn VRAM |
 | P5 · DFlash-2 | Chỉ bật drafter nếu tăng tốc toàn chu kỳ và xác minh đúng token |
 | P6 · Tùy chọn | Thử persistent kernel khi profiler xác nhận chi phí điều phối còn lớn. Đánh giá trên target độc lập, không cần hoàn thành DFlash-2 |
+| P7 · LoRA tùy chọn | Kiểm ba adapter trên CPU, tích hợp vào target và so A/B trên MI50. Có thể bắt đầu kiểm nguồn ngay sau P0-02, độc lập với P5 và P6 |
 
 **Ngoài phạm vi hiện tại** gồm tự lượng tử hoặc huấn luyện lại trọng số, W4A4/W3A8/W2A8, multi-GPU, CPU offload, vision, GGUF tổng quát, nhiều kiến trúc model và continuous batching nhiều người dùng. Hoãn HTTP server đến khi engine ổn định. Chỉ xem xét assembly thủ công nếu có bằng chứng hạn chế từ compiler HIP.
+
+## P7 · Thử ba adapter LoRA
+
+Quyết định ngày 25/12/2026 giữ Meta INT4 gốc làm chuẩn, nạp riêng từng adapter khi suy luận. Mặc định tắt. Giữ đủ ba ứng viên để so sánh. [Checklist P7](tickets/P7-adapters.md) theo dõi triển khai. [Manifest](results/p7-adapters.json) ghi tên tệp, revision, dung lượng và SHA-256. Chỉ dùng tệp adapter độc lập trong mỗi repo.
+
+| Nguồn đã ghim | Định dạng | Rank | Phạm vi | Byte trọng số |
+|---|---|---:|---|---:|
+| [AtomicChat](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF/tree/e7a89419e5ef0e888720dd2eca9c7e76fdbfb9a2) | GGUF FP32 | 1 | o_proj, down_proj và embedding | 8.624.800 |
+| [mrfakename](https://huggingface.co/mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF/tree/765cb7ae2727d12af19b7b1ab97ff3bab1cf8e64) | GGUF FP32 | 2 | o_proj và down_proj | 15.563.232 |
+| [meepen Heretic V2](https://huggingface.co/meepen/Muse-Glimmer-1.5-30B-heretic-v2-lora/tree/e4092260f28f795d9a9f68b91c160e264e355a98) | PEFT Safetensors FP32 | 8 | o_proj và down_proj | 62.224.320 |
+
+Cả ba có cặp tensor cho hai phép chiếu trên 52 lớp. Header phù hợp về kích thước. Cấu hình meepen khai báo base Muse-Glimmer-1.5-30B, chưa xác nhận hiệu quả trên bản INT4 QAT. Số đo do nhà phát hành công bố và lượt tải repository không thay thế phép đo trong dự án.
+
+[Loader CPU](BUILD.md#kiểm-lora-trên-cpu) đã đối chiếu phần hiệu chỉnh của từng module với GGML hoặc PEFT. [Đã chạy 52 lớp trên CPU](results/p7-trace.json) cho 12 cấu hình trên ba chuỗi cố định ở hệ số 0,75. Ưu tiên giữ đầu vào FP32 cho LoRA khi triển khai HIP. Còn kiểm trên MI50, kiểm KV thật sau khi chuyển adapter và đánh giá trên tập độc lập.
+
+**Ma trận A/B** gồm 4 trạng thái (tắt, AtomicChat, mrfakename, meepen) × 3 nhánh (`meta`, `bf16_lut`, `grouped`). Dùng cùng prompt, tokenizer, seed, chế độ reasoning, KV và stack. Tắt drafter và prefix cache khi đo mốc. Chạy kiểm cache ở bộ thử riêng.
+
+1. So từng trạng thái với `meta` tắt adapter để báo thay đổi tổng thể. Dùng cùng chuỗi token khi đo sai lệch logits, KL và PPL.
+2. Giữ cùng adapter và hệ số, so từng nhánh với `meta` tương ứng để tách sai số kernel. Giữ cùng nhánh, so bật với tắt để đo chi phí adapter.
+3. Đánh giá khả năng trả lời, độ chính xác và tỷ lệ từ chối trên tập độc lập, tách theo ngôn ngữ và tác vụ. Đo TTFT, token/s, p50/p95 và VRAM trên cùng MI50. Chưa chọn adapter mặc định hay merge vào W4.
 
 ## Benchmark và kiểm tra hồi quy
 

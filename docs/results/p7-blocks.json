@@ -1,0 +1,164 @@
+[
+  {
+    "task": "vi",
+    "adapter": "AtomicChat",
+    "strength": 0.75,
+    "tokens": 10,
+    "zero_and_off_exact": true,
+    "layer": 0,
+    "change_rel_l2": 0.07877523775917955
+  },
+  {
+    "task": "vi",
+    "adapter": "AtomicChat",
+    "strength": 0.75,
+    "tokens": 10,
+    "zero_and_off_exact": true,
+    "layer": 2,
+    "change_rel_l2": 0.011932002046146422
+  },
+  {
+    "task": "code",
+    "adapter": "AtomicChat",
+    "strength": 0.75,
+    "tokens": 11,
+    "zero_and_off_exact": true,
+    "layer": 0,
+    "change_rel_l2": 0.08552944562436744
+  },
+  {
+    "task": "code",
+    "adapter": "AtomicChat",
+    "strength": 0.75,
+    "tokens": 11,
+    "zero_and_off_exact": true,
+    "layer": 2,
+    "change_rel_l2": 0.012875837364031327
+  },
+  {
+    "task": "tool",
+    "adapter": "AtomicChat",
+    "strength": 0.75,
+    "tokens": 46,
+    "zero_and_off_exact": true,
+    "layer": 0,
+    "change_rel_l2": 0.05181743018751919
+  },
+  {
+    "task": "tool",
+    "adapter": "AtomicChat",
+    "strength": 0.75,
+    "tokens": 46,
+    "zero_and_off_exact": true,
+    "layer": 2,
+    "change_rel_l2": 0.018072683884629348
+  },
+  {
+    "task": "vi",
+    "adapter": "mrfakename",
+    "strength": 0.75,
+    "tokens": 10,
+    "zero_and_off_exact": true,
+    "layer": 0,
+    "change_rel_l2": 0.05731103158860491
+  },
+  {
+    "task": "vi",
+    "adapter": "mrfakename",
+    "strength": 0.75,
+    "tokens": 10,
+    "zero_and_off_exact": true,
+    "layer": 2,
+    "change_rel_l2": 0.011871954881370307
+  },
+  {
+    "task": "code",
+    "adapter": "mrfakename",
+    "strength": 0.75,
+    "tokens": 11,
+    "zero_and_off_exact": true,
+    "layer": 0,
+    "change_rel_l2": 0.06522683845347389
+  },
+  {
+    "task": "code",
+    "adapter": "mrfakename",
+    "strength": 0.75,
+    "tokens": 11,
+    "zero_and_off_exact": true,
+    "layer": 2,
+    "change_rel_l2": 0.011985648783758131
+  },
+  {
+    "task": "tool",
+    "adapter": "mrfakename",
+    "strength": 0.75,
+    "tokens": 46,
+    "zero_and_off_exact": true,
+    "layer": 0,
+    "change_rel_l2": 0.04311533527314599
+  },
+  {
+    "task": "tool",
+    "adapter": "mrfakename",
+    "strength": 0.75,
+    "tokens": 46,
+    "zero_and_off_exact": true,
+    "layer": 2,
+    "change_rel_l2": 0.019822698577882065
+  },
+  {
+    "task": "vi",
+    "adapter": "meepen",
+    "strength": 0.75,
+    "tokens": 10,
+    "zero_and_off_exact": true,
+    "layer": 0,
+    "change_rel_l2": 0.0
+  },
+  {
+    "task": "vi",
+    "adapter": "meepen",
+    "strength": 0.75,
+    "tokens": 10,
+    "zero_and_off_exact": true,
+    "layer": 2,
+    "change_rel_l2": 1.1516873623262358e-09
+  },
+  {
+    "task": "code",
+    "adapter": "meepen",
+    "strength": 0.75,
+    "tokens": 11,
+    "zero_and_off_exact": true,
+    "layer": 0,
+    "change_rel_l2": 0.0
+  },
+  {
+    "task": "code",
+    "adapter": "meepen",
+    "strength": 0.75,
+    "tokens": 11,
+    "zero_and_off_exact": true,
+    "layer": 2,
+    "change_rel_l2": 9.838522861354564e-10
+  },
+  {
+    "task": "tool",
+    "adapter": "meepen",
+    "strength": 0.75,
+    "tokens": 46,
+    "zero_and_off_exact": true,
+    "layer": 0,
+    "change_rel_l2": 0.0
+  },
+  {
+    "task": "tool",
+    "adapter": "meepen",
+    "strength": 0.75,
+    "tokens": 46,
+    "zero_and_off_exact": true,
+    "layer": 2,
+    "change_rel_l2": 2.725057715253029e-09
+  }
+]

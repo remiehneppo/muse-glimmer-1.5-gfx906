@@ -1,6 +1,6 @@
 # MI-Kernel
 
-Dự án phát triển engine suy luận văn bản cho **Muse Glimmer 1.5 30B trên một AMD Instinct MI50 32 GiB (gfx906)**. Chỉ dùng trọng số QAT chính thức của Meta. Khi đổi layout cho Wave64 phải giữ nguyên mã INT4, scale và offset. Target dùng W4A8, assistant DFlash-2 tùy chọn dùng W4A16.
+Dự án phát triển engine suy luận văn bản cho **Muse Glimmer 1.5 30B trên một AMD Instinct MI50 32 GiB (gfx906)**. Trọng số nền là QAT chính thức của Meta. Khi đổi layout cho Wave64 phải giữ nguyên mã INT4, scale và offset. Target dùng W4A8, assistant DFlash-2 tùy chọn dùng W4A16.
 
 **Đã có converter Safetensors → .mi50, kiểm tokenizer, trace 52 lớp W4A8 trên CPU, probe HIP, [kiểm tách mã W4](docs/BUILD.md#kiểm-tách-mã-w4), [RMSNorm và A8](docs/BUILD.md#rmsnorm-và-a8) và bộ đo GEMV với [danh mục kernel](docs/BUILD.md#danh-mục-kernel-gemv).** Đã cross-compile cho gfx906. Chưa có số đo trên MI50 hoặc CLI sinh văn bản.
 
@@ -9,7 +9,13 @@ Dự án phát triển engine suy luận văn bản cho **Muse Glimmer 1.5 30B t
 | Build, chạy test hoặc kiểm mẫu thật | [Hướng dẫn chạy](docs/BUILD.md) |
 | Xem code hiện có và thiết kế dự kiến | [Kiến trúc](docs/ARCHITECTURE.md) |
 | Chọn việc tiếp theo và ghi bằng chứng | [Bảng tiến độ](docs/tickets/README.md) |
-| Xem thứ tự triển khai và cách đo | [Kế hoạch P0–P6](docs/IMPLEMENTATION_PLAN.md) |
+| Xem thứ tự triển khai và cách đo | [Kế hoạch P0–P7](docs/IMPLEMENTATION_PLAN.md) |
+
+**[FFN từ residual đến residual](docs/BUILD.md#ffn-từ-residual-đến-residual)** · Trên [18 vị trí kiểm thử CPU](docs/results/p2b-ffn-cpu.jsonl), sai số L2 tương đối lớn nhất của grouped so với Meta là 1,239%. Tại cùng vị trí, sai số giảm còn 0,0692% khi cấp A8 chuẩn của Meta cho phép chiếu down.
+
+**[Prefix phiên](docs/tickets/P3c-runtime.md#p3c-01)** · Đã kiểm logic theo dõi ID và trạng thái phiên trên CPU. Việc tái sử dụng KV trong runtime còn chờ tích hợp.
+
+**LoRA tùy chọn** · [P7](docs/tickets/P7-adapters.md) đã ghim ba adapter AtomicChat, mrfakename và meepen để kiểm thử riêng với target. Mặc định giữ Meta INT4 gốc. [Kiểm CPU 52 lớp](docs/BUILD.md#trace-lora-xuyên-suốt-52-lớp) đã chạy 12 cấu hình với ba chuỗi cố định. [Báo cáo 67 vị trí](docs/results/p7-trace.json) đo độ lệch phân phối token. Chưa đánh giá chất lượng sinh tự do hoặc tích hợp LoRA vào HIP.
 
 Từ gốc repo, dùng Python 3.10 trở lên để xem checklist mà không cần cài NumPy, ROCm hay tải model.
 

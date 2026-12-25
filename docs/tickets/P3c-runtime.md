@@ -11,10 +11,10 @@
 Phụ thuộc: P3b-04
 
 - [x] Kiểm quan hệ tiền tố theo ID khi nối, trùng, ngắn hơn và phân nhánh.
-- [ ] Lưu ID đã ghi KV, vị trí tuyệt đối, revision, tokenizer, chế độ KV và validity của logits cuối.
+- [x] Lưu ID đã ghi KV, vị trí tuyệt đối, revision, tokenizer, chế độ KV và validity của logits cuối.
 - [ ] Kiểm token vừa lấy mẫu chưa ghi, hậu tố rỗng, đổi mode và reset. Hủy cache khi không tương thích.
 
-Bằng chứng: 24/12/2026 · [extends](../../src/generation.hpp) và test host chỉ kiểm quan hệ ID.
+Bằng chứng: 25/12/2026 · [PrefixState](../../src/prefix.hpp) giữ lịch sử token và vị trí riêng cho từng phiên. [Test CPU](../../tests/prefix.cpp) kiểm đổi adapter, hệ số, nhánh số học, revision, tokenizer và KV, token lấy mẫu chưa ghi, logits hết hiệu lực, nhánh khác sau 5.000 token và lỗi giữa chừng. Đã kiểm metadata với callback mô phỏng. Còn nối vòng sinh để kiểm việc bỏ KV thật khi đổi cấu hình.
 
 ## P3c-02
 

@@ -86,4 +86,4 @@ Phụ thuộc: P2b-06, P1-08
 - [x] So trace từng điểm trên block 0–3, 48, 51. Kiểm epsilon và residual đúng một lần.
 - [ ] Đo FFN hoàn chỉnh gồm A8, byte trung gian và số launch. Giữ đường tách nếu fusion không cải thiện.
 
-Bằng chứng: 25/12/2026 · [Trace CPU](../results/p2b-down-cpu.jsonl) kiểm token cuối của ba tác vụ ở sáu block cho cả ba nhánh. [Test post-norm](../../tests/down.cpp) kiểm epsilon, hệ số centered, hàng cuối và residual đúng một lần. [Bộ đo down](../BUILD.md#down-và-post-norm) đã cross-compile gfx906 và kiểm ISA. Chưa đo FFN trọn vẹn hoặc chọn cách gộp trên MI50.
+Bằng chứng: 25/12/2026 · [Trace CPU](../results/p2b-down-cpu.jsonl) kiểm token cuối của ba tác vụ ở sáu block cho cả ba nhánh. [Test post-norm](../../tests/down.cpp) kiểm epsilon, hệ số centered, hàng cuối và residual đúng một lần. [Bộ đo down](../BUILD.md#down-và-post-norm) đã cross-compile gfx906 và kiểm ISA. [Bộ đo FFN trọn vẹn](../BUILD.md#ffn-từ-residual-đến-residual) nối hai lần A8 trên cùng stream. [Kiểm CPU](../results/p2b-ffn-cpu.jsonl) cho thấy grouped thay đổi 684 mã A8 sau SwiGLU. Còn đo trên MI50 trước khi chọn giữa 10 và 6 launch.

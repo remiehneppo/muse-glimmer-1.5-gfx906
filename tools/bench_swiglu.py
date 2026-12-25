@@ -33,21 +33,22 @@ def encode(pairs):
     )
 
 
-def run(binary, cases):
-    def with_a8(data):
-        if len(data) != FFN * 12:
-            raise ValueError("invalid SwiGLU input size")
-        z = np.frombuffer(data, "<f4", offset=FFN * 8)[None, :]
-        codes, scale = activation(z)
-        return b"".join(
-            (
-                data,
-                scale.astype("<f4").tobytes(),
-                codes.tobytes(),
-                group_sums(codes).astype("<i4").tobytes(),
-            )
+def with_a8(data):
+    if len(data) != FFN * 12:
+        raise ValueError("invalid SwiGLU input size")
+    z = np.frombuffer(data, "<f4", offset=FFN * 8)[None, :]
+    codes, scale = activation(z)
+    return b"".join(
+        (
+            data,
+            scale.astype("<f4").tobytes(),
+            codes.tobytes(),
+            group_sums(codes).astype("<i4").tobytes(),
         )
+    )
 
+
+def run(binary, cases):
     return run_cases(binary, [(name, with_a8(data)) for name, data in cases])
 
 

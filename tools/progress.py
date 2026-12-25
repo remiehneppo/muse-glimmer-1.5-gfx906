@@ -7,7 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "docs"
 MARKER = "<!-- progress -->"
-OPTIONAL = {"P5", "P6"}
+OPTIONAL = {"P5", "P6", "P7"}
 
 
 @dataclass
@@ -96,7 +96,7 @@ def dashboard(phases, known):
                  if not t.done and not reason(t, known)]
         done, steps = totals(items)
         rows.append(f"| [{phase} · {title}]({path.name}) | {done} | {steps} | {', '.join(ready) or '—'} |")
-    for optional, label in [(False, "Target P0–P4"), (True, "Tùy chọn P5–P6")]:
+    for optional, label in [(False, "Target P0–P4"), (True, "Tùy chọn P5–P7")]:
         done, steps = totals(groups[optional])
         rows.append(f"| **{label}** | **{done}** | **{steps}** | |")
     for phase, (path, _, items) in phases.items():

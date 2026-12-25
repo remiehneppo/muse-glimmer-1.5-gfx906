@@ -1,0 +1,97 @@
+#include "prefix.hpp"
+#include <cassert>
+#include <limits>
+#include <numeric>
+
+using namespace muse;
+
+int main() {
+    const PrefixKey base{"model", "tokenizer", "fp16", "meta", std::nullopt};
+    PrefixKey enabled = base;
+    enabled.adapter = AdapterKey{"revision", "hash", "fp32-v1", 0.75f};
+    PrefixState session(Plan(8192, 128));
+    const std::vector<int> ids{1, 2, 3}, longer{1, 2, 3, 7}, branch{1, 2, 4};
+    auto write = [](int, std::span<const int>) { return true; };
+    auto cold = [&](const PrefixKey &key) {
+        assert(session.prepare(key, ids) == 0);
+        assert(!session.has_logits());
+        session.forward(ids, write);
+        assert(session.position() == 3 && session.has_logits());
+        assert(session.prepare(key, ids) == 3);
+    };
+    cold(base);
+    // Last sampled token is absent from KV.
+    auto pos = session.prepare(base, longer);
+    assert(pos == 3);
+    session.forward(std::span(longer).subspan(pos), [](int p, auto suffix) {
+        assert(p == 3 && suffix.size() == 1 && suffix.front() == 7);
+        return true;
+    });
+    cold(base); // shorter
+    assert(session.prepare(base, branch) == 0);
+    session.forward(branch, write);
+    cold(base);
+    session.discard_logits();
+    cold(base);
+    session.discard_logits();
+    assert(session.prepare(base, longer) == 3);
+    cold(enabled);
+    for (int field = 0; field < 8; ++field) {
+        auto other = enabled;
+        switch (field) {
+        case 0: other.adapter->effective_scale = -0.75f; break;
+        case 1: other.adapter->revision = "other"; break;
+        case 2: other.adapter->sha256 = "other"; break;
+        case 3: other.adapter->implementation = "fp16"; break;
+        case 4: other.model_revision = "other"; break;
+        case 5: other.tokenizer_hash = "other"; break;
+        case 6: other.kv_layout = "q4"; break;
+        case 7: other.arithmetic = "grouped"; break;
+        }
+        cold(other);
+        cold(enabled);
+    }
+    for (float scale : {0.f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+        auto bad = enabled;
+        bad.adapter->effective_scale = scale;
+        try {
+            session.prepare(bad, ids);
+            assert(false);
+        } catch (const std::invalid_argument &) {}
+        assert(session.prepare(enabled, ids) == 3);
+    }
+    cold(base);
+    try {
+        session.prepare(base, ids, 8190);
+        assert(false);
+    } catch (const std::invalid_argument &) {}
+    try {
+        session.forward(std::vector<int>(129, 5), write);
+        assert(false);
+    } catch (const std::invalid_argument &) {}
+    assert(session.position() == 3 && session.has_logits());
+    session.reset();
+    try {
+        session.forward(ids, write);
+        assert(false);
+    } catch (const std::logic_error &) {}
+    cold(base);
+    session.forward(ids, [](int, auto) { return false; });
+    assert(session.position() == 6 && !session.has_logits());
+    assert(session.prepare(base, std::vector<int>{1,2,3,1,2,3}) == 0);
+    session.reset();
+    cold(base);
+    try {
+        session.forward(ids, [](int, auto) -> bool { throw std::runtime_error("partial KV"); });
+        assert(false);
+    } catch (const std::runtime_error &) {}
+    assert(session.position() == 0 && !session.has_logits());
+    std::vector<int> history(5000);
+    std::iota(history.begin(), history.end(), 0);
+    assert(session.prepare(base, history) == 0);
+    for (size_t start = 0; start < history.size(); start += 100)
+        session.forward(std::span(history).subspan(start, 100), write);
+    assert(session.prepare(base, history) == 5000);
+    history.back() = 0;
+    assert(session.prepare(base, history) == 0);
+}

@@ -1,6 +1,6 @@
 # Tiến độ triển khai
 
-Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối để tới thẳng việc có thể làm. Các ô trong file giai đoạn là nguồn tiến độ. Bảng đếm số bước đã kiểm, không ước lượng phần trăm công sức. P5 và P6 tính riêng.
+Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối để tới thẳng việc có thể làm. Các ô trong file giai đoạn là nguồn tiến độ. Bảng đếm số bước đã kiểm, không ước lượng phần trăm công sức. P5–P7 tính riêng.
 
 <!-- progress -->
 
@@ -13,12 +13,13 @@ Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối đ
 | [P2c · Small-M và prefill](P2c-gemm.md) | 0/5 | 0/15 | — |
 | [P3a · Graph target và attention](P3a-graph.md) | 0/9 | 3/27 | — |
 | [P3b · Sinh token và đối chứng](P3b-generation.md) | 0/5 | 2/15 | — |
-| [P3c · Phiên và điều phối](P3c-runtime.md) | 0/4 | 1/12 | — |
+| [P3c · Phiên và điều phối](P3c-runtime.md) | 0/4 | 2/12 | — |
 | [P4 · KV global và context dài](P4-kv-cache.md) | 0/5 | 2/15 | — |
 | [P5 · DFlash-2 tùy chọn](P5-dflash.md) | 0/8 | 0/24 | — |
 | [P6 · Persistent kernel có điều kiện](P6-persistent.md) | 0/2 | 0/6 | — |
-| **Target P0–P4** | **12/55** | **61/165** | |
-| **Tùy chọn P5–P6** | **0/10** | **0/30** | |
+| [P7 · LoRA tùy chọn cho target](P7-adapters.md) | 3/5 | 9/15 | — |
+| **Target P0–P4** | **12/55** | **62/165** | |
+| **Tùy chọn P5–P7** | **3/15** | **9/45** | |
 
 - [P0-05](P0-foundation.md#p0-05) · Máy build chưa có /dev/kfd. Cần MI50 32 GiB để dispatch.
 

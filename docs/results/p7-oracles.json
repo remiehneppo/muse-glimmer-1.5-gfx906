@@ -1,0 +1,35 @@
+[
+  {
+    "adapter": "AtomicChat",
+    "revision": "e7a89419e5ef0e888720dd2eca9c7e76fdbfb9a2",
+    "rank": 1,
+    "alpha": 1.0,
+    "strength": 0.75,
+    "modules": 105,
+    "rows": 108,
+    "max_abs": 1.4901161193847656e-08,
+    "max_row_rel_l2": 1.3662648791721414e-06
+  },
+  {
+    "adapter": "mrfakename",
+    "revision": "765cb7ae2727d12af19b7b1ab97ff3bab1cf8e64",
+    "rank": 2,
+    "alpha": 0.0,
+    "strength": 0.75,
+    "modules": 104,
+    "rows": 104,
+    "max_abs": 1.043081283569336e-07,
+    "max_row_rel_l2": 6.283327660182749e-06
+  },
+  {
+    "adapter": "meepen",
+    "revision": "e4092260f28f795d9a9f68b91c160e264e355a98",
+    "rank": 8,
+    "alpha": 8,
+    "strength": 0.75,
+    "modules": 104,
+    "rows": 104,
+    "max_abs": 4.76837158203125e-07,
+    "max_row_rel_l2": 4.722528311670128e-06
+  }
+]

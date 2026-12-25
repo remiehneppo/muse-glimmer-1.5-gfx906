@@ -196,11 +196,14 @@ class Graph:
                 self.trace[f"blk.{i}.{key}"] = value
         return y
 
-    def forward(self, ids):
+    def embedding(self, ids):
         emb = [
             decode_bf16(*self.weights(BASE + "embed_tokens", int(t), 1)) for t in ids
         ]
-        x = rms(bf16_bits_to_fp32(np.concatenate(emb)), 1e-5)
+        return bf16_bits_to_fp32(np.concatenate(emb))
+
+    def forward(self, ids):
+        x = rms(self.embedding(ids), 1e-5)
         for i in range(52):
             x = self.block(i, x)
             print(self.mode, "block", i, flush=True)

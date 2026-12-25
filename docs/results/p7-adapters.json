@@ -1,0 +1,36 @@
+[
+  {
+    "repo": "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF",
+    "revision": "e7a89419e5ef0e888720dd2eca9c7e76fdbfb9a2",
+    "files": {
+      "Muse-Glimmer-1.5-30B-Uncensored-LoRA.gguf": {
+        "bytes": 8624800,
+        "sha256": "1afe795017403bdf4c4477d555c5334e3a68da3682043f3b2a2dce2d677ef6b1"
+      }
+    }
+  },
+  {
+    "repo": "mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF",
+    "revision": "765cb7ae2727d12af19b7b1ab97ff3bab1cf8e64",
+    "files": {
+      "abliteration-lora.gguf": {
+        "bytes": 15563232,
+        "sha256": "97a585bd2b44ab335f3612791dc581679fbf6e980e3a3c77fcbbdcc90a64a123"
+      }
+    }
+  },
+  {
+    "repo": "meepen/Muse-Glimmer-1.5-30B-heretic-v2-lora",
+    "revision": "e4092260f28f795d9a9f68b91c160e264e355a98",
+    "files": {
+      "adapter_model.safetensors": {
+        "bytes": 62224320,
+        "sha256": "2a2b58b3be9f68c1f20239f3776032d4dcb7019d510b087408bb1e057dfb4d45"
+      },
+      "adapter_config.json": {
+        "bytes": 1134,
+        "sha256": "6bd8e0dc39efe32b8aa79fdad11d65e6ab3e1280dc7678e4f66ec6da14067deb"
+      }
+    }
+  }
+]

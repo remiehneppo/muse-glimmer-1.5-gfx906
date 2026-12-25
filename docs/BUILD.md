@@ -419,3 +419,114 @@ Trên MI50 thay chương trình kiểm CPU bằng `build-native-hip/muse-down` v
 | Grouped | 1,27e-3 | 1,44e-3 | 6,92e-4 |
 
 Bộ đo HIP so cách tách ba launch với cách gộp hai launch. Cả hai ghi 6.656 giá trị down FP32 và 1.664 tổng bình phương cục bộ FP32. Bản gộp tránh đọc lại 26.624 byte down để tính tổng cục bộ. Trước khi đo, hai cách phải khớp từng bit ở down, các tổng cục bộ, post-norm và đầu ra. Kiểm riêng phép cộng residual và đối chiếu với mô phỏng CPU. Mỗi cách chạy nóng 6 lượt rồi đo 60 lượt xen kẽ, gồm ghi post-norm để kiểm tra. Thời gian bắt đầu khi đã có A8 của SwiGLU. Còn đo FFN trọn vẹn và kiểm trên MI50.
+
+## FFN từ residual đến residual
+
+~~~sh
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=6 python -m tools.bench_ffn build-ref/muse-check-ffn \
+  --target .local/target --fixtures .local/fixtures --kernel build-ref/libmuse-reference.so \
+  > .local/ffn-cpu.jsonl
+~~~
+
+Trên MI50 dùng `build-native-hip/muse-ffn` và đổi tệp đầu ra. Mỗi ca bắt đầu từ residual sau attention của token cuối, ở block 0, 1, 2, 3, 48 hoặc 51. Công cụ dựng lại các mốc chuẩn bằng trọng số QAT gốc của Meta và kiểm từng byte SwiGLU, down và residual cuối với fixture. Từng nhánh tự tính pre-norm, A8, gate/up, SwiGLU, A8 lần hai, down, post-norm và residual. Các block được kiểm riêng nên kết quả không phản ánh sai số tích lũy qua 52 lớp.
+
+[Trace CPU](results/p2b-ffn-cpu.jsonl) có 54 dòng cho 18 vị trí và ba nhánh. Sai số L2 tương đối cực đại của từng bước so với chuẩn Meta như sau.
+
+| Nhánh | Gate/up | SwiGLU | Down | Post-norm | Sau residual |
+|---|---:|---:|---:|---:|---:|
+| Meta và BF16 LUT | 1,70e-8 | 7,61e-8 | 4,62e-9 | 1,17e-7 | 6,40e-8 |
+| Grouped | 1,51e-3 | 1,93e-3 | 2,04e-2 | 2,19e-2 | 1,24e-2 |
+
+Hai nhánh đầu khớp từng bit với nhau và giữ nguyên scale cùng mã ở cả hai bước A8 so với chuẩn. Với grouped, A8 trước gate/up vẫn khớp. Sau SwiGLU, 684 trên 359.424 mã thay đổi và 11 trên 18 vị trí có scale khác. Trường `output_meta_a8_rel_l2` đo lại sau residual với down grouped nhận A8 chuẩn của Meta. Trường `output_vs_control_rel_l2` lấy đầu ra đối chứng này làm mẫu số. Ca vi, block 2, token 9 có sai số cuối cao nhất. Khi dùng A8 chuẩn cho down, sai số giảm từ 1,239% xuống 0,0692%. Vì vậy cần đánh giá cả FFN trước khi chọn kernel theo chi phí và sai số.
+
+| Thành phần | Launch tách | Launch gộp |
+|---|---:|---:|
+| Pre-norm và A8 | 2 | 1 |
+| Gate/up | 2 | 1 |
+| SwiGLU và A8 | 3 | 2 |
+| Down, post-norm và residual | 3 | 2 |
+| **Tổng** | **10** | **6** |
+
+Hai đường HIP dùng chung một stream và giữ scale trên GPU. Mỗi đường cấp 353.508 byte trung gian, gồm các vector phục vụ kiểm tra, chưa tính padding, trọng số, residual đầu vào và đầu ra cuối. Đây là dung lượng vùng đệm theo mã nguồn. HIP event bao trọn chuỗi kernel, loại thời gian upload và đọc kết quả để kiểm tra. Trước khi đo, phải khớp từng bit giữa hai đường, đối chiếu phép chiếu với A8 thực tế và so BF16 LUT với Meta. Sau 6 lượt làm nóng, đo 60 lượt mỗi đường, luân phiên thứ tự. Chưa có số đo MI50 và chưa tự động chọn đường gộp.
+
+## Kiểm LoRA trên CPU
+
+Bốn tệp trong [manifest P7](results/p7-adapters.json) nằm dưới `.local/adapters/<tên tác giả>/`, giữ nguyên tên và chữ hoa. Có thể dùng đoạn sau để lấy đúng revision trên máy mới. Không thực thi mã từ repo adapter.
+
+~~~sh
+python - <<'PY'
+import hashlib, json, urllib.request
+from pathlib import Path
+for pin in json.loads(Path("docs/results/p7-adapters.json").read_text()):
+    root = Path(".local/adapters") / pin["repo"].split("/")[0]
+    root.mkdir(parents=True, exist_ok=True)
+    for name, spec in pin["files"].items():
+        url = f"https://huggingface.co/{pin['repo']}/resolve/{pin['revision']}/{name}"
+        with urllib.request.urlopen(url, timeout=120) as stream:
+            data = stream.read(spec["bytes"] + 1)
+        if len(data) != spec["bytes"] or hashlib.sha256(data).hexdigest() != spec["sha256"]:
+            raise ValueError(name)
+        (root / name).write_bytes(data)
+PY
+python -m tools.adapters .local/adapters
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=6 python -m tools.audit_adapter_block .local/adapters \
+  --target .local/target --fixtures .local/fixtures --kernel build-ref/libmuse-reference.so
+~~~
+
+[Kiểm chuyển adapter](results/p7-blocks.json) chạy riêng block 0 từ embedding và block 2 từ đầu ra block 1 của fixture Meta. Mỗi lần thử dùng hệ số 0, bật ở 0,75 rồi tắt. Khi hệ số 0 hoặc tắt, mọi điểm trace đã ghi của block phải trùng từng byte với Meta. Khi bật, `change_rel_l2` đo mức thay đổi đầu ra so với Meta. Con số này không đánh giá chất lượng câu trả lời. Ở meepen, cả hai cặp o_proj và down_proj của block 0 và 1 đều chứa toàn số 0.
+
+### Đối chiếu độc lập với GGML và PEFT
+
+Phép thử bổ sung dùng [llama.cpp d8c5a34](https://github.com/ggml-org/llama.cpp/tree/d8c5a344f5c090eb2bbccdf43659911ca369a850) với thư viện CPU tĩnh và Python riêng có PEFT 0.22.0, PyTorch 2.11.0 và Safetensors. Đặt `L` trỏ tới checkout llama.cpp đã build và `PEFT_PYTHON` tới trình thông dịch đó.
+
+~~~sh
+g++ -std=c++20 -O2 -I"$L/src" -I"$L/include" -I"$L/ggml/include" tests/lora_ggml.cpp \
+  -L"$L/build/ggml/src" -lggml-cpu -lggml-base -fopenmp -o build-ref/lora-ggml
+OPENBLAS_NUM_THREADS=1 python -m tools.audit_adapters .local/adapters \
+  --ggml build-ref/lora-ggml --peft-python "$PEFT_PYTHON"
+~~~
+
+[Đối chiếu FP32](results/p7-oracles.json) dùng một vector xác định cho mỗi phép chiếu và ID 0, 202047, 7, 0 cho embedding AtomicChat. Hệ số 0,75 chỉ dùng để kiểm đường nhân scale. GGML đọc trực tiếp GGUF, dùng `get_scale` của llama.cpp và nhân hai ma trận hoặc tra hàng. PEFT chạy lớp Linear có đầu ra nền bằng 0 để tách phần LoRA. Ngưỡng kiểm L2 tương đối từng hàng là 1e-4. Đây là phép kiểm phần hiệu chỉnh riêng, chưa so logits của model đầy đủ.
+
+## Trace LoRA xuyên suốt 52 lớp
+
+Chuẩn bị [ba adapter](#kiểm-lora-trên-cpu), thư viện CPU và các fixture `vi`, `code`, `tool` gồm cả `meta` và `grouped`. Nếu cần dựng lại fixture trên máy mới, dùng đúng ID lưu ở trường `ids` của [báo cáo P7](results/p7-trace.json) với `tools.reference`. Mỗi thư mục đầu ra phải mới để tránh trộn các lượt chạy.
+
+~~~sh
+(
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=6
+for mode in meta grouped bf16_lut; do
+  python -m tools.adapter_trace .local/adapters ".local/trace-$mode" \
+    --target .local/target --fixtures .local/fixtures --kernel build-ref/libmuse-reference.so \
+    --mode "$mode" --strength 0.75 || exit 1
+done
+python -m tools.adapter_scores .local/trace-meta .local/trace-grouped .local/trace-bf16_lut \
+  --fixtures .local/fixtures --adapters .local/adapters > .local/p7-details.json
+)
+~~~
+
+Dùng thêm `--summary-only` ở lệnh chấm điểm để chỉ xuất bảng tổng hợp và danh sách ID. Bản đầy đủ có `tasks` gồm các điểm trace từng lớp, mã token dự đoán ở vị trí cuối và số mã A8 hoặc scale thay đổi. Các tensor thô nằm trong `.local`. Lệnh chạy trên CPU nên không dùng thời gian thực thi để xếp hạng MI50.
+
+Mỗi nhánh chạy lần lượt AtomicChat, mrfakename, meepen rồi tắt adapter trên cùng đối tượng graph. Riêng nhánh Meta chạy thêm AtomicChat ở hệ số 0 trước khi bật. Mỗi lượt bắt đầu từ ID prompt gốc. Khi tắt, các điểm trace và mọi logit phải khớp từng byte với fixture gốc cùng công thức. BF16 LUT được đối chiếu với Meta ở cả bốn trạng thái. Công cụ tính lại từng mã A8 và scale từ `gated` và `swiglu` tại các block 0, 1, 2, 3, 48, 51. Lỗi trộn ID, revision, hệ số hay sai dữ liệu kiểm chứng làm dừng báo cáo.
+
+| Khóa trong báo cáo | Mốc so sánh |
+|---|---|
+| `adapter` | Cùng nhánh tính, tắt adapter |
+| `kernel` | Cùng trạng thái adapter, nhánh Meta |
+| `total` | Grouped bật adapter so với Meta gốc. Với BF16 LUT, kết quả trùng so sánh `adapter` do đã kiểm khớp bit |
+| `a8_delta_sensitivity` | Độ lệch L2 tương đối của phần LoRA khi thay x FP32 bằng mã A8 nhân scale, gộp sáu lớp theo từng phép chiếu. Chỉ tính ngoài graph |
+
+KL tính theo hướng từ phân phối mốc sang ứng viên, dùng log tự nhiên trên toàn vocab. KL và số lần trùng top-1 tính trên cả 67 vị trí, kể cả hàng cuối của mỗi prompt. PPL lấy hàm mũ của NLL trung bình trên 64 token có nhãn kế tiếp, không nối nhãn giữa các prompt. Các vị trí dùng ID cố định nên phép thử đo mức thay đổi phân phối, chưa đánh giá chất lượng sinh tự do hay tỷ lệ từ chối.
+
+Khi chuẩn L2 bằng 0, báo cáo ghi `null` cho tỷ lệ tương đối. Với meepen, cả sáu cặp o_proj được lấy mẫu đều có trọng số LoRA bằng 0. Chỉ down_proj ở block 2 có hiệu chỉnh khác 0 trong sáu block này. Không suy rộng kết quả của các điểm lấy mẫu cho các lớp còn lại.
+
+Kết quả nhánh `meta` với hệ số 0,75 trên ba chuỗi cố định như sau. Cột top-1 tính số vị trí có cùng dự đoán với Meta gốc. PPL thấp hơn nghĩa là mô hình gán xác suất cao hơn cho các token đã có trong chuỗi.
+
+| Trạng thái | Top-1 trùng | KL trung bình (nat) | PPL |
+|---|---:|---:|---:|
+| Tắt | 67/67 | 0 | 5,8993 |
+| AtomicChat | 64/67 | 0,04208 | 6,1117 |
+| mrfakename | 63/67 | 0,03238 | 6,1702 |
+| meepen | 62/67 | 0,03879 | 5,9776 |
+
+Chuỗi tool chiếm 45 trên 64 nhãn. Các con số này chỉ dùng kiểm hồi quy, chưa đủ để chọn adapter mặc định.

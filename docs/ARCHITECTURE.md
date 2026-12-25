@@ -25,7 +25,7 @@ Các mục dưới đây mô tả hợp đồng của model và thiết kế đ�
 
 ## Nguồn và phạm vi
 
-Chỉ dùng hai checkpoint QAT của Meta. Converter chỉ đổi cách lưu, không tìm lại lưới, scale hay offset. Lượng tử activation và KV trong lúc suy luận theo recipe của target là thao tác riêng.
+Hai checkpoint QAT của Meta là nguồn trọng số nền. P7 thử LoRA rời cho target. Converter chỉ đổi cách lưu, không tìm lại lưới, scale hay offset. Lượng tử activation và KV trong lúc suy luận theo recipe của target là thao tác riêng.
 
 Target [meta-models/Muse-Glimmer-1.5-30B-INT4 tại a40eef9](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/tree/a40eef960bfbb0afd41ced4ba1fc168f46d968bf). Shard 1–3 chứa phần text. Bỏ shard 4 chứa vision. [Cấu hình](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/blob/a40eef960bfbb0afd41ced4ba1fc168f46d968bf/config.json), [layout](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/blob/a40eef960bfbb0afd41ced4ba1fc168f46d968bf/packed_quant_config.json) và [recipe QAT](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/blob/a40eef960bfbb0afd41ced4ba1fc168f46d968bf/qat_quantization_spec.json) là chuẩn đối chiếu. Dùng tokenizer và template cùng revision.
 
@@ -73,6 +73,8 @@ M là số hàng activation. N và K là số hàng và số cột của weight 
 [SwiGLU trước down](BUILD.md#swiglu-và-a8-trước-down) ghi z FP32 theo thứ tự `(gate × sigmoid(gate)) × up`. Đường gộp tính luôn cực đại trị tuyệt đối cho mỗi nhóm 256 phần tử. Đường tách đọc lại z trong kernel riêng. Sau khi 78 nhóm hoàn thành trên cùng stream, mỗi workgroup của kernel A8 đọc đủ 78 cực đại để tính cùng một scale FP16 cho toàn token. Mỗi nhóm ghi 256 mã INT8 và một tổng INT32. Chỉ luồng đầu của nhóm đầu ghi scale chung.
 
 [Down và post-norm](BUILD.md#down-và-post-norm) chiếu A8 từ 19.968 về 6.656 phần tử. Mỗi block HIP xử lý bốn hàng và có thể ghi luôn tổng bình phương của bốn đầu ra FP32 đã nhân sx. Sau khi kết thúc launch, một workgroup 256 luồng gộp đủ 1.664 tổng, chia cho 6.656 rồi cộng epsilon 1e-8 trước căn bậc hai. Post-norm dùng hệ số 1 + weight và cộng residual sau attention đúng một lần.
+
+[Bộ đo FFN](BUILD.md#ffn-từ-residual-đến-residual) dùng chung kernel với các bộ đo thành phần. Các phép chiếu đọc scale A8 từ bộ nhớ thiết bị sau kernel lượng tử hóa trên cùng stream. Đầu vào down của mỗi nhánh lấy từ SwiGLU của chính nhánh đó. Báo cáo grouped có thêm phép đối chứng giữ nguyên A8 của Meta để tách ảnh hưởng của các bước trước down.
 
 Thử layout riêng cho GEMV (M=1), small-M (2–16), GEMM prefill (M>16), embedding và LM head. Đây là phân vùng khởi đầu. Đo cả hai phía của mỗi ngưỡng. Embedding cần truy cập một hàng, LM head thường quét toàn vocab. Mỗi tensor có mã layout và quy tắc đảo hoán vị. Chỉ giữ thêm bản sao cho ma trận có lợi ích toàn bước sau khi tính chi phí nạp, VRAM, KV và scratch ở context mục tiêu.
 
@@ -171,6 +173,20 @@ Chuẩn Meta dùng BF16 cho SWA và fractional Q4 nhóm 32 cho global, K sau QK 
 
 - **Chia sẻ KV.** Cho 1, 2, 4 hoặc 8 Q head cùng KV head dùng chung tile trong workgroup. Với Q4, thử giải mã một lần rồi dùng lại. Kết hợp chia đoạn global và gộp softmax bằng max, tổng mũ và tổng vector có trọng số của từng đoạn. So với một head/workgroup theo context, kiểm mặt nạ, LDS, VGPR, số workgroup và thời gian.
 - **Tái sử dụng trong phiên.** Lưu chuỗi ID đã thực sự ghi KV và vị trí tuyệt đối. Chỉ xử lý hậu tố nếu toàn bộ lịch sử đã ghi là tiền tố chính xác của prompt mới và model, tokenizer, chế độ KV còn khớp. Token vừa lấy mẫu nhưng chưa ghi KV vẫn thuộc hậu tố. Nếu hậu tố rỗng, dùng lại logits cuối hợp lệ hoặc tính lại. Nếu prompt ngắn hơn, phân nhánh, đổi cấu hình hoặc reset, xóa trạng thái và tính lại. Không lùi con trỏ qua dữ liệu SWA đã bị ghi đè. Hoãn snapshot và chia sẻ nhiều phiên.
+
+[PrefixState](../src/prefix.hpp) đã quản lý metadata trên CPU. `prepare` trả số token có thể dùng lại. Nếu trả 0, bên sở hữu KV phải bắt đầu lại từ vị trí 0. Chỉ đọc logits đã lưu khi toàn bộ prompt trùng với lịch sử và logits còn hiệu lực. Mỗi lần `forward` ghi tối đa một chunk. Chỉ nối ID sau khi callback ghi KV thành công, giá trị trả về của callback cho biết có logits cuối hay không. Nếu callback ném ngoại lệ, bỏ toàn bộ metadata vì KV có thể đã ghi một phần. Chưa nối với bộ nhớ KV trên GPU.
+
+## Adapter LoRA tùy chọn
+
+[Thiết kế P7](tickets/P7-adapters.md) giữ nguyên mã INT4, scale, offset và checksum của artifact gốc. Nạp tối đa một adapter tại một thời điểm trong đợt thử đầu. Phạm vi đọc GGUF chỉ gồm hai tệp LoRA đã ghim. Đã có [loader và graph CPU](../tools/adapters.py) tách khỏi Graph gốc. Chưa có loader HIP.
+
+Với vector cột x, dùng `y = W4A8(x) + s × B(Ax)`. Nhánh W4A8 giữ công thức hiện hành. Bắt đầu kiểm LoRA bằng x FP32 trước lượng tử A8 và các tensor FP32 gốc. So với runtime nguồn để xác nhận quy ước đầu vào và hệ số s. A có shape [r,K], B có shape [6656,r]. K bằng 4096 cho o_proj và 19968 cho down_proj. Cộng phần hiệu chỉnh trước post-norm và residual. Với AtomicChat, kiểm riêng cập nhật hàng token embedding theo ID trước khi vào block đầu. LM head là ma trận riêng.
+
+PEFT meepen khai báo rank 8 và alpha 8. Header AtomicChat ghi `adapter.lora_alpha = 1`, mrfakename ghi `adapter.lora.alpha = 0`. [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/d8c5a344f5c090eb2bbccdf43659911ca369a850/src/llama-adapter.h#L52-L57) dùng hệ số người dùng trực tiếp khi alpha bằng 0 hoặc thiếu khóa chuẩn. Khóa khác tên của AtomicChat có giá trị 1 với rank 1 nên cũng cho cùng kết quả. Với meepen, alpha/rank bằng 1. [Phép thử độc lập](BUILD.md#kiểm-lora-trên-cpu) kiểm cả ba ở hệ số 0,75. Đường tắt bỏ qua phép cộng LoRA để giữ nguyên kết quả gốc.
+
+[Trace 52 lớp](BUILD.md#trace-lora-xuyên-suốt-52-lớp) giữ nguyên đầu vào FP32 cho LoRA. Tại các lớp lấy mẫu, lưu thêm mã INT8 và scale FP16 của o_proj và down_proj. Khi chấm, tính lại A8 từ gated và SwiGLU, kiểm từng byte, rồi thử độc lập mức thay đổi của phần hiệu chỉnh nếu dùng đầu vào đã làm tròn qua A8. Giá trị thử nghiệm này không truyền sang block sau.
+
+Khóa phiên trên CPU gồm revision model, định danh tokenizer, layout KV, nhánh tính và adapter đang bật. Khóa adapter gồm revision, SHA-256, phiên bản xử lý và hệ số hiệu dụng hữu hạn khác 0. Khi tắt hoặc hệ số bằng 0, dùng khóa gốc không có adapter. Ghi cùng định danh trong hồ sơ đo liên quan. Đổi adapter hoặc hệ số phải dựng lại trạng thái phụ thuộc từ prompt. Giữ adapter tách khỏi checkpoint assistant. Không ghi đè profile GEMV chuẩn bằng số đo đã bật LoRA.
 
 ## Thiết kế drafter W4A16 tùy chọn
 

@@ -117,7 +117,8 @@ def header(stream, size, expected):
             or any(type(dim) is not int for dim in item["shape"])
             or type(a) is not int
             or type(b) is not int
-            or b - a != math.prod(shape) * (1 if dtype == "U8" else 2)
+            or b - a
+            != math.prod(shape) * {"U8": 1, "F16": 2, "BF16": 2, "F32": 4}[dtype]
         ):
             raise ValueError(name)
         ranges.append((a, b))

@@ -5,11 +5,11 @@ R="${ROCM_PATH:-/opt/rocm}"
 out="${1:-build-hip/isa}"
 mkdir -p "$out"
 revision=$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("tools/target.json").read_text())["revision"])')
-for unit in probe bench unpack norm gate_up swiglu down; do
+for unit in probe bench unpack norm gate_up swiglu down ffn; do
     stem="$out/$unit"
     flags=()
     if [[ $unit == norm || $unit == swiglu ]]; then flags=(-ffp-contract=off); fi
-    if [[ $unit == bench || $unit == down || $unit == gate_up ]]; then
+    if [[ $unit == bench || $unit == ffn || $unit == down || $unit == gate_up ]]; then
         flags=(-ffp-contract=off "-DMUSE_REVISION=\"$revision\"" '-DMUSE_FLAGS="isa"')
     fi
     "$R/lib/llvm/bin/clang++" --rocm-path="$R" --offload-arch=gfx906 -O3 -std=gnu++20 \
@@ -101,3 +101,7 @@ grep -q 'separate_partial' "$out/down.metadata"
 awk '/>:/ {active = /down_partial.*ModeE1E/}
      active && /v_dot4_i32_i8/ {++count}
      END {exit !(count >= 2)}' "$out/down.isa"
+for kernel in process project_pair activate down_a8 down_partial down_only separate_partial post_norm; do
+    grep -q "$kernel" "$out/ffn.metadata"
+done
+grep -q 'v_rndne_f32' "$out/ffn.isa"

@@ -1,0 +1,489 @@
+{
+  "backend": "cpu",
+  "ids": {
+    "vi": [
+      200000,
+      135407,
+      45404,
+      2830,
+      12077,
+      7399,
+      2469,
+      25794,
+      30309,
+      26
+    ],
+    "code": [
+      200000,
+      1251,
+      5357,
+      2595,
+      1960,
+      277,
+      677,
+      831,
+      3721,
+      220,
+      30
+    ],
+    "tool": [
+      200000,
+      200022,
+      140680,
+      328,
+      41,
+      32895,
+      200023,
+      40,
+      33255,
+      50337,
+      123688,
+      460,
+      40,
+      33255,
+      38,
+      68137,
+      1327,
+      508,
+      32895,
+      1153,
+      40,
+      33255,
+      38,
+      16691,
+      1327,
+      508,
+      23496,
+      1110,
+      75239,
+      1308,
+      695,
+      33255,
+      38,
+      16691,
+      460,
+      695,
+      33255,
+      38,
+      68137,
+      460,
+      695,
+      33255,
+      50337,
+      123688,
+      42,
+      200008
+    ]
+  },
+  "verified": {
+    "off_against_fixture": [
+      "meta",
+      "grouped",
+      "bf16_lut"
+    ],
+    "zero_during_capture": [
+      "meta"
+    ],
+    "bf16_lut_exact": [
+      "off",
+      "AtomicChat",
+      "mrfakename",
+      "meepen"
+    ]
+  },
+  "revision": "a40eef960bfbb0afd41ced4ba1fc168f46d968bf",
+  "strength": 0.75,
+  "adapters": {
+    "AtomicChat": "e7a89419e5ef0e888720dd2eca9c7e76fdbfb9a2",
+    "mrfakename": "765cb7ae2727d12af19b7b1ab97ff3bab1cf8e64",
+    "meepen": "e4092260f28f795d9a9f68b91c160e264e355a98"
+  },
+  "summary": {
+    "grouped/off": {
+      "kernel": {
+        "positions": 67,
+        "mean_cosine": 0.9937882337829006,
+        "targets": 64,
+        "matches": 63,
+        "final_matches": 2,
+        "mean_kl": 0.03193222349915921,
+        "ppl_base": 5.89933486813951,
+        "ppl": 6.277166831030925,
+        "changed": {
+          "o_proj.a8": 391005,
+          "o_proj.sx": 350,
+          "down_proj.a8": 1105074,
+          "down_proj.sx": 392
+        }
+      }
+    },
+    "bf16_lut/off": {
+      "kernel": {
+        "positions": 67,
+        "mean_cosine": 1.0,
+        "targets": 64,
+        "matches": 67,
+        "final_matches": 3,
+        "mean_kl": 0.0,
+        "ppl_base": 5.89933486813951,
+        "ppl": 5.89933486813951,
+        "changed": {
+          "o_proj.a8": 0,
+          "o_proj.sx": 0,
+          "down_proj.a8": 0,
+          "down_proj.sx": 0
+        }
+      }
+    },
+    "meta/AtomicChat": {
+      "adapter": {
+        "positions": 67,
+        "mean_cosine": 0.9944916974481469,
+        "targets": 64,
+        "matches": 64,
+        "final_matches": 2,
+        "mean_kl": 0.04208458605063748,
+        "ppl_base": 5.89933486813951,
+        "ppl": 6.111732880353964,
+        "changed": {
+          "o_proj.a8": 468046,
+          "o_proj.sx": 387,
+          "down_proj.a8": 1242793,
+          "down_proj.sx": 398
+        }
+      }
+    },
+    "grouped/AtomicChat": {
+      "adapter": {
+        "positions": 67,
+        "mean_cosine": 0.9911610695371488,
+        "targets": 64,
+        "matches": 63,
+        "final_matches": 1,
+        "mean_kl": 0.03511781834096875,
+        "ppl_base": 6.277166831030925,
+        "ppl": 6.29010169535924,
+        "changed": {
+          "o_proj.a8": 465038,
+          "o_proj.sx": 382,
+          "down_proj.a8": 1260026,
+          "down_proj.sx": 399
+        }
+      },
+      "kernel": {
+        "positions": 67,
+        "mean_cosine": 0.9930894309972605,
+        "targets": 64,
+        "matches": 64,
+        "final_matches": 2,
+        "mean_kl": 0.035476657746929686,
+        "ppl_base": 6.111732880353964,
+        "ppl": 6.29010169535924,
+        "changed": {
+          "o_proj.a8": 389133,
+          "o_proj.sx": 365,
+          "down_proj.a8": 1110132,
+          "down_proj.sx": 394
+        }
+      },
+      "total": {
+        "positions": 67,
+        "mean_cosine": 0.9936209633236075,
+        "targets": 64,
+        "matches": 63,
+        "final_matches": 2,
+        "mean_kl": 0.03491163764736021,
+        "ppl_base": 5.89933486813951,
+        "ppl": 6.29010169535924,
+        "changed": {
+          "o_proj.a8": 468310,
+          "o_proj.sx": 385,
+          "down_proj.a8": 1281669,
+          "down_proj.sx": 398
+        }
+      }
+    },
+    "bf16_lut/AtomicChat": {
+      "adapter": {
+        "positions": 67,
+        "mean_cosine": 0.9944916974481469,
+        "targets": 64,
+        "matches": 64,
+        "final_matches": 2,
+        "mean_kl": 0.04208458605063748,
+        "ppl_base": 5.89933486813951,
+        "ppl": 6.111732880353964,
+        "changed": {
+          "o_proj.a8": 468046,
+          "o_proj.sx": 387,
+          "down_proj.a8": 1242793,
+          "down_proj.sx": 398
+        }
+      },
+      "kernel": {
+        "positions": 67,
+        "mean_cosine": 1.0,
+        "targets": 64,
+        "matches": 67,
+        "final_matches": 3,
+        "mean_kl": 0.0,
+        "ppl_base": 6.111732880353964,
+        "ppl": 6.111732880353964,
+        "changed": {
+          "o_proj.a8": 0,
+          "o_proj.sx": 0,
+          "down_proj.a8": 0,
+          "down_proj.sx": 0
+        }
+      }
+    },
+    "meta/mrfakename": {
+      "adapter": {
+        "positions": 67,
+        "mean_cosine": 0.9947836443724921,
+        "targets": 64,
+        "matches": 63,
+        "final_matches": 1,
+        "mean_kl": 0.03238259517634406,
+        "ppl_base": 5.89933486813951,
+        "ppl": 6.170177333773669,
+        "changed": {
+          "o_proj.a8": 438378,
+          "o_proj.sx": 330,
+          "down_proj.a8": 1235983,
+          "down_proj.sx": 400
+        }
+      }
+    },
+    "grouped/mrfakename": {
+      "adapter": {
+        "positions": 67,
+        "mean_cosine": 0.9943747122417338,
+        "targets": 64,
+        "matches": 62,
+        "final_matches": 2,
+        "mean_kl": 0.041104818947918634,
+        "ppl_base": 6.277166831030925,
+        "ppl": 6.090138678408996,
+        "changed": {
+          "o_proj.a8": 431000,
+          "o_proj.sx": 329,
+          "down_proj.a8": 1251988,
+          "down_proj.sx": 395
+        }
+      },
+      "kernel": {
+        "positions": 67,
+        "mean_cosine": 0.9950457087761401,
+        "targets": 64,
+        "matches": 64,
+        "final_matches": 2,
+        "mean_kl": 0.03138286719445275,
+        "ppl_base": 6.170177333773669,
+        "ppl": 6.090138678408996,
+        "changed": {
+          "o_proj.a8": 386747,
+          "o_proj.sx": 349,
+          "down_proj.a8": 1075664,
+          "down_proj.sx": 395
+        }
+      },
+      "total": {
+        "positions": 67,
+        "mean_cosine": 0.9941259683180804,
+        "targets": 64,
+        "matches": 63,
+        "final_matches": 1,
+        "mean_kl": 0.0354818588360685,
+        "ppl_base": 5.89933486813951,
+        "ppl": 6.090138678408996,
+        "changed": {
+          "o_proj.a8": 436155,
+          "o_proj.sx": 359,
+          "down_proj.a8": 1238607,
+          "down_proj.sx": 392
+        }
+      }
+    },
+    "bf16_lut/mrfakename": {
+      "adapter": {
+        "positions": 67,
+        "mean_cosine": 0.9947836443724921,
+        "targets": 64,
+        "matches": 63,
+        "final_matches": 1,
+        "mean_kl": 0.03238259517634406,
+        "ppl_base": 5.89933486813951,
+        "ppl": 6.170177333773669,
+        "changed": {
+          "o_proj.a8": 438378,
+          "o_proj.sx": 330,
+          "down_proj.a8": 1235983,
+          "down_proj.sx": 400
+        }
+      },
+      "kernel": {
+        "positions": 67,
+        "mean_cosine": 1.0,
+        "targets": 64,
+        "matches": 67,
+        "final_matches": 3,
+        "mean_kl": 0.0,
+        "ppl_base": 6.170177333773669,
+        "ppl": 6.170177333773669,
+        "changed": {
+          "o_proj.a8": 0,
+          "o_proj.sx": 0,
+          "down_proj.a8": 0,
+          "down_proj.sx": 0
+        }
+      }
+    },
+    "meta/meepen": {
+      "adapter": {
+        "positions": 67,
+        "mean_cosine": 0.9935077286729547,
+        "targets": 64,
+        "matches": 62,
+        "final_matches": 2,
+        "mean_kl": 0.038790836554783874,
+        "ppl_base": 5.89933486813951,
+        "ppl": 5.97759035624582,
+        "changed": {
+          "o_proj.a8": 308332,
+          "o_proj.sx": 133,
+          "down_proj.a8": 962669,
+          "down_proj.sx": 134
+        }
+      }
+    },
+    "grouped/meepen": {
+      "adapter": {
+        "positions": 67,
+        "mean_cosine": 0.9906515788908252,
+        "targets": 64,
+        "matches": 62,
+        "final_matches": 2,
+        "mean_kl": 0.04864473379296201,
+        "ppl_base": 6.277166831030925,
+        "ppl": 6.260410532497165,
+        "changed": {
+          "o_proj.a8": 306797,
+          "o_proj.sx": 134,
+          "down_proj.a8": 945957,
+          "down_proj.sx": 134
+        }
+      },
+      "kernel": {
+        "positions": 67,
+        "mean_cosine": 0.9953316487032811,
+        "targets": 64,
+        "matches": 65,
+        "final_matches": 2,
+        "mean_kl": 0.025983074896720696,
+        "ppl_base": 5.97759035624582,
+        "ppl": 6.260410532497165,
+        "changed": {
+          "o_proj.a8": 386883,
+          "o_proj.sx": 350,
+          "down_proj.a8": 1089597,
+          "down_proj.sx": 392
+        }
+      },
+      "total": {
+        "positions": 67,
+        "mean_cosine": 0.9931972611736329,
+        "targets": 64,
+        "matches": 60,
+        "final_matches": 1,
+        "mean_kl": 0.04560167679796639,
+        "ppl_base": 5.89933486813951,
+        "ppl": 6.260410532497165,
+        "changed": {
+          "o_proj.a8": 397326,
+          "o_proj.sx": 349,
+          "down_proj.a8": 1172811,
+          "down_proj.sx": 391
+        }
+      }
+    },
+    "bf16_lut/meepen": {
+      "adapter": {
+        "positions": 67,
+        "mean_cosine": 0.9935077286729547,
+        "targets": 64,
+        "matches": 62,
+        "final_matches": 2,
+        "mean_kl": 0.038790836554783874,
+        "ppl_base": 5.89933486813951,
+        "ppl": 5.97759035624582,
+        "changed": {
+          "o_proj.a8": 308332,
+          "o_proj.sx": 133,
+          "down_proj.a8": 962669,
+          "down_proj.sx": 134
+        }
+      },
+      "kernel": {
+        "positions": 67,
+        "mean_cosine": 1.0,
+        "targets": 64,
+        "matches": 67,
+        "final_matches": 3,
+        "mean_kl": 0.0,
+        "ppl_base": 5.97759035624582,
+        "ppl": 5.97759035624582,
+        "changed": {
+          "o_proj.a8": 0,
+          "o_proj.sx": 0,
+          "down_proj.a8": 0,
+          "down_proj.sx": 0
+        }
+      }
+    }
+  },
+  "a8_delta_sensitivity": {
+    "AtomicChat": {
+      "vi": {
+        "o_proj": 0.007595633751252154,
+        "down_proj": 0.027651983365030004
+      },
+      "code": {
+        "o_proj": 0.009054419714170692,
+        "down_proj": 0.03423108189347238
+      },
+      "tool": {
+        "o_proj": 0.014901950787188017,
+        "down_proj": 0.0637637464639574
+      }
+    },
+    "mrfakename": {
+      "vi": {
+        "o_proj": 0.012283611676983452,
+        "down_proj": 0.04189657161391672
+      },
+      "code": {
+        "o_proj": 0.01283721769834593,
+        "down_proj": 0.04669032653851755
+      },
+      "tool": {
+        "o_proj": 0.017119474324097335,
+        "down_proj": 0.0865113814403454
+      }
+    },
+    "meepen": {
+      "vi": {
+        "o_proj": null,
+        "down_proj": 0.07872640300601395
+      },
+      "code": {
+        "o_proj": null,
+        "down_proj": 0.059203405505565125
+      },
+      "tool": {
+        "o_proj": null,
+        "down_proj": 0.05893006317543717
+      }
+    }
+  }
+}
