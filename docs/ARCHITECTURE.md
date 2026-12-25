@@ -70,6 +70,8 @@ M là số hàng activation. N và K là số hàng và số cột của weight 
 
 [Gate/up theo cặp](BUILD.md#gate-và-up-theo-cặp) dùng hàng 2i cho gate và 2i+1 cho up trong v1. Mỗi nhóm 32 lane tính một cặp, mỗi lane đọc tám mã A8 cho cả hai hàng và giữ hai tổng riêng. Một block 128 luồng xử lý tối đa bốn cặp. Đầu ra vẫn xen cặp FP32 trước SiLU. Bộ đo chạy độc lập với profile GEMV.
 
+[SwiGLU trước down](BUILD.md#swiglu-và-a8-trước-down) ghi z FP32 theo thứ tự `(gate × sigmoid(gate)) × up`. Đường gộp tính luôn cực đại trị tuyệt đối cho mỗi nhóm 256 phần tử. Đường tách đọc lại z trong kernel riêng. Sau khi 78 nhóm hoàn thành trên cùng stream, mỗi workgroup của kernel A8 đọc đủ 78 cực đại để tính cùng một scale FP16 cho toàn token. Mỗi nhóm ghi 256 mã INT8 và một tổng INT32. Chỉ luồng đầu của nhóm đầu ghi scale chung.
+
 Thử layout riêng cho GEMV (M=1), small-M (2–16), GEMM prefill (M>16), embedding và LM head. Đây là phân vùng khởi đầu. Đo cả hai phía của mỗi ngưỡng. Embedding cần truy cập một hàng, LM head thường quét toàn vocab. Mỗi tensor có mã layout và quy tắc đảo hoán vị. Chỉ giữ thêm bản sao cho ma trận có lợi ích toàn bước sau khi tính chi phí nạp, VRAM, KV và scratch ở context mục tiêu.
 
 ### Ba nhánh GEMV giữ lại cho MI50

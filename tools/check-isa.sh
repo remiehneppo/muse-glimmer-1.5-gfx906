@@ -5,10 +5,10 @@ R="${ROCM_PATH:-/opt/rocm}"
 out="${1:-build-hip/isa}"
 mkdir -p "$out"
 revision=$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("tools/target.json").read_text())["revision"])')
-for unit in probe bench unpack norm gate_up; do
+for unit in probe bench unpack norm gate_up swiglu; do
     stem="$out/$unit"
     flags=()
-    if [[ $unit == norm ]]; then flags=(-ffp-contract=off); fi
+    if [[ $unit == norm || $unit == swiglu ]]; then flags=(-ffp-contract=off); fi
     if [[ $unit == bench || $unit == gate_up ]]; then
         flags=(-ffp-contract=off "-DMUSE_REVISION=\"$revision\"" '-DMUSE_FLAGS="isa"')
     fi
@@ -17,7 +17,7 @@ for unit in probe bench unpack norm gate_up; do
     "$R/lib/llvm/bin/llvm-readelf" -hn "$stem.hsaco" > "$stem.metadata"
     "$R/lib/llvm/bin/llvm-objdump" -d "$stem.hsaco" > "$stem.isa"
     grep -q 'gfx906' "$stem.metadata"
-    [[ $unit == unpack || $unit == norm ]] || grep -q 'v_dot4_i32_i8' "$stem.isa"
+    [[ $unit == unpack || $unit == norm || $unit == swiglu ]] || grep -q 'v_dot4_i32_i8' "$stem.isa"
     awk '/\.wavefront_size:/ {if ($2 != 64) exit 1; ++waves}
          END {if (!waves) exit 1; print FILENAME, waves, "Wave64 kernels"}' "$stem.metadata"
 done
@@ -90,3 +90,6 @@ for branches in 1 2; do
         active && /v_dot4_i32_i8/ {++count}
         END {exit !(count >= 2*n)}' "$out/gate_up.isa"
 done
+test "$(grep -c '\.wavefront_size:' "$out/swiglu.metadata")" -eq 4
+grep -q 'v_rndne_f32' "$out/swiglu.isa"
+grep -q 'v_cvt_f16_f32' "$out/swiglu.isa"

@@ -70,9 +70,11 @@ Bằng chứng: 25/12/2026 · [Kết quả CPU](../results/p2b-gate-up-cpu.jsonl
 
 Phụ thuộc: P2b-05, P2a-04
 
-- [ ] Gộp SiLU × up và amax cục bộ. Gộp cực đại của toàn bộ 19968 phần tử trước khi tính sx.
-- [ ] Đặt cực đại ở tile cuối và thử z toàn 0. So z, scale, mã A8 và tổng nhóm với pipeline tách.
+- [x] Gộp SiLU × up và amax cục bộ. Gộp cực đại của toàn bộ 19968 phần tử trước khi tính sx.
+- [x] Đặt cực đại ở tile cuối và thử z toàn 0. So z, scale, mã A8 và tổng nhóm với pipeline tách.
 - [ ] Ghi trace và đo latency gồm đồng bộ liên workgroup và ghi z trung gian.
+
+Bằng chứng: 25/12/2026 · [Đối chiếu CPU](../results/p2b-swiglu-cpu.json) trên 402 ca trace Meta và 4 ca tổng hợp. Hai đường khớp bit, không đổi scale, mã A8 hoặc tổng nhóm so với chuẩn NumPy. [Bộ đo HIP](../BUILD.md#swiglu-và-a8-trước-down) đã cross-compile và kiểm ISA bốn kernel Wave64. Còn đo latency thực tế trên MI50.
 
 ## P2b-07
 

@@ -1,0 +1,62 @@
+{
+  "backend": "cpu",
+  "revision": "a40eef960bfbb0afd41ced4ba1fc168f46d968bf",
+  "layers": [
+    0,
+    1,
+    2,
+    3,
+    48,
+    51
+  ],
+  "overall": {
+    "cases": 406,
+    "codes_checked": 8107008,
+    "split_exact": true,
+    "max_rel_l2": 1.1405050065113853e-07,
+    "max_abs": 1.52587890625e-05,
+    "scale_changed": 0,
+    "codes_changed": 0,
+    "sums_changed": 0
+  },
+  "synthetic": {
+    "cases": 4,
+    "codes_checked": 79872,
+    "split_exact": true,
+    "max_rel_l2": 5.9050954674064646e-08,
+    "max_abs": 4.76837158203125e-07,
+    "scale_changed": 0,
+    "codes_changed": 0,
+    "sums_changed": 0
+  },
+  "vi": {
+    "cases": 60,
+    "codes_checked": 1198080,
+    "split_exact": true,
+    "max_rel_l2": 8.306498164464904e-08,
+    "max_abs": 3.814697265625e-06,
+    "scale_changed": 0,
+    "codes_changed": 0,
+    "sums_changed": 0
+  },
+  "code": {
+    "cases": 66,
+    "codes_checked": 1317888,
+    "split_exact": true,
+    "max_rel_l2": 1.1405050065113853e-07,
+    "max_abs": 7.62939453125e-06,
+    "scale_changed": 0,
+    "codes_changed": 0,
+    "sums_changed": 0
+  },
+  "tool": {
+    "cases": 276,
+    "codes_checked": 5511168,
+    "split_exact": true,
+    "max_rel_l2": 1.074230988555744e-07,
+    "max_abs": 1.52587890625e-05,
+    "scale_changed": 0,
+    "codes_changed": 0,
+    "sums_changed": 0
+  }
+}

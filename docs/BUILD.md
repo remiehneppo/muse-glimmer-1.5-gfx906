@@ -384,3 +384,18 @@ Bộ đo HIP kiểm toàn bộ đầu ra và vùng canh trước khi đo, kể c
 | Grouped | 25 / 30 | 20 / 20 |
 
 Metadata gfx906 khi biên dịch với ROCm 7.14.0-3 cho sáu kernel đều ghi private segment và số thanh ghi spill bằng 0. Cần đo trên MI50 để biết việc giảm một launch và dùng chung A8 có bù được số VGPR tăng thêm hay không.
+
+## SwiGLU và A8 trước down
+
+~~~sh
+python -m tools.bench_swiglu build-ref/muse-check-swiglu
+OPENBLAS_NUM_THREADS=1 python -m tools.bench_swiglu build-ref/muse-check-swiglu \
+  --target .local/target --fixtures .local/fixtures --kernel build-ref/libmuse-reference.so \
+  > .local/swiglu-cpu.jsonl
+~~~
+
+Lệnh đầu kiểm đầu ra toàn 0, cực đại âm ở phần tử cuối cùng với các điểm làm tròn giữa hai số nguyên, bão hòa ở scale nhỏ nhất và dữ liệu ngẫu nhiên seed 906. Lệnh thứ hai bổ sung 402 ca từ các trace Meta của vi, code và tool ở tầng 0, 1, 2, 3, 48 và 51. Công cụ dựng lại gate/up từ residual và trọng số Meta, buộc kết quả SwiGLU NumPy khớp từng byte với trace trước khi gửi sang C++. Đây là phép kiểm riêng bước sau gate/up.
+
+[CPU](results/p2b-swiglu-cpu.json) kiểm 406 ca. Đường tách và gộp phải khớp bit ở z, scale FP16, từng mã A8 và tổng INT32 của 78 nhóm. C++ kiểm lại bộ lượng tử hóa với kết quả NumPy trên cùng z chuẩn. Khi so z tính bằng C++ với chuẩn Meta, sai số L2 tương đối phải dưới 1e-5. Báo riêng các thay đổi sau lượng tử hóa qua `scale_changed`, `codes_changed` và `sums_changed`. Trên tập đã chạy, cả ba đều bằng 0.
+
+Trên MI50 thay `build-ref/muse-check-swiglu` bằng `build-native-hip/muse-swiglu` và đổi tệp đầu ra. Bộ đo kiểm từng cực đại cục bộ rồi đo 60 lượt xen kẽ sau 6 lượt làm nóng mỗi cách. Thời gian HIP event bao gồm ghi z 79.872 byte và các kernel nối tiếp trên cùng stream, từ gate/up đã có trong VRAM đến A8 và tổng nhóm. Chưa đo trên MI50.
