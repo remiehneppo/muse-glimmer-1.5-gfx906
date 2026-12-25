@@ -1,0 +1,91 @@
+{
+  "revision": "a40eef960bfbb0afd41ced4ba1fc168f46d968bf",
+  "compared_bytes": {
+    "U8": 13926694912,
+    "F16": 435209216,
+    "BF16": 2782208
+  },
+  "artifact_sha256": "a0b9e71f3ab22bca27b0e0e0862c103d7663ab1eaf756b90c488cc4ca4f77d5e",
+  "vi_replay": {
+    "meta": {
+      "matched_points": 49,
+      "matched_logits": 2020480
+    },
+    "grouped": {
+      "matched_points": 49,
+      "matched_logits": 2020480
+    }
+  },
+  "vi_math": {
+    "revision": "a40eef960bfbb0afd41ced4ba1fc168f46d968bf",
+    "ids": [
+      200000,
+      135407,
+      45404,
+      2830,
+      12077,
+      7399,
+      2469,
+      25794,
+      30309,
+      26
+    ],
+    "matrices": 417,
+    "rows_per_matrix": 32,
+    "first_q": {
+      "meta_vs_rounded": 4.803341373029358e-08,
+      "grouped_vs_exact": 6.736056738817661e-08,
+      "fp32_vs_exact": 0.0,
+      "bf16_vs_fp32": 0.0004709127656448802,
+      "grouped_vs_meta": 0.00047091872406633496,
+      "residual_after_bf16": 7.406450328334039e-08
+    },
+    "meta_vs_rounded": {
+      "median": 4.02892072518452e-08,
+      "max": 1.0851796635675753e-07
+    },
+    "grouped_vs_exact": {
+      "median": 8.862153089400356e-08,
+      "max": 1.8560615211954517e-07
+    },
+    "fp32_vs_exact": {
+      "median": 0.0,
+      "max": 1.5832114830024846e-09
+    },
+    "bf16_vs_fp32": {
+      "median": 0.0010979223141420744,
+      "max": 0.002320586526335606
+    },
+    "grouped_vs_meta": {
+      "median": 0.0010979134104374918,
+      "max": 0.0023204873581849856
+    },
+    "residual_after_bf16": {
+      "median": 9.752844871581692e-08,
+      "max": 2.055782907430275e-07
+    },
+    "activation_errors": {
+      "blk.0.gated": {
+        "before_a8": 0.001962555371357384,
+        "after_a8": 0.011493560094608531,
+        "codes_changed": 418,
+        "codes": 40960,
+        "scales_changed": 7
+      },
+      "blk.0.swiglu": {
+        "before_a8": 0.013622323033949314,
+        "after_a8": 0.04700301695180157,
+        "codes_changed": 2804,
+        "codes": 199680,
+        "scales_changed": 10
+      },
+      "final_norm": {
+        "before_a8": 0.2788614138612575,
+        "after_a8": 0.2812008659518453,
+        "codes_changed": 57049,
+        "codes": 66560,
+        "scales_changed": 10
+      }
+    }
+  }
+}

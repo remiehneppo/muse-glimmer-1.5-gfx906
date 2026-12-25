@@ -31,7 +31,9 @@ Bảng mô tả mục tiêu nghiệm thu. Các bước độc lập có thể tr
 
 ## Benchmark và kiểm tra hồi quy
 
-Xây `muse-bench` từ P2a và bổ sung phép đo khi từng thành phần chạy được. Đây là công cụ dự kiến. [Hướng dẫn build](BUILD.md) chỉ liệt kê lệnh hiện có.
+Quyết định ngày 25/12/2026 giữ cả ba nhánh W4A8 qua giai đoạn đo trên MI50. `meta` là chuẩn làm tròn BF16, `grouped` là đường dot INT32 và `bf16_lut` là đường bảng tra 16 mức. Giữ chung artifact v1. Dùng `meta` làm chuẩn duy nhất khi so sai số và tốc độ. Chỉ chọn kernel mặc định sau khi đo trên cùng MI50, cùng driver, cùng dữ liệu. Số đo CPU không dùng để chọn kernel GPU.
+
+[Quy trình muse-bench](BUILD.md#so-ba-nhánh-gemv) hiện bao phủ GEMV M=1 trên năm shape. Xác minh phép tính của từng nhánh trước khi đo. Với grouped, kiểm chính xác từng dot INT32 trước khi áp offset và scale để phát hiện lỗi bị triệt tiêu ở cuối hàng. Ghi độ lệch so với meta ở cột riêng, đặc biệt cho grouped. Khi có graph GPU, chạy lại các fixture P1 và tập đánh giá độc lập để đo tác động lên logits, PPL và tốc độ toàn chu kỳ. Không tự chọn nhánh theo thời gian của một phép chiếu.
 
 | Phạm vi | Phép đo bắt buộc khi có thành phần tương ứng |
 |---|---|

@@ -1,9 +1,9 @@
 """Summarize the phase checklists without needing a GPU or project dependencies."""
 
 import argparse
+import re
 from dataclasses import dataclass
 from pathlib import Path
-import re
 
 ROOT = Path(__file__).resolve().parents[1] / "docs"
 MARKER = "<!-- progress -->"
@@ -34,7 +34,7 @@ class Ticket:
 def parse(path, known):
     text = path.read_text(encoding="utf-8")
     phase = path.name.split("-")[0]
-    intro, *blocks = re.split(r"^## ", text, flags=re.M)
+    intro, *blocks = re.split(r"^## ", text, flags=re.MULTILINE)
     if not blocks or not intro.startswith(f"# {phase} · "):
         raise ValueError(f"{path}: invalid phase")
     tickets = []
@@ -42,17 +42,17 @@ def parse(path, known):
         key = block.splitlines()[0].strip()
         if not re.fullmatch(rf"{phase}-[0-9]{{2}}", key) or key in known:
             raise ValueError(f"{path}: invalid or duplicate ID {key}")
-        title = re.search(r"^\*\*(.+)\*\*$", block, re.M)
-        deps = re.findall(r"^Phụ thuộc: (.+)$", block, re.M)
-        steps = re.findall(r"^- \[([ xX])\] (\S.*)$", block, re.M)
-        if not title or len(deps) != 1 or not steps or len(steps) != len(re.findall(r"^- ", block, re.M)):
+        title = re.search(r"^\*\*(.+)\*\*$", block, re.MULTILINE)
+        deps = re.findall(r"^Phụ thuộc: (.+)$", block, re.MULTILINE)
+        steps = re.findall(r"^- \[([ xX])\] (\S.*)$", block, re.MULTILINE)
+        if not title or len(deps) != 1 or not steps or len(steps) != len(re.findall(r"^- ", block, re.MULTILINE)):
             raise ValueError(f"{key}: invalid title, dependencies or checklist")
         parents = [] if deps == ["—"] else deps[0].split(", ")
-        blockers = re.findall(r"^Chờ: (.+)$", block, re.M)
+        blockers = re.findall(r"^Chờ: (.+)$", block, re.MULTILINE)
         ticket = Ticket(key, title[1], parents, steps, " ".join(blockers))
         if set(parents) - known.keys():
             raise ValueError(f"{key}: dependencies must appear earlier: {parents}")
-        if ticket.count and not re.search(r"^Bằng chứng: \S", block, re.M):
+        if ticket.count and not re.search(r"^Bằng chứng: \S", block, re.MULTILINE):
             raise ValueError(f"{key}: missing evidence")
         if ticket.done and (ticket.blocker or not all(known[k].done for k in parents)):
             raise ValueError(f"{key}: blocked or unfinished dependencies")
@@ -63,7 +63,7 @@ def parse(path, known):
 
 def load(root):
     plan = (root / "IMPLEMENTATION_PLAN.md").read_text(encoding="utf-8")
-    order = re.findall(r"^\| (P\d+[a-z]?) ·", plan, re.M)
+    order = re.findall(r"^\| (P\d+[a-z]?) ·", plan, re.MULTILINE)
     paths = sorted((root / "tickets").glob("P*-*.md"))
     files = {p.name.split("-")[0]: p for p in paths}
     if not order or len(order) != len(paths) or set(order) != set(files):

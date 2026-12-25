@@ -1,0 +1,15 @@
+CPU 6656x19968 meta rel_l2=3.69003e-08 max_abs=4.76837e-07 meta_max_abs=4.76837e-07 dots_checked=0 meta_rel_l2=3.69003e-08
+CPU 6656x19968 grouped rel_l2=0 max_abs=0 meta_max_abs=0.024303 dots_checked=519168 meta_rel_l2=0.00165248
+CPU 6656x19968 bf16_lut rel_l2=3.69003e-08 max_abs=4.76837e-07 meta_max_abs=4.76837e-07 dots_checked=0 meta_rel_l2=3.69003e-08
+CPU 39936x6656 meta rel_l2=3.02024e-08 max_abs=2.38419e-07 meta_max_abs=2.38419e-07 dots_checked=0 meta_rel_l2=3.02024e-08
+CPU 39936x6656 grouped rel_l2=0 max_abs=0 meta_max_abs=0.00739361 dots_checked=1038336 meta_rel_l2=0.00165794
+CPU 39936x6656 bf16_lut rel_l2=3.02024e-08 max_abs=2.38419e-07 meta_max_abs=2.38419e-07 dots_checked=0 meta_rel_l2=3.02024e-08
+CPU 202048x6656 meta rel_l2=3.04612e-08 max_abs=3.8147e-06 meta_max_abs=3.8147e-06 dots_checked=0 meta_rel_l2=3.04612e-08
+CPU 202048x6656 grouped rel_l2=0 max_abs=0 meta_max_abs=0.0376488 dots_checked=5253248 meta_rel_l2=0.00164588
+CPU 202048x6656 bf16_lut rel_l2=3.04612e-08 max_abs=3.8147e-06 meta_max_abs=3.8147e-06 dots_checked=0 meta_rel_l2=3.04612e-08
+CPU 6656x4096 meta rel_l2=2.32519e-08 max_abs=1.19209e-07 meta_max_abs=1.19209e-07 dots_checked=0 meta_rel_l2=2.32519e-08
+CPU 6656x4096 grouped rel_l2=0 max_abs=0 meta_max_abs=0.00335836 dots_checked=106496 meta_rel_l2=0.00156161
+CPU 6656x4096 bf16_lut rel_l2=2.32519e-08 max_abs=1.19209e-07 meta_max_abs=1.19209e-07 dots_checked=0 meta_rel_l2=2.32519e-08
+CPU 8704x6656 meta rel_l2=2.61413e-08 max_abs=2.38419e-07 meta_max_abs=2.38419e-07 dots_checked=0 meta_rel_l2=2.61413e-08
+CPU 8704x6656 grouped rel_l2=0 max_abs=0 meta_max_abs=0.00387037 dots_checked=226304 meta_rel_l2=0.00142869
+CPU 8704x6656 bf16_lut rel_l2=2.61413e-08 max_abs=2.38419e-07 meta_max_abs=2.38419e-07 dots_checked=0 meta_rel_l2=2.61413e-08

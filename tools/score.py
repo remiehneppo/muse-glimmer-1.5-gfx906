@@ -32,7 +32,11 @@ def shard(folder, start, ids):
         nll = f["nll"]
     rows = min(SHARD_ROWS, len(ids) - start)
     count = min(rows, len(ids) - start - 1)
-    if logits.shape != (rows, 202048) or not np.isfinite(logits).all() or nll.shape != (count,):
+    if (
+        logits.shape != (rows, 202048)
+        or not np.isfinite(logits).all()
+        or nll.shape != (count,)
+    ):
         raise ValueError("invalid logits or NLL shape")
     x = logits[:count].astype("f8")
     targets = ids[start + 1 : start + 1 + count]
@@ -76,6 +80,8 @@ def score(reference, candidate):
         "top1": matches / n,
         "top5_overlap": overlap / n,
         "first_different_target_index": first,
+        "mean_nll_baseline": loss_a / n,
+        "mean_nll_candidate": loss_b / n,
         "ppl_baseline": math.exp(loss_a / n),
         "ppl_candidate": math.exp(loss_b / n),
         "relative_ppl_change": math.expm1((loss_b - loss_a) / n),

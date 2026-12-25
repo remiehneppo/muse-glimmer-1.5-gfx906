@@ -1,0 +1,57 @@
+{
+  "revision": "a40eef960bfbb0afd41ced4ba1fc168f46d968bf",
+  "backend": "CPU 256 threads emulated",
+  "seed": 906,
+  "groups": {
+    "synthetic": {
+      "vectors": 15,
+      "codes": 153600,
+      "groups_256": 600,
+      "max_rel_l2": 0,
+      "max_abs": 0,
+      "scale_changed": 0,
+      "codes_changed": 0,
+      "sums_changed": 0
+    },
+    "vi": {
+      "vectors": 70,
+      "codes": 465920,
+      "groups_256": 1820,
+      "max_rel_l2": 1.54592e-07,
+      "max_abs": 7.62939e-06,
+      "scale_changed": 0,
+      "codes_changed": 0,
+      "sums_changed": 0
+    },
+    "code": {
+      "vectors": 77,
+      "codes": 512512,
+      "groups_256": 2002,
+      "max_rel_l2": 1.42465e-07,
+      "max_abs": 7.62939e-06,
+      "scale_changed": 0,
+      "codes_changed": 0,
+      "sums_changed": 0
+    },
+    "tool": {
+      "vectors": 322,
+      "codes": 2143232,
+      "groups_256": 8372,
+      "max_rel_l2": 1.42465e-07,
+      "max_abs": 7.62939e-06,
+      "scale_changed": 0,
+      "codes_changed": 0,
+      "sums_changed": 0
+    },
+    "all": {
+      "vectors": 484,
+      "codes": 3275264,
+      "groups_256": 12794,
+      "max_rel_l2": 1.54592e-07,
+      "max_abs": 7.62939e-06,
+      "scale_changed": 0,
+      "codes_changed": 0,
+      "sums_changed": 0
+    }
+  }
+}

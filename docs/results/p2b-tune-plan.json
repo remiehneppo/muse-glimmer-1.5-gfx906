@@ -1,0 +1,227 @@
+{
+  "backend": "offline gfx906 plan only",
+  "binary_bytes": 324792,
+  "shape_count": 5,
+  "launches_planned": 120,
+  "shapes": [
+    {
+      "op": "down",
+      "n": 6656,
+      "k": 19968
+    },
+    {
+      "op": "gate_up",
+      "n": 39936,
+      "k": 6656
+    },
+    {
+      "op": "head",
+      "n": 202048,
+      "k": 6656
+    },
+    {
+      "op": "o",
+      "n": 6656,
+      "k": 4096
+    },
+    {
+      "op": "qkvg",
+      "n": 8704,
+      "k": 6656
+    }
+  ],
+  "configs": [
+    {
+      "kernel_id": "gemv.meta.v1",
+      "lanes": 32,
+      "threads": 128,
+      "unroll": 1,
+      "prefetch": 0,
+      "load_bits": 32
+    },
+    {
+      "kernel_id": "gemv.grouped.v1",
+      "lanes": 32,
+      "threads": 128,
+      "unroll": 1,
+      "prefetch": 0,
+      "load_bits": 32
+    },
+    {
+      "kernel_id": "gemv.bf16_lut.v1",
+      "lanes": 32,
+      "threads": 128,
+      "unroll": 1,
+      "prefetch": 0,
+      "load_bits": 32
+    },
+    {
+      "kernel_id": "gemv.grouped_row.v1",
+      "lanes": 32,
+      "threads": 128,
+      "unroll": 1,
+      "prefetch": 0,
+      "load_bits": 32
+    },
+    {
+      "kernel_id": "gemv.grouped.tile8.v1",
+      "lanes": 8,
+      "threads": 128,
+      "unroll": 1,
+      "prefetch": 0,
+      "load_bits": 128
+    },
+    {
+      "kernel_id": "gemv.grouped.tile8.v1",
+      "lanes": 8,
+      "threads": 64,
+      "unroll": 1,
+      "prefetch": 0,
+      "load_bits": 128
+    },
+    {
+      "kernel_id": "gemv.grouped.tile8.v1",
+      "lanes": 8,
+      "threads": 256,
+      "unroll": 1,
+      "prefetch": 0,
+      "load_bits": 128
+    },
+    {
+      "kernel_id": "gemv.grouped.tile16.v1",
+      "lanes": 16,
+      "threads": 128,
+      "unroll": 1,
+      "prefetch": 0,
+      "load_bits": 64
+    },
+    {
+      "kernel_id": "gemv.grouped.tile16.v1",
+      "lanes": 16,
+      "threads": 64,
+      "unroll": 1,
+      "prefetch": 0,
+      "load_bits": 64
+    },
+    {
+      "kernel_id": "gemv.grouped.tile16.v1",
+      "lanes": 16,
+      "threads": 256,
+      "unroll": 1,
+      "prefetch": 0,
+      "load_bits": 64
+    },
+    {
+      "kernel_id": "gemv.grouped.tile32.v1",
+      "lanes": 32,
+      "threads": 128,
+      "unroll": 1,
+      "prefetch": 0,
+      "load_bits": 32
+    },
+    {
+      "kernel_id": "gemv.grouped.tile32.v1",
+      "lanes": 32,
+      "threads": 64,
+      "unroll": 1,
+      "prefetch": 0,
+      "load_bits": 32
+    },
+    {
+      "kernel_id": "gemv.grouped.tile32.v1",
+      "lanes": 32,
+      "threads": 256,
+      "unroll": 1,
+      "prefetch": 0,
+      "load_bits": 32
+    },
+    {
+      "kernel_id": "gemv.grouped.tile64.v1",
+      "lanes": 64,
+      "threads": 128,
+      "unroll": 1,
+      "prefetch": 0,
+      "load_bits": 32
+    },
+    {
+      "kernel_id": "gemv.grouped.tile64.v1",
+      "lanes": 64,
+      "threads": 64,
+      "unroll": 1,
+      "prefetch": 0,
+      "load_bits": 32
+    },
+    {
+      "kernel_id": "gemv.grouped.tile64.v1",
+      "lanes": 64,
+      "threads": 256,
+      "unroll": 1,
+      "prefetch": 0,
+      "load_bits": 32
+    },
+    {
+      "kernel_id": "gemv.grouped.tile32.v1",
+      "lanes": 32,
+      "threads": 128,
+      "unroll": 1,
+      "prefetch": 1,
+      "load_bits": 32
+    },
+    {
+      "kernel_id": "gemv.grouped.tile32.v1",
+      "lanes": 32,
+      "threads": 128,
+      "unroll": 1,
+      "prefetch": 2,
+      "load_bits": 32
+    },
+    {
+      "kernel_id": "gemv.grouped.tile32.v1",
+      "lanes": 32,
+      "threads": 128,
+      "unroll": 2,
+      "prefetch": 0,
+      "load_bits": 32
+    },
+    {
+      "kernel_id": "gemv.grouped.tile32.v1",
+      "lanes": 32,
+      "threads": 128,
+      "unroll": 2,
+      "prefetch": 1,
+      "load_bits": 32
+    },
+    {
+      "kernel_id": "gemv.grouped.tile32.v1",
+      "lanes": 32,
+      "threads": 128,
+      "unroll": 2,
+      "prefetch": 2,
+      "load_bits": 32
+    },
+    {
+      "kernel_id": "gemv.grouped.tile32.v1",
+      "lanes": 32,
+      "threads": 128,
+      "unroll": 4,
+      "prefetch": 0,
+      "load_bits": 32
+    },
+    {
+      "kernel_id": "gemv.grouped.tile32.v1",
+      "lanes": 32,
+      "threads": 128,
+      "unroll": 4,
+      "prefetch": 1,
+      "load_bits": 32
+    },
+    {
+      "kernel_id": "gemv.grouped.tile32.v1",
+      "lanes": 32,
+      "threads": 128,
+      "unroll": 4,
+      "prefetch": 2,
+      "load_bits": 32
+    }
+  ]
+}

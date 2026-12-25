@@ -22,9 +22,11 @@ Bằng chứng: 24/12/2026 · [check_meta](../../tools/check_meta.py) đạt 1,0
 
 Phụ thuộc: P0-01
 
-- [ ] Đọc index, config, generation config và hai đặc tả quant từ revision target đã ghim. Tách vision khỏi text.
-- [ ] Lập manifest tên, shard, byte, SHA256 từ nguồn tin cậy và revision từng file.
-- [ ] Hash đủ ba shard cục bộ. Thử thiếu shard, file cắt ngắn, sai hash và trộn revision. Chỉ xuất manifest đã xác minh nếu mọi file khớp.
+- [x] Đọc index, config, generation config và hai đặc tả quant từ revision target đã ghim. Tách vision khỏi text.
+- [x] Lập manifest tên, shard, byte, SHA256 từ nguồn tin cậy và revision từng file.
+- [x] Hash đủ ba shard cục bộ. Thử thiếu shard, file cắt ngắn, sai hash và trộn revision. Chỉ xuất manifest đã xác minh nếu mọi file khớp.
+
+Bằng chứng: 25/12/2026 · CPU, revision a40eef9 · tools.fetch_target và tools.checkpoint xác minh SHA256 11 file, gồm đủ ba shard text. Manifest .local/verified.json khớp tools/target.json. tests.test_checkpoint kiểm thiếu, cắt ngắn, sai hash và trộn file.
 
 ## P0-03
 
@@ -32,9 +34,11 @@ Phụ thuộc: P0-01
 
 Phụ thuộc: P0-02
 
-- [ ] Ghim tokenizer, cấu hình và chat template vào manifest. Đối chiếu vocab 202048 và ID đặc biệt.
-- [ ] Lưu cặp text và ID cho tiếng Việt, code, nhiều lượt và tool call với tham số template cố định.
-- [ ] So từng ID với tokenizer Meta, kiểm BOS không lặp và EOS/EOT đúng vị trí. Từ chối template sai revision.
+- [x] Ghim tokenizer, cấu hình và chat template vào manifest. Đối chiếu vocab 202048 và ID đặc biệt.
+- [x] Lưu cặp text và ID cho tiếng Việt, code, nhiều lượt và tool call với tham số template cố định.
+- [x] So từng ID với tokenizer Meta, kiểm BOS không lặp và EOS/EOT đúng vị trí. Từ chối template sai revision.
+
+Bằng chứng: 25/12/2026 · CPU, revision a40eef9 · tools.check_tokenizer khớp toàn bộ 160/160/172/220 ID với fixture AutoTokenizer, vocab 202048, BOS duy nhất và EOT cuối. Thử sửa một byte template cùng kích thước bị từ chối.
 
 ## P0-04
 

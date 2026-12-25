@@ -10,9 +10,11 @@
 
 Phụ thuộc: P2a-07
 
-- [ ] Đặt ID ổn định cho từng kernel, shape, dtype, layout và yêu cầu căn chỉnh.
-- [ ] Liệt kê kernel hợp lệ theo M/N/K và cung cấp đường chuẩn tương thích.
+- [x] Đặt ID ổn định cho từng kernel, shape, dtype, layout và yêu cầu căn chỉnh.
+- [x] Liệt kê kernel hợp lệ theo M/N/K và cung cấp đường chuẩn tương thích.
 - [ ] Thử ID trùng, thiếu kernel, K không hợp lệ và buffer lệch căn. Không dispatch sai layout.
+
+Bằng chứng: 25/12/2026 · [Danh mục](../../src/catalog.hpp) có tám cấu hình, [40 tổ hợp CPU](../results/p2b-catalog-cpu.json) qua kiểm trên năm shape. ID cũ trả đúng kết quả Meta trên cả năm. [Test host](../../tests/catalog.cpp) kiểm ID trùng, thiếu, sai shape, layout, dtype và từng địa chỉ rỗng hoặc lệch căn. Bộ đo HIP đã cross-compile với bước kiểm trước launch. Chờ kiểm dispatch thực tế trên MI50 và nghiệm thu P2a-07. Xem [lệnh kiểm](../BUILD.md#danh-mục-kernel-gemv).
 
 ## P2b-02
 
@@ -20,9 +22,11 @@ Phụ thuộc: P2a-07
 
 Phụ thuộc: P2b-01
 
-- [ ] Sinh cấu hình theo bảng autotuner trong kiến trúc. Lọc Wave64, LDS, tile, unroll, prefetch và vector load.
+- [x] Sinh cấu hình theo bảng autotuner trong kiến trúc. Lọc Wave64, LDS, tile, unroll, prefetch và vector load.
 - [ ] Chạy correctness trước timing, lưu lý do loại, giới hạn số specialization và ghi kích thước binary.
-- [ ] Thử tập có kernel sai nhưng nhanh, tập rỗng và kết quả hòa. Lặp lại với cùng seed và ghi độ dao động.
+- [x] Thử tập có kernel sai nhưng nhanh, tập rỗng và kết quả hòa. Lặp lại với cùng seed và ghi độ dao động.
+
+Bằng chứng: 25/12/2026 · [Kế hoạch offline](../results/p2b-tune-plan.json) có 24 cấu hình mỗi shape, tổng 120 ca. [Test bộ lọc](../../tests/tuning.cpp) kiểm Wave64, LDS, workgroup và căn chỉnh. [Test xếp hạng](../../tests/test_tune.py) kiểm kernel sai nhưng nhanh, tập rỗng, hòa, ngoại lệ thời gian, thiếu lượt, seed và stack khác nhau. Thử ba lượt thời gian giả lập trên 120 ca cùng seed 906, giữ Meta khi hòa. [Vòng K](../../src/pipeline.hpp) thử đủ chín cặp unroll và prefetch trên tile32 với 128 luồng. [Mô phỏng CPU](../results/p2b-pipeline-cpu.jsonl) khớp grouped trên cả 45 tổ hợp. Đã cross-compile và kiểm ISA. Còn [kiểm số liệu thật trên MI50](../BUILD.md#autotuner-gemv-gfx906).
 
 ## P2b-03
 
@@ -30,9 +34,11 @@ Phụ thuộc: P2b-01
 
 Phụ thuộc: P2b-02
 
-- [ ] Lưu JSON theo model, stack, flags, phiên bản kernel, layout, dtype, op và M/N/K.
-- [ ] Khôi phục lựa chọn khi khớp hoàn toàn. Dùng kernel chuẩn khi profile thiếu, lỗi hoặc quá cũ.
+- [x] Lưu JSON theo model, stack, flags, phiên bản kernel, layout, dtype, op và M/N/K.
+- [x] Khôi phục lựa chọn khi khớp hoàn toàn. Dùng kernel chuẩn khi profile thiếu, lỗi hoặc quá cũ.
 - [ ] Đổi từng khóa và layout đang nạp, kiểm ID được gọi và output bằng đường chuẩn.
+
+Bằng chứng: 25/12/2026 · [Test profile](../../tests/test_profile.py) dùng số đo giả lập để kiểm khóa môi trường, SHA-256, lỗi tệp, cập nhật nguyên tử và giao tiếp với bộ đo. [Test dispatch CPU](../../tests/dispatch.cpp) kiểm 24 ID, căn chỉnh và layout. Đã cross-compile gfx906 và kiểm ISA. Trên CPU, BF16 LUT khớp từng bit với Meta cho năm shape W4 thật và A8 seed 906. Còn [chạy dispatch trên MI50](../BUILD.md#profile-và-dispatch-gemv) để kiểm đầu ra và ID thực dùng khi đổi từng khóa.
 
 ## P2b-04
 
@@ -40,9 +46,11 @@ Phụ thuộc: P2b-02
 
 Phụ thuộc: P1-07, P2b-03
 
-- [ ] So metadata tách/xen, load, thứ tự hàng và layout riêng embedding/LM head.
+- [x] So metadata tách/xen, load, thứ tự hàng và layout riêng embedding/LM head.
 - [ ] Đảo từng layout về nguồn QAT. Đo nạp, VRAM, đọc embedding và quét vocab, tính chi phí bản sao.
 - [ ] Lưu lựa chọn theo shape. Loại bản sao không có lợi ích đo được hoặc vượt ngân sách KV và scratch.
+
+Bằng chứng: 25/12/2026 · [Kiểm layout CPU](../BUILD.md#kiểm-layout-w4-trên-cpu) trên tầng 0, embedding và LM head. Cả 28 ca khôi phục đúng bit QAT. Sáu ca v1 khớp trực tiếp với artifact. Đã mô phỏng địa chỉ load 32/64/128 bit, kiểm đọc lặp và phát hiện lỗi một bit trong [test](../../tests/test_weight_layout.py). Còn đo nạp, VRAM, tra embedding và quét vocab thực trên MI50 trước khi chọn layout.
 
 ## P2b-05
 
@@ -50,9 +58,11 @@ Phụ thuộc: P1-07, P2b-03
 
 Phụ thuộc: P2b-04
 
-- [ ] Tính hai hàng cùng chỉ số từ một vector A8 và thử dùng chung activation.
-- [ ] Đối chiếu hai nhánh riêng trước SiLU, kiểm cặp đầu/cuối và hàng không đều ở tile cuối.
+- [x] Tính hai hàng cùng chỉ số từ một vector A8 và thử dùng chung activation.
+- [x] Đối chiếu hai nhánh riêng trước SiLU, kiểm cặp đầu/cuối và hàng không đều ở tile cuối.
 - [ ] Đo số lần launch, byte trung gian, latency và spill so với hai projection độc lập.
+
+Bằng chứng: 25/12/2026 · [Kết quả CPU](../results/p2b-gate-up-cpu.jsonl) khớp từng bit với đường tính riêng tương ứng trên cả 19.968 cặp của tầng 0 cho ba chế độ. [Test](../../tests/gate_up.cpp) kiểm vùng canh, tile thiếu cặp và làm tròn BF16 ở điểm giữa. [Bộ đo HIP](../BUILD.md#gate-và-up-theo-cặp) đã cross-compile và kiểm ISA sáu kernel Wave64. Chưa đo latency thực trên MI50.
 
 ## P2b-06
 

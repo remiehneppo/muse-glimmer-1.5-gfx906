@@ -10,9 +10,11 @@
 
 Phụ thuộc: P3c-04
 
-- [ ] Đọc recipe KV từ revision đã ghim. Viết CPU reference theo nhóm 32 trên chiều head, giữ scale và offset FP16.
-- [ ] Kiểm vector hằng, zero, số âm, outlier, biên nhóm và rounding với chuẩn Meta.
+- [x] Đọc recipe KV từ revision đã ghim. Viết CPU reference theo nhóm 32 trên chiều head, giữ scale và offset FP16.
+- [x] Kiểm vector hằng, zero, số âm, outlier, biên nhóm và rounding với chuẩn Meta.
 - [ ] Đảo mã và so metadata từng bit, xác nhận 20 byte mỗi nhóm và ghi lỗi dequant.
+
+Bằng chứng: 25/12/2026 · CPU a40eef9 · tests.test_kv và tools.audit_kv kiểm 72 nhóm với PyTorch theo recipe Meta. Khớp mã, bit metadata và dequant, 20 byte/nhóm. Trên 64 nhóm ngẫu nhiên seed 906, L2 tương đối 0,0782126 và sai số tuyệt đối lớn nhất 0,212508 so với đầu vào FP32. Để mở bước nghiệm thu cuối tới khi P3c-04 hoàn tất.
 
 ## P4-02
 

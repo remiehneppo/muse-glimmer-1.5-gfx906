@@ -1,0 +1,729 @@
+{
+  "revision": "a40eef960bfbb0afd41ced4ba1fc168f46d968bf",
+  "cpu": "Intel Core i5-12400F",
+  "compiler": "GCC 13.3 Release -march=native -ffp-contract=off",
+  "baseline": "meta",
+  "candidate": "bf16_lut",
+  "fixtures": {
+    "vi": {
+      "ids": [
+        200000,
+        135407,
+        45404,
+        2830,
+        12077,
+        7399,
+        2469,
+        25794,
+        30309,
+        26
+      ],
+      "exact_bytes_except_mode": true,
+      "trace_points": 49,
+      "logits_count": 2020480,
+      "last_top1": [
+        25794,
+        25794
+      ],
+      "max_abs": 0.0,
+      "targets": 9,
+      "top1": 1.0,
+      "top5_overlap": 1.0,
+      "ppl_baseline": 26.583045977632178,
+      "ppl_candidate": 26.583045977632178,
+      "relative_ppl_change": 0.0
+    },
+    "code": {
+      "ids": [
+        200000,
+        1251,
+        5357,
+        2595,
+        1960,
+        277,
+        677,
+        831,
+        3721,
+        220,
+        30
+      ],
+      "exact_bytes_except_mode": true,
+      "trace_points": 49,
+      "logits_count": 2222528,
+      "last_top1": [
+        368,
+        368
+      ],
+      "max_abs": 0.0,
+      "targets": 10,
+      "top1": 1.0,
+      "top5_overlap": 1.0,
+      "ppl_baseline": 10.723901152286668,
+      "ppl_candidate": 10.723901152286668,
+      "relative_ppl_change": 0.0
+    },
+    "tool": {
+      "ids": [
+        200000,
+        200022,
+        140680,
+        328,
+        41,
+        32895,
+        200023,
+        40,
+        33255,
+        50337,
+        123688,
+        460,
+        40,
+        33255,
+        38,
+        68137,
+        1327,
+        508,
+        32895,
+        1153,
+        40,
+        33255,
+        38,
+        16691,
+        1327,
+        508,
+        23496,
+        1110,
+        75239,
+        1308,
+        695,
+        33255,
+        38,
+        16691,
+        460,
+        695,
+        33255,
+        38,
+        68137,
+        460,
+        695,
+        33255,
+        50337,
+        123688,
+        42,
+        200008
+      ],
+      "exact_bytes_except_mode": true,
+      "trace_points": 49,
+      "logits_count": 9294208,
+      "last_top1": [
+        200008,
+        200008
+      ],
+      "max_abs": 0.0,
+      "targets": 45,
+      "top1": 1.0,
+      "top5_overlap": 1.0,
+      "ppl_baseline": 3.822653973070681,
+      "ppl_candidate": 3.822653973070681,
+      "relative_ppl_change": 0.0
+    }
+  },
+  "vi_mi50_cpu_replay": {
+    "bf16_lut": {
+      "matched_points": 49,
+      "matched_logits": 2020480
+    }
+  },
+  "projection_bench": {
+    "revision": "a40eef960bfbb0afd41ced4ba1fc168f46d968bf",
+    "backend": "OpenMP",
+    "machine": "x86_64",
+    "numpy": "1.26.4",
+    "environment": {
+      "OMP_NUM_THREADS": "6",
+      "OMP_PLACES": "cores",
+      "OMP_PROC_BIND": "close",
+      "OPENBLAS_NUM_THREADS": "1"
+    },
+    "modes": [
+      "meta",
+      "grouped",
+      "bf16_lut"
+    ],
+    "token_counts": [
+      1,
+      10
+    ],
+    "warmup": 3,
+    "repeats": 21,
+    "seed": 906,
+    "all_lut_exact": true,
+    "summary": {
+      "1": {
+        "sum_p50_ms": {
+          "meta": 14.732472132891417,
+          "grouped": 8.51558503927663,
+          "bf16_lut": 25.10255400557071
+        },
+        "speedup_vs_meta": {
+          "meta": 1.0,
+          "grouped": 1.7300598919440644,
+          "bf16_lut": 0.5868913629115992
+        }
+      },
+      "10": {
+        "sum_p50_ms": {
+          "meta": 56.516998971346766,
+          "grouped": 39.99932802980766,
+          "bf16_lut": 66.73292990308255
+        },
+        "speedup_vs_meta": {
+          "meta": 1.0,
+          "grouped": 1.4129487107690928,
+          "bf16_lut": 0.8469131964298201
+        }
+      }
+    },
+    "tiles": [
+      {
+        "kind": "q",
+        "tensor": "model.language_model.layers.0.self_attn.q_proj",
+        "first": 0,
+        "rows": 4096,
+        "k": 6656,
+        "m": 1,
+        "timings_ms": {
+          "meta": {
+            "p50": 1.6038670437410474,
+            "p95": 1.6519770142622292,
+            "min": 1.5920549631118774,
+            "max": 1.6766790067777038
+          },
+          "grouped": {
+            "p50": 0.9417320252396166,
+            "p95": 0.9968589874915779,
+            "min": 0.9215530008077621,
+            "max": 1.0669790208339691
+          },
+          "bf16_lut": {
+            "p50": 2.712789981160313,
+            "p95": 3.153250028844923,
+            "min": 2.6709940284490585,
+            "max": 3.4160659997723997
+          }
+        },
+        "speedup_vs_meta": {
+          "meta": 1.0,
+          "grouped": 1.703103431502136,
+          "bf16_lut": 0.5912241842824273
+        },
+        "lut_vs_meta": {
+          "exact_bytes": true,
+          "bit_mismatches": 0,
+          "max_abs": 0.0,
+          "rel_l2": 0.0
+        },
+        "grouped_vs_meta": {
+          "exact_bytes": false,
+          "bit_mismatches": 4096,
+          "max_abs": 0.003870368003845215,
+          "rel_l2": 0.0014318134895216017
+        }
+      },
+      {
+        "kind": "q",
+        "tensor": "model.language_model.layers.0.self_attn.q_proj",
+        "first": 0,
+        "rows": 4096,
+        "k": 6656,
+        "m": 10,
+        "timings_ms": {
+          "meta": {
+            "p50": 6.118665973190218,
+            "p95": 6.567289994563907,
+            "min": 6.059098988771439,
+            "max": 6.798863993026316
+          },
+          "grouped": {
+            "p50": 4.388749948702753,
+            "p95": 4.666201013606042,
+            "min": 4.3152570142410696,
+            "max": 4.941525985486805
+          },
+          "bf16_lut": {
+            "p50": 7.23252899479121,
+            "p95": 8.065430971328169,
+            "min": 7.124040042981505,
+            "max": 8.469942957162857
+          }
+        },
+        "speedup_vs_meta": {
+          "meta": 1.0,
+          "grouped": 1.3941705598877425,
+          "bf16_lut": 0.8459925950655457
+        },
+        "lut_vs_meta": {
+          "exact_bytes": true,
+          "bit_mismatches": 0,
+          "max_abs": 0.0,
+          "rel_l2": 0.0
+        },
+        "grouped_vs_meta": {
+          "exact_bytes": false,
+          "bit_mismatches": 40960,
+          "max_abs": 0.005547761917114258,
+          "rel_l2": 0.0016638541824048306
+        }
+      },
+      {
+        "kind": "q",
+        "tensor": "model.language_model.layers.51.self_attn.q_proj",
+        "first": 0,
+        "rows": 4096,
+        "k": 6656,
+        "m": 1,
+        "timings_ms": {
+          "meta": {
+            "p50": 1.6010880353860557,
+            "p95": 1.6846199869178236,
+            "min": 1.5837590326555073,
+            "max": 1.7632939852774143
+          },
+          "grouped": {
+            "p50": 0.9320569806732237,
+            "p95": 1.067153993062675,
+            "min": 0.9188110125251114,
+            "max": 1.214446034282446
+          },
+          "bf16_lut": {
+            "p50": 2.686530991923064,
+            "p95": 2.92679900303483,
+            "min": 2.6729570236057043,
+            "max": 3.0440340051427484
+          }
+        },
+        "speedup_vs_meta": {
+          "meta": 1.0,
+          "grouped": 1.717800594368803,
+          "bf16_lut": 0.5959685706956874
+        },
+        "lut_vs_meta": {
+          "exact_bytes": true,
+          "bit_mismatches": 0,
+          "max_abs": 0.0,
+          "rel_l2": 0.0
+        },
+        "grouped_vs_meta": {
+          "exact_bytes": false,
+          "bit_mismatches": 4096,
+          "max_abs": 0.004546165466308594,
+          "rel_l2": 0.0016779310876716383
+        }
+      },
+      {
+        "kind": "q",
+        "tensor": "model.language_model.layers.51.self_attn.q_proj",
+        "first": 0,
+        "rows": 4096,
+        "k": 6656,
+        "m": 10,
+        "timings_ms": {
+          "meta": {
+            "p50": 6.114806979894638,
+            "p95": 6.5390170202590525,
+            "min": 6.039485044311732,
+            "max": 6.763784971553832
+          },
+          "grouped": {
+            "p50": 4.37256001168862,
+            "p95": 4.532772989477962,
+            "min": 4.317526007071137,
+            "max": 4.810242971871048
+          },
+          "bf16_lut": {
+            "p50": 7.178350992035121,
+            "p95": 8.936694997828454,
+            "min": 7.119657006114721,
+            "max": 9.404901997186244
+          }
+        },
+        "speedup_vs_meta": {
+          "meta": 1.0,
+          "grouped": 1.3984500986947432,
+          "bf16_lut": 0.851840065591588
+        },
+        "lut_vs_meta": {
+          "exact_bytes": true,
+          "bit_mismatches": 0,
+          "max_abs": 0.0,
+          "rel_l2": 0.0
+        },
+        "grouped_vs_meta": {
+          "exact_bytes": false,
+          "bit_mismatches": 40958,
+          "max_abs": 0.006252624094486237,
+          "rel_l2": 0.001654222551506243
+        }
+      },
+      {
+        "kind": "o",
+        "tensor": "model.language_model.layers.0.self_attn.o_proj",
+        "first": 0,
+        "rows": 4096,
+        "k": 4096,
+        "m": 1,
+        "timings_ms": {
+          "meta": {
+            "p50": 0.995564041659236,
+            "p95": 1.061024027876556,
+            "min": 0.9871429647319019,
+            "max": 1.0704200249165297
+          },
+          "grouped": {
+            "p50": 0.5881490069441497,
+            "p95": 0.6538460147567093,
+            "min": 0.5772699951194227,
+            "max": 0.6968370289541781
+          },
+          "bf16_lut": {
+            "p50": 1.6606280114501715,
+            "p95": 1.763681008014828,
+            "min": 1.6482379869557917,
+            "max": 1.798761950340122
+          }
+        },
+        "speedup_vs_meta": {
+          "meta": 1.0,
+          "grouped": 1.6927071709801835,
+          "bf16_lut": 0.5995105675652447
+        },
+        "lut_vs_meta": {
+          "exact_bytes": true,
+          "bit_mismatches": 0,
+          "max_abs": 0.0,
+          "rel_l2": 0.0
+        },
+        "grouped_vs_meta": {
+          "exact_bytes": false,
+          "bit_mismatches": 4096,
+          "max_abs": 0.0038254261016845703,
+          "rel_l2": 0.0016709533118052706
+        }
+      },
+      {
+        "kind": "o",
+        "tensor": "model.language_model.layers.0.self_attn.o_proj",
+        "first": 0,
+        "rows": 4096,
+        "k": 4096,
+        "m": 10,
+        "timings_ms": {
+          "meta": {
+            "p50": 3.754834004212171,
+            "p95": 3.9906540187075734,
+            "min": 3.724096983205527,
+            "max": 4.048647009767592
+          },
+          "grouped": {
+            "p50": 2.6818360202014446,
+            "p95": 2.8545460081659257,
+            "min": 2.6495709898881614,
+            "max": 3.010435961186886
+          },
+          "bf16_lut": {
+            "p50": 4.416537005454302,
+            "p95": 4.5822710380889475,
+            "min": 4.389106994494796,
+            "max": 4.707013024017215
+          }
+        },
+        "speedup_vs_meta": {
+          "meta": 1.0,
+          "grouped": 1.4000982818964929,
+          "bf16_lut": 0.850176054129073
+        },
+        "lut_vs_meta": {
+          "exact_bytes": true,
+          "bit_mismatches": 0,
+          "max_abs": 0.0,
+          "rel_l2": 0.0
+        },
+        "grouped_vs_meta": {
+          "exact_bytes": false,
+          "bit_mismatches": 40960,
+          "max_abs": 0.006320685148239136,
+          "rel_l2": 0.0016799161020681008
+        }
+      },
+      {
+        "kind": "o",
+        "tensor": "model.language_model.layers.51.self_attn.o_proj",
+        "first": 2560,
+        "rows": 4096,
+        "k": 4096,
+        "m": 1,
+        "timings_ms": {
+          "meta": {
+            "p50": 1.013347995467484,
+            "p95": 1.164752000477165,
+            "min": 0.9862310253083706,
+            "max": 1.233728020451963
+          },
+          "grouped": {
+            "p50": 0.5930400220677257,
+            "p95": 0.8214609697461128,
+            "min": 0.5794489989057183,
+            "max": 0.8699719910509884
+          },
+          "bf16_lut": {
+            "p50": 1.6736380057409406,
+            "p95": 2.000954991672188,
+            "min": 1.6502360231243074,
+            "max": 2.0366059616208076
+          }
+        },
+        "speedup_vs_meta": {
+          "meta": 1.0,
+          "grouped": 1.7087345841083197,
+          "bf16_lut": 0.605476209306601
+        },
+        "lut_vs_meta": {
+          "exact_bytes": true,
+          "bit_mismatches": 0,
+          "max_abs": 0.0,
+          "rel_l2": 0.0
+        },
+        "grouped_vs_meta": {
+          "exact_bytes": false,
+          "bit_mismatches": 4096,
+          "max_abs": 0.002678900957107544,
+          "rel_l2": 0.001606164816347569
+        }
+      },
+      {
+        "kind": "o",
+        "tensor": "model.language_model.layers.51.self_attn.o_proj",
+        "first": 2560,
+        "rows": 4096,
+        "k": 4096,
+        "m": 10,
+        "timings_ms": {
+          "meta": {
+            "p50": 3.790982998907566,
+            "p95": 4.063158994540572,
+            "min": 3.732050012331456,
+            "max": 4.286528972443193
+          },
+          "grouped": {
+            "p50": 2.688446023967117,
+            "p95": 2.788643992971629,
+            "min": 2.6510829920880497,
+            "max": 2.948760986328125
+          },
+          "bf16_lut": {
+            "p50": 4.500248993281275,
+            "p95": 4.958448989782482,
+            "min": 4.43323899526149,
+            "max": 5.241859005764127
+          }
+        },
+        "speedup_vs_meta": {
+          "meta": 1.0,
+          "grouped": 1.410101956710861,
+          "bf16_lut": 0.842394055210585
+        },
+        "lut_vs_meta": {
+          "exact_bytes": true,
+          "bit_mismatches": 0,
+          "max_abs": 0.0,
+          "rel_l2": 0.0
+        },
+        "grouped_vs_meta": {
+          "exact_bytes": false,
+          "bit_mismatches": 40959,
+          "max_abs": 0.0031838715076446533,
+          "rel_l2": 0.0016585159817205832
+        }
+      },
+      {
+        "kind": "down",
+        "tensor": "model.language_model.layers.0.mlp.down_proj",
+        "first": 0,
+        "rows": 4096,
+        "k": 19968,
+        "m": 1,
+        "timings_ms": {
+          "meta": {
+            "p50": 4.751112021040171,
+            "p95": 4.919552011415362,
+            "min": 4.674171039368957,
+            "max": 5.005701037589461
+          },
+          "grouped": {
+            "p50": 2.737161994446069,
+            "p95": 2.8942020144313574,
+            "min": 2.6679550064727664,
+            "max": 3.176738042384386
+          },
+          "bf16_lut": {
+            "p50": 8.199311036150903,
+            "p95": 8.458304044324905,
+            "min": 7.965715019963682,
+            "max": 8.48313799360767
+          }
+        },
+        "speedup_vs_meta": {
+          "meta": 1.0,
+          "grouped": 1.7357803559601426,
+          "bf16_lut": 0.5794525906008977
+        },
+        "lut_vs_meta": {
+          "exact_bytes": true,
+          "bit_mismatches": 0,
+          "max_abs": 0.0,
+          "rel_l2": 0.0
+        },
+        "grouped_vs_meta": {
+          "exact_bytes": false,
+          "bit_mismatches": 4096,
+          "max_abs": 0.016129255294799805,
+          "rel_l2": 0.0016835002717915525
+        }
+      },
+      {
+        "kind": "down",
+        "tensor": "model.language_model.layers.0.mlp.down_proj",
+        "first": 0,
+        "rows": 4096,
+        "k": 19968,
+        "m": 10,
+        "timings_ms": {
+          "meta": {
+            "p50": 18.36473704315722,
+            "p95": 18.674477003514767,
+            "min": 18.174348981119692,
+            "max": 20.71054297266528
+          },
+          "grouped": {
+            "p50": 12.945721042342484,
+            "p95": 13.23548803338781,
+            "min": 12.866643024608493,
+            "max": 13.414921006187797
+          },
+          "bf16_lut": {
+            "p50": 21.78160595940426,
+            "p95": 22.03376096440479,
+            "min": 21.516488981433213,
+            "max": 22.0531290397048
+          }
+        },
+        "speedup_vs_meta": {
+          "meta": 1.0,
+          "grouped": 1.4185951468512552,
+          "bf16_lut": 0.8431305330463111
+        },
+        "lut_vs_meta": {
+          "exact_bytes": true,
+          "bit_mismatches": 0,
+          "max_abs": 0.0,
+          "rel_l2": 0.0
+        },
+        "grouped_vs_meta": {
+          "exact_bytes": false,
+          "bit_mismatches": 40957,
+          "max_abs": 0.028837919235229492,
+          "rel_l2": 0.0016805333368283854
+        }
+      },
+      {
+        "kind": "down",
+        "tensor": "model.language_model.layers.51.mlp.down_proj",
+        "first": 2560,
+        "rows": 4096,
+        "k": 19968,
+        "m": 1,
+        "timings_ms": {
+          "meta": {
+            "p50": 4.767492995597422,
+            "p95": 5.337842972949147,
+            "min": 4.657879006117582,
+            "max": 5.473755009006709
+          },
+          "grouped": {
+            "p50": 2.723445009905845,
+            "p95": 3.079996968153864,
+            "min": 2.6692519895732403,
+            "max": 3.8014909951016307
+          },
+          "bf16_lut": {
+            "p50": 8.169655979145318,
+            "p95": 11.36023795697838,
+            "min": 7.954061031341553,
+            "max": 11.39605394564569
+          }
+        },
+        "speedup_vs_meta": {
+          "meta": 1.0,
+          "grouped": 1.7505376382694962,
+          "bf16_lut": 0.5835610468503695
+        },
+        "lut_vs_meta": {
+          "exact_bytes": true,
+          "bit_mismatches": 0,
+          "max_abs": 0.0,
+          "rel_l2": 0.0
+        },
+        "grouped_vs_meta": {
+          "exact_bytes": false,
+          "bit_mismatches": 4096,
+          "max_abs": 0.0061757564544677734,
+          "rel_l2": 0.001651881616034136
+        }
+      },
+      {
+        "kind": "down",
+        "tensor": "model.language_model.layers.51.mlp.down_proj",
+        "first": 2560,
+        "rows": 4096,
+        "k": 19968,
+        "m": 10,
+        "timings_ms": {
+          "meta": {
+            "p50": 18.372971971984953,
+            "p95": 19.373865972738713,
+            "min": 18.211800954304636,
+            "max": 20.43261198559776
+          },
+          "grouped": {
+            "p50": 12.922014982905239,
+            "p95": 13.41784099349752,
+            "min": 12.827883998397738,
+            "max": 13.464364979881793
+          },
+          "bf16_lut": {
+            "p50": 21.623657958116382,
+            "p95": 22.06050796667114,
+            "min": 21.46409102715552,
+            "max": 22.876733972225338
+          }
+        },
+        "speedup_vs_meta": {
+          "meta": 1.0,
+          "grouped": 1.421834907039721,
+          "bf16_lut": 0.8496699313119086
+        },
+        "lut_vs_meta": {
+          "exact_bytes": true,
+          "bit_mismatches": 0,
+          "max_abs": 0.0,
+          "rel_l2": 0.0
+        },
+        "grouped_vs_meta": {
+          "exact_bytes": false,
+          "bit_mismatches": 40958,
+          "max_abs": 0.007492035627365112,
+          "rel_l2": 0.0016744489343572568
+        }
+      }
+    ]
+  }
+}

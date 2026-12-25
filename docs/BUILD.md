@@ -2,7 +2,7 @@
 
 Chạy từ gốc repo trên Linux x86-64 với CMake ≥3.22 và C++20. Dùng thư mục build riêng để tránh binary của phiên bản cũ.
 
-[CMake](../CMakeLists.txt) tạo `host-test` khi `BUILD_TESTING=ON` (mặc định) và thêm `muse-probe` khi `MUSE_HIP=ON`. Các công cụ Python chạy trực tiếp từ thư mục gốc.
+[CMake](../CMakeLists.txt) tạo `muse-check-gemv` và `muse-check-norm` trên host. Bật `MUSE_HIP=ON` để thêm `muse-probe`, `muse-unpack`, `muse-norm` và `muse-bench`. Các công cụ Python chạy trực tiếp từ thư mục gốc.
 
 ## Môi trường Python
 
@@ -32,7 +32,7 @@ cmake --build build-native -j4
 ctest --test-dir build-native --output-on-failure
 ~~~
 
-CTest chạy hai nhóm offline, không cần GPU hoặc checkpoint. Nhóm `host` kiểm chỉ số attention, giới hạn prompt và vòng sinh bằng callback. Nhóm `python` dùng unittest discovery, gồm [số học](../tests/test_quant.py), [so logits](../tests/test_score.py) và [đồng bộ bảng tiến độ](../tests/test_progress.py).
+CTest chạy ba nhóm offline, không cần GPU hoặc checkpoint. Nhóm `host` kiểm chỉ số attention, giới hạn prompt và vòng sinh bằng callback. Nhóm `bench-stats` kiểm phân vị, sai số và chuỗi JSON. Nhóm `python` dùng unittest discovery, gồm [số học](../tests/test_quant.py), [so logits](../tests/test_score.py) và [đồng bộ bảng tiến độ](../tests/test_progress.py).
 
 ~~~sh
 python -m unittest discover -v
@@ -66,7 +66,7 @@ ctest --test-dir build-native-hip --output-on-failure
 tools/check-isa.sh build-native-hip/isa
 ~~~
 
-[Kiểm ISA](../tools/check-isa.sh) biên dịch riêng mã thiết bị của probe và kiểm gfx906, Wave64, dot4 và dot2. CTest và bước này đều không chạy GPU.
+[Kiểm ISA](../tools/check-isa.sh) biên dịch riêng mã thiết bị của probe, bộ đo unpack, bốn kernel GEMV cơ sở, 12 kernel chuyên biệt theo K và số lane, 24 kernel thử unroll và prefetch, cùng hai kernel kiểm tích vô hướng. Kiểm gfx906, Wave64, dot2 và xác nhận riêng hai lệnh dot4 trong từng kernel `grouped`, `grouped_row`, `audit_dots` và `audit_local`. CTest và bước này đều không chạy GPU.
 
 Trên máy có MI50 32 GiB ở thiết bị HIP số 0 và quyền truy cập KFD, chạy riêng probe.
 
@@ -77,6 +77,310 @@ build-native-hip/muse-probe
 
 Dòng `add65537 dot4 dot2 PASS` xuất hiện trước khi kiểm chuỗi dot và HBM. Chỉ ghi [P0-05](tickets/P0-foundation.md#p0-05) hoàn tất khi lệnh trả mã 0 và có đủ `dot4_us`, `dot2_us`, `empty_us`, `copy_GB_s` và `read_GB_s`.
 
+## Kiểm tách mã W4
+
+Trên CPU, chạy `ctest --test-dir build-ref -R unpack --output-on-failure`. Test so từng nibble theo thứ tự bốn mã thấp rồi bốn mã cao, thử các biên block 128 luồng, hàng cuối và cố ý sửa byte cuối cùng cùng hai vùng canh để kiểm khả năng phát hiện lỗi. Script ISA kiểm riêng `global_load_dword`, `global_load_dwordx2` và `global_load_dwordx4` trong đúng kernel.
+
+Khi probe đã đạt trên MI50, chạy lệnh sau.
+
+~~~sh
+unset HSA_OVERRIDE_GFX_VERSION
+build-native-hip/muse-unpack > .local/unpack.jsonl
+~~~
+
+Mỗi ma trận tổng hợp có 2.049 hàng với K bằng 4.096, 6.656 hoặc 19.968. Địa chỉ đầu vào căn 16 byte. Mỗi hàng gồm các nhóm đủ 256 mã. Trước khi đo, kiểm mọi mã và 128 byte canh ở mỗi đầu output. Báo cáo chỉ xuất sau khi cả ba kích thước đạt.
+
+Mỗi K có bốn dòng JSON. Ba dòng `unpack` đo đọc 32, 64, 128 bit. Dòng `store_only` đo riêng kernel ghi 0 vào cùng dung lượng đầu ra. Sau 6 lượt làm nóng, chương trình xoay thứ tự 60 lượt, đo p50 và p95 bằng HIP events. `total_GB_s` bằng tổng byte đọc và ghi chia cho p50 tính bằng micro giây rồi chia 1.000. Unpack đọc NK/2 byte mã và ghi NK byte, không đọc metadata. Đây là lưu lượng logic, có thể chịu ảnh hưởng của cache. Thời gian ghi riêng chỉ để tham khảo vì đọc và ghi có thể chồng lấp. GEMV grouped tách mã ngay trong thanh ghi.
+
 ## So logits
 
 `python -m tools.score REF CANDIDATE` nhận hai thư mục fixture có cùng chuỗi ID và cách ánh xạ token. Mỗi thư mục gồm `blocks.npz` (ids nguyên một chiều, source ghi checkpoint và revision, mode ghi chế độ số học/KV) và `head-0.npz`, `head-1.npz`… Mỗi shard chứa logits tối đa 16 hàng × 202048 và NLL theo nhãn kế tiếp, bỏ nhãn của hàng cuối toàn chuỗi. Các khóa trong shard là `logits` và `nll`. Cần ít nhất hai ID. Công cụ tính lại NLL theo nhãn kế tiếp và từ chối NLL không khớp. Người tạo fixture cần xác minh tokenizer và revision vì công cụ chỉ so ID, không tải tokenizer. Xem [mẫu kiểm thử](../tests/test_score.py).
+
+## Xác minh checkpoint trên CPU
+
+[Danh sách ghim](../tools/target.json) dùng revision chung cho mọi file. SHA256 shard lấy từ LFS của Hugging Face tại revision này. Với file Git thường, đối chiếu blob ID trước khi ghi SHA256. Tải metadata, tokenizer và kiểm các mẫu thật theo sáu shape bằng các lệnh sau.
+
+~~~sh
+python -m tools.fetch_target .local/target --metadata-only
+python -m tools.checkpoint .local/target --metadata-only
+uv run --no-project --with transformers==5.27.1 --with jinja2 --with numpy==1.26.4 python -m tools.check_tokenizer .local/target
+python -m tools.check_meta --all-shapes
+~~~
+
+Transformers 5 chỉ cần cho kiểm tokenizer. [Fixture](../tests/chat.json) lưu kết quả AutoTokenizer với ngày cố định, không thêm generation prompt. Lệnh so văn bản do template render và từng ID khi mã hóa lại bằng tokenizers.
+
+Để kiểm toàn bộ payload, cần curl và khoảng 14,4 GB trống. Chạy lại lệnh tải để tiếp tục từ file .part nếu gián đoạn. Chỉ chạy một tiến trình tải vào cùng thư mục.
+
+~~~sh
+python -m tools.fetch_target .local/target
+python -m tools.checkpoint .local/target > .local/verified.json.tmp && mv .local/verified.json.tmp .local/verified.json
+~~~
+
+Manifest chỉ được in sau khi kiểm kích thước, SHA256, tên, dtype, shape và khoảng byte. Dùng `Checkpoint(Path(".local/target")).rows(name, first, count)` để đọc hàng, đánh số từ 0. Norm BF16 trả về bit uint16. Không sửa file trong lúc đọc.
+
+## Converter CPU
+
+Từ môi trường NumPy đã cài, dùng checkpoint đầy đủ ở trên. Cần thêm khoảng 14,4 GB trống cho artifact. Các lệnh sau đọc lại và hash đủ ba shard ở mỗi lần chạy.
+
+~~~sh
+python -m tools.audit_reader .local/target
+python -m tools.audit_rows .local/target
+python -m tools.convert .local/target .local/glimmer-target.mi50
+~~~
+
+- `audit_reader` so hàng đầu và cuối của 1.463 tensor cùng biên shard bằng mmap. Khi có safetensors, công cụ dùng thêm thư viện này cho U8 và F16, cùng BF16 nếu có ml_dtypes. Sáu shape projection được kiểm trên mẫu hàng đầu và cuối, với dot và tổng INT64 đối chiếu từng nhóm.
+- `audit_rows` kiểm cả hai hoán vị FFN trên 52 lớp, mỗi lần xử lý một lớp.
+- `convert` ghi từng khối 512 hàng nguồn. Trước khi công bố file, công cụ kiểm SHA256, đảo layout và so từng byte với nguồn. Đường dẫn đích phải mới. Dùng `python -m tools.convert .local/target .local/glimmer-target.mi50 --verify-only` để kiểm lại file có sẵn.
+- Với môi trường có PyTorch và NumPy, chạy thêm `python -m tools.audit_decode .local/target`. Phép so dùng CPU, kiểm bit BF16 theo công thức trong packed_quant_config.json trên mẫu hai nhóm và hàng cuối của 418 ma trận.
+
+## Trace CPU 52 lớp
+
+Dùng checkpoint text đã xác minh. Trên Linux với GCC và OpenMP, build helper tùy chọn để tăng tốc projection. Nếu bỏ `--kernel`, công cụ dùng NumPy. Truyền từ 2 đến 256 ID và một thư mục đích mới cho mỗi lần chạy.
+
+~~~sh
+cmake -S . -B build-ref -DCMAKE_BUILD_TYPE=Release -DMUSE_REFERENCE=ON -DCMAKE_CXX_FLAGS=-march=native
+cmake --build build-ref -j4
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=6
+ctest --test-dir build-ref --output-on-failure
+mkdir -p .local/fixtures
+python -m tools.reference .local/target .local/fixtures/vi --kernel build-ref/libmuse-reference.so --ids 200000 135407 45404 2830 12077 7399 2469 25794 30309 26
+python -m tools.score .local/fixtures/vi/meta .local/fixtures/vi/grouped
+python -m tools.trace .local/fixtures/vi/meta .local/fixtures/vi/grouped
+~~~
+
+Mỗi nhánh xuất `blocks.npz` và các shard `head-*.npz`. Trường source chứa tên model, revision và SHA256 từng tệp nguồn. Các điểm lưu gồm Q/K/V sau xử lý, attention sau gate, residual sau attention, SwiGLU, đầu ra down và residual cuối ở block 0–3, 48, 51 cùng final norm. Điểm có chuẩn bằng 0 dùng sai số tuyệt đối và để trống cosine, L2 tương đối.
+
+`score` chấm N−1 nhãn kế tiếp. Top-1 là tỷ lệ hai nhánh dự đoán giống nhau, top-5 là phần giao trung bình của hai tập 5 ID. `trace` còn so toàn bộ N hàng logits kể cả hàng cuối. `last_top1` lưu hai ID tại hàng không có nhãn theo thứ tự meta, grouped.
+
+Nếu môi trường đã có PyTorch, dùng `python -m tools.audit_kv .local/target` để so bit mã, scale, offset và kết quả giải mã với công thức Q4 trong recipe ghim.
+
+## Tách lỗi convert và sai lệch số học
+
+Sau khi có artifact và fixture tiếng Việt, chạy ba phép kiểm từ gốc repo. Dùng cùng binary và cấu hình BLAS đã tạo fixture để so từng bit.
+
+~~~sh
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=6
+python -m tools.audit_artifact .local/target .local/glimmer-target.mi50
+python -m tools.replay .local/glimmer-target.mi50 .local/fixtures/vi --kernel build-ref/libmuse-reference.so
+python -m tools.audit_math .local/target .local/fixtures/vi --kernel build-ref/libmuse-reference.so
+~~~
+
+1. `audit_artifact` xác minh hash nguồn và checksum container. Reader v1 tự tính vị trí Q/K/V/gate, hàng chẵn/lẻ gate/up, cặp scale/offset và mã trong mỗi từ 32 bit. Reader dùng chung schema nguồn và parser container, độc lập với bảng gộp và phép đảo nibble của writer. CLI convert áp dụng phép so từng byte này trước khi công bố artifact và khi chạy `--verify-only`.
+2. `replay` đọc trọng số từ .mi50, khôi phục từng lát về thứ tự Meta và chạy graph CPU. So mỗi mode với fixture cùng mode từ Safetensors. Kết quả phụ thuộc thứ tự tích lũy của binary. Phép thử này chưa kiểm kernel đọc trực tiếp layout trên GPU.
+3. `audit_math` lấy đầu vào thực của nhánh meta tại 417 phép chiếu, chọn 32 hàng mỗi ma trận và giữ nguyên A8 cho cả hai cách tính. Embedding chỉ tra hàng. Hai tích ma trận FP64 dùng cùng đầu vào và trọng số giải mã FP32 trước hoặc sau khi làm tròn BF16. `residual_after_bf16` là L2 của phần chênh còn lại sau khi trừ hiệu hai tích này, chia cho chuẩn L2 đầu ra đã làm tròn. `activation_errors` đo riêng sai lệch hai trace trước và sau A8.
+
+Xem [kết quả trên checkpoint a40eef9](results/p1-conversion-audit.json). Không dùng số đo trên một câu để suy rộng chất lượng toàn model.
+
+## Giữ bước làm tròn BF16 bằng bảng tra
+
+Build lại `muse-reference` theo [hướng dẫn trace](#trace-cpu-52-lớp) để có symbol `muse_project_v2`. Mặc định vẫn xuất hai nhánh `meta` và `grouped`. Tham số `--modes` chọn nhánh cần xuất, có thể chọn cả ba trong một lần chạy.
+
+~~~sh
+export OMP_NUM_THREADS=6 OPENBLAS_NUM_THREADS=1
+python -m tools.reference .local/target .local/check-vi --kernel build-ref/libmuse-reference.so --modes meta bf16_lut --ids 200000 135407 45404 2830 12077 7399 2469 25794 30309 26
+python -m tools.trace .local/check-vi/meta .local/check-vi/bf16_lut --require-exact
+python -m tools.replay .local/glimmer-target.mi50 .local/check-vi --kernel build-ref/libmuse-reference.so --check-lut
+OMP_PLACES=cores OMP_PROC_BIND=close python -m tools.bench_projection .local/target --kernel build-ref/libmuse-reference.so --warmup 3 --repeats 21
+~~~
+
+`--require-exact` so dtype, shape và byte từng mảng trong fixture, bỏ qua nhãn mode. So cùng backend và cùng cấu hình để giữ thứ tự cộng. `--check-lut` đọc artifact bằng reader CPU, chạy riêng bf16_lut rồi so với thư mục meta. Thay danh sách ID và thư mục đích để lặp lại với mẫu code và gọi công cụ trong [báo cáo](results/p1-bf16-lut.json).
+
+Benchmark CPU đo thời gian gọi projection, gồm chuẩn bị A8, metadata và cấp phát đầu ra. Mỗi mẫu lấy 4.096 hàng Q, O hoặc down tại lớp 0 hoặc 51, đầu vào ngẫu nhiên seed 906. Đọc tệp và so kết quả nằm ngoài khoảng đo. Xoay thứ tự ba nhánh sau mỗi lượt. Tổng p50 của sáu lát chỉ dùng để so chi phí CPU trên các lát đã chọn.
+
+## RMSNorm và A8
+
+Dùng Python trong venv. Lệnh đầu chạy độc lập với checkpoint. Lệnh thứ hai thêm các vector từ trace Meta đã tạo ở trên, dùng trọng số norm của checkpoint đã ghim.
+
+~~~sh
+python -m tools.bench_norm build-ref/muse-check-norm
+python -m tools.bench_norm build-ref/muse-check-norm --target .local/target --fixtures .local/fixtures > .local/norm-cpu.jsonl
+~~~
+
+Mỗi K trong 4096, 6656 và 19968 có năm ca tổng hợp gồm zero, cực trị ở luồng cuối, hòa ở nửa đơn vị, clipping tại scale FP16 nhỏ nhất và dữ liệu ngẫu nhiên seed 906. Trace dùng residual trước FFN tại lớp 0, 1, 2, 3, 48, 51 với centered và đầu ra lớp 51 trước norm cuối không centered. Kiểm lại norm cuối với fixture. [Tổng hợp CPU](results/p2a-norm-cpu.json) ghi riêng ba tập vi, code, tool.
+
+Trên MI50 sau khi probe đạt, chạy cùng dữ liệu.
+
+~~~sh
+python -m tools.bench_norm build-native-hip/muse-norm --target .local/target --fixtures .local/fixtures > .local/norm-hip.jsonl
+~~~
+
+Yêu cầu L2 tương đối của norm dưới 1e-5 so với Meta FP32. Trên cùng vector sau norm, scale FP16, mã INT8 và tổng INT32 phải bằng nhau chính xác. Với toàn chuỗi, `scale_changed` và `sums_changed` báo vector có sai khác, `codes_changed` đếm số mã lệch so với Meta. Xem xét mọi khác biệt trước khi chọn kernel. Hai đường HIP phải khớp cả norm và A8. Chỉ các dòng `random` đo thời gian, mỗi đường làm nóng 6 lần rồi đo xen kẽ 60 lần bằng HIP events. So p50 và p95 của hai lần launch tách với một lần launch gộp. Cả hai đều ghi norm FP32. Thời gian không gồm truyền dữ liệu hoặc kiểm kết quả.
+
+## So ba nhánh GEMV
+
+### Chuẩn bị trên CPU
+
+Dùng môi trường Python đang kích hoạt, thư viện OpenMP đã build ở phần trace và file .mi50 đã kiểm. Lệnh cần thư mục đích mới và khoảng 902 MiB cho năm tệp đầu vào.
+
+~~~sh
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=6
+python -m tools.bench_input .local/glimmer-target.mi50 .local/gemv-v1 --kernel build-ref/libmuse-reference.so
+build-ref/muse-check-gemv .local/gemv-v1/*.bin
+~~~
+
+Dữ liệu gồm QKVG, O, gate/up và down của lớp 0 cùng toàn bộ LM head. Mỗi tệp chứa revision, seed 906, N, K, A8 từ một vector chuẩn ngẫu nhiên, tổng nhóm, sx, mã và cặp metadata v1 cùng hai đầu ra CPU W4A8. Định dạng MIGEMV01. Dùng lại đúng bộ tệp này khi đổi binary. Host mô phỏng thứ tự cộng của 32 lane mỗi hàng, kiểm L2 tương đối dưới 1e-5 so với chuẩn cùng nhánh và yêu cầu hai nhánh BF16 khớp bit. Xem [15 kết quả CPU](results/p2a-gemv-cpu.txt).
+
+Chuẩn duy nhất là `meta`, mô phỏng quy tắc giải mã W4 làm tròn BF16, lượng tử hóa A8 và tích lũy FP32 của Meta. Dùng `meta_rel_l2` và `meta_max_abs` để so độ chính xác. Sai số so với công thức riêng của từng nhánh chỉ dùng để phát hiện lỗi triển khai. Ví dụ, `grouped` khớp công thức riêng vẫn có thể lệch Meta.
+
+Trước khi cộng offset và nhân scale, `muse-check-gemv` so từng tổng INT32 của 32 lane với phép nhân vô hướng theo thứ tự cột. Trường `dots_checked` của `grouped` phải bằng N × K / 256. Hai nhánh BF16 không dùng dot INT32 nên ghi 0. Nếu sai, chương trình báo hàng, nhóm, giá trị mong đợi và thực tế. Chạy `ctest --test-dir build-ref -R group-dot --output-on-failure` để kiểm riêng phép tách nibble và dấu của byte A8.
+
+### Chạy khi có MI50 32 GiB
+
+Build theo [Probe HIP](#probe-hip), xác nhận probe qua trước khi đo. Dùng hai tên log mới. Đo mốc trước, sau đó chạy binary cần kiểm với cùng tệp, thiết bị và stack. Có thể dùng cùng binary trong cả hai lần đầu để kiểm độ dao động.
+
+~~~sh
+unset HSA_OVERRIDE_GFX_VERSION
+build-native-hip/muse-probe &&
+build-native-hip/muse-bench .local/gemv-v1/*.bin > .local/base.jsonl &&
+build-native-hip/muse-bench .local/gemv-v1/*.bin > .local/candidate.jsonl &&
+python -m tools.bench_tradeoff .local/candidate.jsonl &&
+python -m tools.bench_compare .local/base.jsonl .local/candidate.jsonl --max-regression 0.05
+~~~
+
+Mỗi tệp có ba dòng JSON cho mỗi shape. Trước warm-up, `audit_dots` dùng chung hàm dot4 và cây cộng với `grouped`. Host đọc lại từng tổng, kiểm hai vùng canh và đối chiếu chính xác với CPU. Bộ đệm kiểm tra được giải phóng trước khi đo. Trước khi đo, kiểm vùng canh, giá trị hữu hạn, L2 tương đối dưới 1e-5 với chuẩn CPU của nhánh và khớp bit giữa meta với bf16_lut trên GPU. Nếu kiểm thất bại, chương trình thoát khác 0 và không xuất báo cáo dở dang.
+
+- Sáu lượt làm nóng, 60 lượt đo mỗi nhánh, xoay thứ tự sau mỗi vòng. HIP events trên cùng stream đo một GEMV. Wall clock tính từ lúc ghi event đầu qua đồng bộ event cuối. Cả hai loại khỏi phép đo thời gian đọc tệp, tạo A8 và upload.
+- `rel_l2` và `max_abs` đối chiếu CPU cùng nhánh. `meta_rel_l2` và `meta_max_abs` đối chiếu CPU meta. Nếu chuẩn bằng 0, dùng sai số tuyệt đối. Thông số thanh ghi, LDS và local memory từ HIP có thể kiểm thêm trong `build-native-hip/isa/bench.metadata`.
+- `bench_tradeoff` báo sai số so với Meta và hệ số tăng tốc GPU p50, p95 cho từng shape. Chia thời gian của `meta` cho thời gian nhánh đang xét ở cùng phân vị. Giá trị lớn hơn 1 là nhanh hơn. Tính thêm chi phí tạo A8 khi đánh giá toàn bước.
+- `bench_compare` kiểm cùng shape và nhánh giữa hai lần chạy. Báo lỗi nếu thiếu mốc, thiếu nhánh, sai kết quả, khác stack hoặc p50/p95 GPU hay wall vượt ngưỡng. Mức 5% minh họa cần được kiểm lại bằng nhiều lần chạy thực tế trước khi tuning. Công cụ không xếp hạng ba cách tính với nhau.
+
+### So hai cách cộng của grouped
+
+Dùng cùng bộ MIGEMV01. Lệnh đầu chạy trên CPU. Lệnh sau cần MI50 đã qua probe.
+
+~~~sh
+build-ref/muse-check-gemv --compare-reductions .local/gemv-v1/*.bin > .local/reductions-cpu.jsonl
+build-native-hip/muse-bench --compare-reductions .local/gemv-v1/*.bin > .local/reductions-hip.jsonl
+~~~
+
+Mỗi dòng là một shape. Báo cáo này có cấu trúc riêng, không dùng làm đầu vào cho `bench_compare`. Đường `grouped` cộng trong từng nhóm INT32 rồi áp offset và scale. Đường `grouped_row` tích lũy FP32 trong từng lane qua tất cả nhóm rồi cộng cây một lần. Lane `g % 32` cộng hiệu chỉnh offset đúng một lần cho nhóm g, kể cả khi K có 78 nhóm.
+
+- `local_dots_checked` đếm các tích vô hướng tám cột đã kiểm chính xác với CPU, bằng NK/8. Trên GPU, `audit_local` trả kết quả từng đợt tối đa 1.024 hàng trước warm-up.
+- `group_rel_l2` và `row_rel_l2` kiểm triển khai so với công thức grouped trên CPU, ngưỡng dưới 1e-5. `delta_rel_l2` đo riêng ảnh hưởng của đổi thứ tự cộng, lấy đầu ra theo nhóm làm mẫu số. Mỗi trường có thêm sai số tuyệt đối cực đại tương ứng.
+- Dùng `group_meta_rel_l2` và `row_meta_rel_l2` để đánh giá sai số so với Meta. Trên MI50, đo xen kẽ Meta và hai cách cộng, mỗi kernel có 6 lượt làm nóng và 60 lượt đo. Hệ số tăng tốc p50 và p95 đều tính theo thời gian của Meta trên cùng shape.
+
+[Xem kết quả CPU](results/p2a-reductions-cpu.jsonl). Chưa dùng số liệu này để chọn cách cộng cho autotuner.
+
+### So số lane mỗi hàng
+
+Chạy trên cùng bộ MIGEMV01 đã chuẩn bị ở trên. Lệnh thứ hai cần MI50 đã qua probe.
+
+~~~sh
+build-ref/muse-check-gemv --compare-lanes .local/gemv-v1/*.bin > .local/lanes-cpu.jsonl
+build-native-hip/muse-bench --compare-lanes .local/gemv-v1/*.bin > .local/lanes-hip.jsonl
+~~~
+
+Mỗi shape có bốn dòng JSON. Các cấu hình `grouped` chỉ đổi cách chia việc, nên yêu cầu `max_abs` bằng 0 so với chuẩn grouped CPU. `meta_rel_l2` và `meta_max_abs` vẫn đo độ lệch so với chuẩn Meta. Trên GPU, kiểm vùng canh và đầu ra từng cấu hình trước khi đo. Chạy xen kẽ bốn cấu hình với Meta, 6 lượt làm nóng và 60 lượt đo mỗi kernel. Báo hệ số tăng tốc GPU ở p50 và p95 so với Meta. Thời gian chưa bao gồm tạo A8. Log có cấu trúc riêng, đọc trực tiếp theo `n`, `k`, `lanes` và `load_bits`.
+
+| Lane mỗi hàng | Bit W4 đọc mỗi lane mỗi vòng | VGPR cho K 4096 / 6656 / 19968 | SGPR |
+|---|---|---|---|
+| 8 | 128 | 21 / 21 / 21 | 20 |
+| 16 | 64 | 20 / 20 / 20 | 20 |
+| 32 | 32 | 17 / 18 / 18 | 20 |
+| 64 | 32 | 24 / 24 / 24 | 20 |
+
+Bảng lấy từ metadata cross-compile ROCm 7.14.0-3 cho gfx906. Cả 12 kernel có private segment bằng 0. [Kết quả CPU](results/p2a-lanes-cpu.jsonl) dùng trọng số thật và A8 tổng hợp seed 906. Chờ đo MI50 trước khi chọn cấu hình.
+
+## Danh mục kernel GEMV
+
+Dùng các tệp MIGEMV01 đã chuẩn bị ở phần [GEMV](#so-ba-nhánh-gemv). Lệnh đầu chạy mô phỏng CPU cho từng kernel tương thích và xuất một dòng JSON cho mỗi cặp kernel và shape. Hai lệnh sau kiểm lựa chọn theo ID và đường dự phòng.
+
+~~~sh
+build-ref/muse-check-gemv --catalog .local/gemv-v1/*.bin > .local/catalog.jsonl
+build-ref/muse-check-gemv --kernel gemv.grouped.tile16.v1 .local/gemv-v1/o.bin
+build-ref/muse-check-gemv --kernel obsolete.v0 .local/gemv-v1/*.bin
+~~~
+
+ID rỗng hoặc không tồn tại trả về `gemv.meta.v1` với `fallback=true` khi đầu vào hợp lệ. ID đã biết nhưng không tương thích bị từ chối. Kiểm [kết quả CPU](results/p2b-catalog-cpu.json) theo `op` và `kernel_id`. Dùng `meta_rel_l2` và `meta_max_abs` để so sai số với Meta. Bộ kiểm tra không tự chọn kernel nhanh nhất.
+
+Log HIP mới ghi `layout=mi50-v1`, `dtype=w4a8-f32`, `op` và `kernel_id`. Số lane thuộc cấu hình kernel. Log cũ ghi số lane trong tên layout. `bench_compare` vẫn đọc cặp log cũ đồng nhất và từ chối so sánh nếu chỉ một phía có thông tin danh mục, thiếu trường hoặc ID khác nhau.
+
+## Autotuner GEMV gfx906
+
+Xem [kế hoạch đã biên dịch](results/p2b-tune-plan.json) hoặc tạo lại mà không cần KFD. Kích thước binary tính theo tệp thực thi tại thời điểm chạy.
+
+~~~sh
+build-native-hip/muse-bench --tune-plan > .local/tune-plan.jsonl
+~~~
+
+Để kiểm thứ tự cộng, chạy mô phỏng CPU trên cùng tệp MIGEMV01 ở phần GEMV.
+
+~~~sh
+build-ref/muse-check-gemv --compare-pipelines .local/gemv-v1/*.bin > .local/pipeline-cpu.jsonl
+ctest --test-dir build-ref -R pipeline --output-on-failure
+~~~
+
+[Kiểm vòng K](../tests/pipeline.cpp) theo dõi từng lần đọc và sử dụng dữ liệu cho 16, 26 và 78 nhóm. Mỗi nhóm được đọc đúng một lần, giữ nguyên thứ tự cộng. Đoạn cuối xử lý riêng các nhóm còn dư rồi dùng hết phần đã đọc trước. [45 kết quả CPU](results/p2b-pipeline-cpu.jsonl) đều khớp grouped trên năm shape. Sai số L2 tương đối lớn nhất so với Meta là 0,166%.
+
+Với ROCm 7.14.0-3, 24 kernel mới dùng 19–37 VGPR, 20–24 SGPR và private segment bằng 0. Tệp muse-bench tăng từ 208.984 lên 309.352 byte khi thêm các biến thể và lên 324.792 byte sau khi thêm dispatch. ISA xác nhận lệnh dot4 cho từng biến thể. Mức chồng lấp giữa đọc bộ nhớ và tính toán còn phụ thuộc trình biên dịch và phần cứng.
+
+Sau khi probe đạt trên MI50, dùng cùng tệp MIGEMV01 ở phần GEMV.
+
+~~~sh
+unset HSA_OVERRIDE_GFX_VERSION
+build-native-hip/muse-probe &&
+python -m tools.tune build-native-hip/muse-bench .local/gemv-v1/*.bin --runs 3 > .local/tune.json
+~~~
+
+Mỗi lần chạy kiểm dot INT32, vùng canh và đầu ra trước khi đo. Lỗi vùng canh, lỗi dot hoặc sai chuẩn Meta làm dừng phiên đo. Với từng ứng viên còn lại, lỗi so với công thức riêng từ 1e-5 trở lên hoặc kết quả không hữu hạn bị loại trước khi đo. LUT phải khớp bit với Meta trên GPU và các kernel tile phải khớp chính xác đầu ra grouped CPU. Lỗi bị loại được ghi trong `reason`.
+
+Mỗi kernel hợp lệ chạy nóng 6 lượt. Sau đó thứ tự xoay vòng với ít nhất 60 lượt đo, làm tròn lên bội của số cấu hình hợp lệ để cân bằng vị trí. Nếu cả 24 cấu hình đạt, mỗi cấu hình có 72 lượt đo. Các lần chạy phải có cùng seed, thiết bị, stack, binary và bộ cấu hình. Báo cáo lưu các lượt trong `samples`, lý do loại trong `rejected`, trung vị p50 và p95 GPU giữa các lần chạy cùng khoảng dao động p50 trong `ranked`.
+
+Mặc định chỉ xếp hạng đầu ra khớp từng bit với kernel Meta trên cùng thiết bị. Sai số `meta_rel_l2` vẫn đo với chuẩn CPU Meta. Các mẫu grouped đúng công thức nhưng lệch Meta vẫn có thời gian trong `samples` để xem đánh đổi. Chỉ dùng `--max-meta-l2` khi đã chọn ngân sách sai số cho grouped. Hòa p50 ưu tiên Meta. Kết quả chỉ áp dụng cho một phép chiếu với A8 có sẵn. Mặc định lệnh chỉ in báo cáo.
+
+## Profile và dispatch GEMV
+
+Trên MI50, chạy hai lệnh sau từ thư mục gốc sau khi nạp môi trường ROCm và chuẩn bị các tệp GEMV.
+
+~~~sh
+python -m tools.tune build-native-hip/muse-bench .local/gemv-v1/*.bin --runs 3 \
+  --profile profiles/gfx906/muse-glimmer-1.5-30b.json > .local/tune.json
+python -m tools.profile build-native-hip/muse-bench .local/gemv-v1/*.bin
+~~~
+
+Chỉ ghi profile sau ít nhất ba lần đo theo chuẩn khớp bit với Meta. Không kết hợp `--max-meta-l2` với `--profile`. Tệp mới thay thế tệp cũ bằng thao tác đổi tên nguyên tử sau khi kiểm tra các lượt đo và tính lại thứ hạng. Lệnh thứ hai đọc đường dẫn mặc định ở trên. Dùng `--profile PATH` nếu đã lưu ở nơi khác.
+
+Mỗi dòng JSON ứng với một ca. `profile_hit` cho biết có tìm được cấu hình khớp hay không. `requested` là lựa chọn gửi cho GPU, `candidate` là cấu hình thực dùng. Khi thiếu profile hoặc ứng viên bị loại, `fallback` bằng true và dùng Meta. Nếu Meta thắng ngay từ lúc đo và profile hợp lệ, `fallback` bằng false.
+
+Đây là bước kiểm tra dispatch trong bộ đo GEMV. Mỗi ca đều chạy Meta và đối chiếu từng bit nếu chọn kernel khác. Lỗi vùng canh hoặc lỗi chuẩn Meta làm dừng lệnh. Chưa tích hợp vào luồng suy luận và chưa đo chi phí dispatch trên MI50.
+
+## Kiểm layout W4 trên CPU
+
+~~~sh
+python -m tools.audit_layout .local/target .local/glimmer-target.mi50 > .local/layout-cpu.json
+~~~
+
+Công cụ xác minh checkpoint theo revision đã ghim, sau đó thử bốn tổ hợp trên từng ma trận. Mỗi nhóm có 256 trọng số W4 trong 128 byte và hai giá trị FP16. Với N hàng và G nhóm mỗi hàng, các vùng liên tục trong bộ nhớ có dạng sau.
+
+| Thứ tự | Mã W4 | Metadata xen cặp | Metadata tách |
+|---|---|---|---|
+| Theo hàng | N × G × 128 | N × G × 2 | 2 × N × G |
+| Theo nhóm | G × N × 128 | G × N × 2 | 2 × G × N |
+
+Tầng 0 có QKVG, O, down và hai thứ tự gate/up (xen cặp hoặc hai nửa liên tiếp). Embedding và LM head được đọc riêng từ nguồn. Tổng cộng có 28 ca. Mỗi ca đảo toàn bộ hàng về byte QAT và kiểm từng bit của mã, scale và offset. Với sáu ma trận có cùng layout như tệp v1, kiểm thêm từng byte trực tiếp trong artifact. Trên hàng đầu, giữa và cuối, công cụ tính địa chỉ phẳng riêng để mô phỏng load 32, 64 và 128 bit cho mọi nhóm. Mỗi nhóm tương ứng 32, 16 hoặc 8 lần đọc mã theo độ rộng đã chọn.
+
+Trong [báo cáo CPU](results/p2b-layout-cpu.json), `pack_ms` đo một lần sắp xếp trên RAM, `scan_and_verify_ms` gồm đảo layout và so với nguồn. `mean_gather_restore_us` đo trung bình 256 lượt đọc và phục hồi từng hàng embedding ngẫu nhiên với seed 906. Thời gian có chi phí NumPy và không đại diện cho tốc độ GEMV hay băng thông MI50.
+
+`extra_bytes_if_retained` ước tính số byte dữ liệu tăng thêm khi giữ cả v1 lẫn một phương án khác, chưa tính padding hoặc bộ nhớ tạm. Khi chỉ tách metadata và giữ nguyên thứ tự hàng, có thể dùng chung mã W4. Với mỗi ma trận vocab, phần tăng là 21.012.992 byte nếu dùng chung mã hoặc 693.428.736 byte khi giữ thêm toàn bộ ma trận. Cần đo upload, VRAM, tra embedding và quét vocab trên GPU trước khi lưu lựa chọn theo shape.
+
+## Gate và up theo cặp
+
+Dùng ca tầng 0 từ bộ GEMV v1, mã W4 và metadata thật với A8 sinh từ seed 906.
+
+~~~sh
+build-ref/muse-check-gemv --gate-up .local/gemv-v1/gate_up.bin
+# Trên MI50
+build-native-hip/muse-gate-up .local/gemv-v1/gate_up.bin > .local/gate-up.jsonl
+~~~
+
+[Kiểm CPU](results/p2b-gate-up-cpu.jsonl) so từng bit của 19.968 cặp trước SiLU với phép chiếu từng hàng theo cùng cây cộng. Meta và BF16 LUT phải khớp với mô phỏng Meta. Grouped phải khớp với grouped độc lập. Trường `independent_exact` ghi kết quả kiểm này. Các trường `gate_meta_rel_l2` và `up_meta_rel_l2` luôn lấy chuẩn Meta CPU lưu trong ca GEMV.
+
+Bộ đo HIP kiểm toàn bộ đầu ra và vùng canh trước khi đo, kể cả khi rút còn 19.967 cặp để tile cuối thiếu một cặp. Cả hai cách dùng cùng trọng số xen cặp, cùng đầu ra FP32 159.744 byte. Mỗi chế độ chạy nóng 6 lượt và đo 60 lượt đảo thứ tự. Một mẫu thời gian GPU gồm cả hai launch riêng hoặc một launch chung. Chưa tính SiLU, lượng tử hóa A8 tiếp theo hay thời gian nạp.
+
+| Chế độ | VGPR riêng / chung | SGPR riêng / chung |
+|---|---:|---:|
+| Meta | 31 / 38 | 16 / 18 |
+| BF16 LUT | 34 / 45 | 16 / 18 |
+| Grouped | 25 / 30 | 20 / 20 |
+
+Metadata gfx906 khi biên dịch với ROCm 7.14.0-3 cho sáu kernel đều ghi private segment và số thanh ghi spill bằng 0. Cần đo trên MI50 để biết việc giảm một launch và dùng chung A8 có bù được số VGPR tăng thêm hay không.

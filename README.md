@@ -2,7 +2,7 @@
 
 Dự án phát triển engine suy luận văn bản cho **Muse Glimmer 1.5 30B trên một AMD Instinct MI50 32 GiB (gfx906)**. Chỉ dùng trọng số QAT chính thức của Meta. Khi đổi layout cho Wave64 phải giữ nguyên mã INT4, scale và offset. Target dùng W4A8, assistant DFlash-2 tùy chọn dùng W4A16.
 
-**Hiện có thể kiểm tra một phép chiếu W4A8 trên CPU và build probe HIP.** Chưa có converter toàn model, kernel suy luận HIP, CLI sinh văn bản hay số đo runtime trên MI50.
+**Đã có converter Safetensors → .mi50, kiểm tokenizer, trace 52 lớp W4A8 trên CPU, probe HIP, [kiểm tách mã W4](docs/BUILD.md#kiểm-tách-mã-w4), [RMSNorm và A8](docs/BUILD.md#rmsnorm-và-a8) và bộ đo GEMV với [danh mục kernel](docs/BUILD.md#danh-mục-kernel-gemv).** Đã cross-compile cho gfx906. Chưa có số đo trên MI50 hoặc CLI sinh văn bản.
 
 | Muốn làm gì? | Bắt đầu ở đâu? |
 |---|---|
@@ -18,4 +18,8 @@ python3 -m tools.progress
 python3 -m tools.progress --phase P0
 ~~~
 
-Ưu tiên [xác minh ba shard text](docs/tickets/P0-foundation.md#p0-02), sau đó [kiểm tokenizer](docs/tickets/P0-foundation.md#p0-03). Trong lúc chờ MI50, có thể tiếp tục [chuẩn CPU và repack](docs/tickets/P1-converter.md).
+Xem [hướng dẫn converter CPU](docs/BUILD.md#converter-cpu) để tạo và kiểm artifact. Xem [cách chạy trace](docs/BUILD.md#trace-cpu-52-lớp), [sai lệch grouped](docs/results/p1-trace.json) và [đối chiếu BF16 LUT](docs/results/p1-bf16-lut.json).
+
+[Autotuner GEMV](docs/BUILD.md#autotuner-gemv-gfx906) lập 120 ca đo cho năm shape. Mặc định chỉ xếp hạng cấu hình cho đầu ra khớp từng bit với Meta trên cùng thiết bị. Đã có [lệnh lưu và kiểm tra profile](docs/BUILD.md#profile-và-dispatch-gemv). Chưa đo profile trên MI50. [Kiểm layout W4 trên CPU](docs/BUILD.md#kiểm-layout-w4-trên-cpu) đã khôi phục đúng từng bit QAT cho 28 ca.
+
+**Giữ cả ba nhánh `meta`, `grouped` và `bf16_lut` để đo trên MI50.** Chưa chọn mặc định. [Quy trình GEMV](docs/BUILD.md#so-ba-nhánh-gemv) dùng `meta` làm chuẩn duy nhất cho sai số và hệ số tăng tốc trên năm shape. [Kết quả hiện tại](docs/results/p2a-gemv-cpu.txt) là mô phỏng CPU. Đã đối chiếu chính xác 7.143.552 tích vô hướng INT32 của nhánh `grouped` trước khi áp offset và scale. [Bốn cấu hình lane](docs/BUILD.md#so-số-lane-mỗi-hàng) và [hai cách cộng của grouped](docs/BUILD.md#so-hai-cách-cộng-của-grouped) được kiểm riêng, giữ nguyên ba nhánh đo chính.
