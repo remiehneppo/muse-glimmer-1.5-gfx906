@@ -58,8 +58,8 @@ Bằng chứng: 24/12/2026 · [Probe](../../src/probe.hip.cpp) và [kiểm ISA](
 
 Phụ thuộc: P0-04
 
-- [ ] Ghi driver, stack, PCI, VRAM, 60 CU, Wave64 và gfx906. Bỏ override trước khi chạy.
-- [ ] Chạy `build-native-hip/muse-probe`, kiểm add, dot có dấu, chuỗi dot và checksum đọc HBM.
-- [ ] Lưu lệnh, log, mã thoát 0, thời gian launch, copy và đọc 1 GiB. Loại kết quả nếu probe dừng giữa chừng.
+- [x] Ghi driver, stack, PCI, VRAM, 60 CU, Wave64 và gfx906. Bỏ override trước khi chạy.
+- [x] Chạy `build-native-hip/muse-probe`, kiểm add, dot có dấu, chuỗi dot và checksum đọc HBM.
+- [x] Lưu lệnh, log, mã thoát 0, thời gian launch, copy và đọc 1 GiB. Loại kết quả nếu probe dừng giữa chừng.
 
-Chờ: Máy build chưa có /dev/kfd. Cần MI50 32 GiB để dispatch.
+Bằng chứng: 26/12/2026 · MI50 32 GiB (`0x1002:0x66a0`, subsystem `0x1002:0x081e`, `gfx906:sramecc+:xnack-`, 60 CU, Wave64, VRAM 34.342.961.152 B, PCI `0000:05:00.0`), driver `6.8.0-149-generic`, ROCm/HIP `7.14.60850-1b2a555677`, Clang `23.0.0git` · [Log probe](../results/p0-probe-mi50.txt) hai lượt liên tiếp mã thoát 0 (`add65537 dot4 dot2 PASS`): lượt 1 `dot4_us=5.4704`, `dot2_us=5.0288`, `empty_us=1.4576`, `copy_GB_s=795.081`, `read_GB_s=770.496`; lượt 2 `dot4_us=5.4176`, `dot2_us=4.904`, `empty_us=1.4544`, `copy_GB_s=762.732`, `read_GB_s=770.775`. Sửa [device.hpp](../../src/device.hpp) chấp nhận PCI ID `0x66a0` ngoài chuỗi `MI50` do ROCm trả tên chung `AMD Radeon Graphics`.

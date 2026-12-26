@@ -1,0 +1,6 @@
+{"needle": "start", "kv_mode": "fp16", "prompt_tokens": 4463, "ttft_ms": 23296.6, "prefill_tok_s": 191.57, "decode_tok_s": 10.69, "expected": "73941", "hit": true, "answer": "73941assistant to=selfWe need to parse task. The"}
+{"needle": "start", "kv_mode": "q4", "prompt_tokens": 4463, "ttft_ms": 23488.02, "prefill_tok_s": 190.01, "decode_tok_s": 10.55, "expected": "73941", "hit": true, "answer": "73941assistant to=selfWe need to parse task. The"}
+{"needle": "middle", "kv_mode": "fp16", "prompt_tokens": 4463, "ttft_ms": 23526.89, "prefill_tok_s": 189.7, "decode_tok_s": 10.72, "expected": "48295", "hit": true, "answer": "48295assistant to=selfWe need to parse task. The"}
+{"needle": "middle", "kv_mode": "q4", "prompt_tokens": 4463, "ttft_ms": 23630.12, "prefill_tok_s": 188.87, "decode_tok_s": 10.56, "expected": "48295", "hit": true, "answer": "48295assistant to=selfWe need to parse task. The"}
+{"needle": "end", "kv_mode": "fp16", "prompt_tokens": 4463, "ttft_ms": 23469.09, "prefill_tok_s": 190.16, "decode_tok_s": 10.71, "expected": "91604", "hit": true, "answer": "91604assistant to=user91604"}
+{"needle": "end", "kv_mode": "q4", "prompt_tokens": 4463, "ttft_ms": 23650.64, "prefill_tok_s": 188.71, "decode_tok_s": 10.55, "expected": "91604", "hit": true, "answer": "91604assistant to=selfWe need to parse task. The"}

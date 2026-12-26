@@ -1,0 +1,24 @@
+{
+  "device": "AMD Radeon Graphics (Instinct MI50 32GB, gfx906:sramecc+:xnack-, 60 CU, Wave64)",
+  "command": "./build-native-hip/muse-w4a16",
+  "vgpr_max": 80,
+  "private_segment_fixed_size": 0,
+  "ops": [
+    {"op": "fc", "m": 16, "n": 6656, "k": 33280, "parity_rel_l2_ok": true, "p50_us": 1930.40, "p95_us": 1991.37, "gb_s": 59.83, "tflops": 3.67},
+    {"op": "q_proj", "m": 16, "n": 4096, "k": 6656, "parity_rel_l2_ok": true, "p50_us": 333.92, "p95_us": 335.30, "gb_s": 43.13, "tflops": 2.61},
+    {"op": "k_proj", "m": 16, "n": 1024, "k": 6656, "parity_rel_l2_ok": true, "p50_us": 223.60, "p95_us": 224.48, "gb_s": 16.82, "tflops": 0.98},
+    {"op": "o_proj", "m": 16, "n": 6656, "k": 4096, "parity_rel_l2_ok": true, "p50_us": 300.96, "p95_us": 306.89, "gb_s": 47.85, "tflops": 2.90},
+    {"op": "gate_up", "m": 16, "n": 39936, "k": 6656, "parity_rel_l2_ok": true, "p50_us": 1776.16, "p95_us": 1804.18, "gb_s": 78.01, "tflops": 4.79},
+    {"op": "down_proj", "m": 16, "n": 6656, "k": 19968, "parity_rel_l2_ok": true, "p50_us": 1168.72, "p95_us": 1209.52, "gb_s": 59.37, "tflops": 3.64},
+    {"op": "lm_head", "m": 15, "n": 202048, "k": 6656, "parity_rel_l2_ok": true, "p50_us": 8892.79, "p95_us": 8928.68, "gb_s": 78.68, "tflops": 4.54},
+    {"op": "fc", "m": 8, "n": 6656, "k": 33280, "parity_rel_l2_ok": true, "p50_us": 1074.48, "p95_us": 1111.50, "gb_s": 106.89, "tflops": 3.30},
+    {"op": "q_proj", "m": 8, "n": 4096, "k": 6656, "parity_rel_l2_ok": true, "p50_us": 259.12, "p95_us": 262.40, "gb_s": 54.91, "tflops": 1.68},
+    {"op": "k_proj", "m": 8, "n": 1024, "k": 6656, "parity_rel_l2_ok": true, "p50_us": 195.04, "p95_us": 199.45, "gb_s": 18.65, "tflops": 0.56},
+    {"op": "o_proj", "m": 8, "n": 6656, "k": 4096, "parity_rel_l2_ok": true, "p50_us": 177.36, "p95_us": 183.03, "gb_s": 80.23, "tflops": 2.46},
+    {"op": "gate_up", "m": 8, "n": 39936, "k": 6656, "parity_rel_l2_ok": true, "p50_us": 974.25, "p95_us": 1056.66, "gb_s": 141.45, "tflops": 4.37},
+    {"op": "down_proj", "m": 8, "n": 6656, "k": 19968, "parity_rel_l2_ok": true, "p50_us": 653.52, "p95_us": 750.20, "gb_s": 105.51, "tflops": 3.25},
+    {"op": "lm_head", "m": 7, "n": 202048, "k": 6656, "parity_rel_l2_ok": true, "p50_us": 4537.85, "p95_us": 4570.34, "gb_s": 153.45, "tflops": 4.15},
+    {"op": "conv_proj_bf16", "m": 16, "n": 1664, "k": 6656, "parity_rel_l2_ok": true, "p50_us": 233.44, "p95_us": 242.66, "gb_s": 96.03, "tflops": 1.52},
+    {"op": "sel_proj_bf16", "m": 15, "n": 256, "k": 6656, "parity_rel_l2_ok": true, "p50_us": 205.68, "p95_us": 230.50, "gb_s": 17.58, "tflops": 0.25}
+  ]
+}

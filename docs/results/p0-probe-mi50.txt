@@ -1,0 +1,15 @@
+# MI50 32 GiB Probe Log (2026-12-26)
+# Driver: 6.8.0-149-generic, ROCm/HIP: 7.14.60850-1b2a555677, Clang: 23.0.0git
+# Command: unset HSA_OVERRIDE_GFX_VERSION && build-native-hip/muse-probe
+--- RUN 1 ---
+AMD Radeon Graphics arch=gfx906:sramecc+:xnack- CU=60 wave=64 PCI=0000:05:00.0 0x1002:0x66a0 subsystem=0x1002:0x081e VRAM=34342961152 free=34321989632
+add65537 dot4 dot2 PASS
+dot4_us=5.4704
+dot2_us=5.0288
+empty_us=1.4576 copy_GB_s=795.081 read_GB_s=770.496
+--- RUN 2 ---
+AMD Radeon Graphics arch=gfx906:sramecc+:xnack- CU=60 wave=64 PCI=0000:05:00.0 0x1002:0x66a0 subsystem=0x1002:0x081e VRAM=34342961152 free=34321989632
+add65537 dot4 dot2 PASS
+dot4_us=5.4176
+dot2_us=4.904
+empty_us=1.4544 copy_GB_s=762.732 read_GB_s=770.775

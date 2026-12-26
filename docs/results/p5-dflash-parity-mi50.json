@@ -1,0 +1,44 @@
+{
+  "device": "AMD Radeon Graphics (Instinct MI50 32GB, gfx906:sramecc+:xnack-, 60 CU, Wave64)",
+  "trace_parity": {
+    "block16": {
+      "prompt_ids": [200000, 328, 1592, 6921],
+      "embed_rel_l2": 0.0,
+      "layer_0_rel_l2": 3.210991e-3,
+      "layer_1_rel_l2": 4.803833e-3,
+      "layer_2_rel_l2": 7.640574e-3,
+      "layer_3_rel_l2": 1.089766e-2,
+      "layer_4_rel_l2": 1.085980e-2,
+      "final_norm_rel_l2": 1.171081e-2,
+      "logits_rel_l2": 2.663374e-3,
+      "drafts_exact_match": true,
+      "drafts": [29, 26, 37, 200007, 200022, 140680, 328, 41, 13929, 96, 200007, 200022, 328, 19669, 200023]
+    },
+    "block8": {
+      "prompt_ids": [200000, 328, 1592, 6921],
+      "embed_rel_l2": 0.0,
+      "layer_0_rel_l2": 3.309608e-3,
+      "layer_1_rel_l2": 5.459591e-3,
+      "layer_2_rel_l2": 7.529515e-3,
+      "layer_3_rel_l2": 9.653161e-3,
+      "layer_4_rel_l2": 9.632864e-3,
+      "final_norm_rel_l2": 8.797890e-3,
+      "logits_rel_l2": 1.670351e-3,
+      "drafts_exact_match": true,
+      "drafts": [29, 26, 28, 200007, 200022, 140680, 328]
+    }
+  },
+  "test_dflash": {
+    "dflash_parity_ok": true,
+    "refused_non_greedy": true,
+    "block16_greedy_exact": true,
+    "block8_greedy_exact": true,
+    "forced_cases_exact": true,
+    "ring_wrap_2048_exact": true,
+    "ring_wrap_cycles": 13,
+    "eos_termination_exact": true,
+    "eos_tokens": [6304, 40, 104, 324, 12639, 159276, 200008],
+    "capacity_boundary_exact": true,
+    "capacity_boundary_config": {"capacity": 48, "chunk": 16, "max_tokens": 15}
+  }
+}

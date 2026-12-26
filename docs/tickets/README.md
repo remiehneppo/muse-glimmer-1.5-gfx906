@@ -6,24 +6,22 @@ Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối đ
 
 | Giai đoạn | Ticket xong | Bước đã kiểm | Có thể tiếp tục |
 |---|---:|---:|---|
-| [P0 · Nguồn và thiết bị](P0-foundation.md) | 4/5 | 12/15 | — |
+| [P0 · Nguồn và thiết bị](P0-foundation.md) | 5/5 | 15/15 | — |
 | [P1 · Converter và chuẩn CPU](P1-converter.md) | 8/8 | 24/24 | — |
-| [P2a · Microbenchmark và GEMV](P2a-gemv.md) | 0/7 | 4/21 | [P2a-01](P2a-gemv.md#p2a-01) |
-| [P2b · Autotuner và FFN](P2b-autotuner.md) | 0/7 | 13/21 | — |
-| [P2c · Small-M và prefill](P2c-gemm.md) | 0/5 | 0/15 | — |
-| [P3a · Graph target và attention](P3a-graph.md) | 0/9 | 3/27 | — |
-| [P3b · Sinh token và đối chứng](P3b-generation.md) | 0/5 | 2/15 | — |
-| [P3c · Phiên và điều phối](P3c-runtime.md) | 0/4 | 2/12 | — |
-| [P4 · KV global và context dài](P4-kv-cache.md) | 0/5 | 2/15 | — |
-| [P5 · DFlash-2 tùy chọn](P5-dflash.md) | 0/8 | 0/24 | — |
-| [P6 · Persistent kernel có điều kiện](P6-persistent.md) | 0/2 | 0/6 | — |
-| [P7 · LoRA tùy chọn cho target](P7-adapters.md) | 3/5 | 9/15 | — |
-| **Target P0–P4** | **12/55** | **62/165** | |
-| **Tùy chọn P5–P7** | **3/15** | **9/45** | |
+| [P2a · Microbenchmark và GEMV](P2a-gemv.md) | 7/7 | 21/21 | — |
+| [P2b · Autotuner và FFN](P2b-autotuner.md) | 7/7 | 21/21 | — |
+| [P2c · Small-M và prefill](P2c-gemm.md) | 5/5 | 15/15 | — |
+| [P3a · Graph target và attention](P3a-graph.md) | 9/9 | 27/27 | — |
+| [P3b · Sinh token và đối chứng](P3b-generation.md) | 5/5 | 15/15 | — |
+| [P3c · Phiên và điều phối](P3c-runtime.md) | 4/4 | 12/12 | — |
+| [P4 · KV global và context dài](P4-kv-cache.md) | 5/5 | 15/15 | — |
+| [P5 · DFlash-2 tùy chọn](P5-dflash.md) | 8/8 | 24/24 | — |
+| [P6 · Persistent kernel có điều kiện](P6-persistent.md) | 1/2 | 3/6 | — |
+| [P7 · LoRA tùy chọn cho target](P7-adapters.md) | 5/5 | 15/15 | — |
+| **Target P0–P4** | **55/55** | **165/165** | |
+| **Tùy chọn P5–P7** | **14/15** | **42/45** | |
 
-- [P0-05](P0-foundation.md#p0-05) · Máy build chưa có /dev/kfd. Cần MI50 32 GiB để dispatch.
-
-- [P6-02](P6-persistent.md#p6-02) · Chỉ mở khi P6-01 xác nhận chi phí điều phối đủ lớn.
+- [P6-02](P6-persistent.md#p6-02) · Dừng theo kết quả P6-01 (chi phí điều phối < 9% / ~2,8 ms; ưu tiên P5 DFlash-2).
 
 <!-- progress -->
 

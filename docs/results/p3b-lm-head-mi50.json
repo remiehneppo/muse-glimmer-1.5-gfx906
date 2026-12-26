@@ -1,0 +1,1 @@
+{"op":"lm_head_greedy","mode":"grouped","vocab":202048,"k":6656,"ref_id":52810,"fused_id":52810,"full_d2h_bytes":808192,"fused_d2h_bytes":4,"full_p50_us":1689.674,"full_p95_us":1816.298,"fused_p50_us":2301.432,"fused_p95_us":2316.712,"edge_cases":"PASS"}

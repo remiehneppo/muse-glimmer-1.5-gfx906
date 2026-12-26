@@ -1,0 +1,1 @@
+{"hip_graph_parity":true,"mode":"grouped","greedy_steps":64,"graph_off_tok_s":28.83,"graph_on_tok_s":29.33,"graph_off_p50_ms":34.84,"graph_on_p50_ms":34.00,"graph_on_p95_ms":34.87,"greedy_captures":1,"greedy_replays":63,"topk_exact":true,"topk_captures":1,"topk_replays":63,"splitk_boundary_exact":true,"splitk_captures":2,"splitk_replays":19,"prefix_reset_exact":true}

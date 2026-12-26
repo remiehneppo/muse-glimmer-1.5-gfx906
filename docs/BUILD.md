@@ -58,6 +58,7 @@ R="${ROCM_PATH:-/opt/rocm}"
 export ROCM_PATH="$R" HIP_PATH="$R" PATH="$R/bin:$R/lib/llvm/bin:$PATH"
 export LD_LIBRARY_PATH="$R/lib:$R/lib/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 cmake -S . -B build-native-hip -DCMAKE_BUILD_TYPE=Release -DMUSE_HIP=ON \
+    -DCMAKE_CXX_COMPILER="$R/lib/llvm/bin/clang++" \
     -DCMAKE_HIP_COMPILER="$R/lib/llvm/bin/clang++" \
     -DCMAKE_HIP_COMPILER_ROCM_ROOT="$R" -DCMAKE_PREFIX_PATH="$R" \
     -DCMAKE_HIP_FLAGS="--rocm-path=$R"
@@ -447,7 +448,41 @@ Hai nhánh đầu khớp từng bit với nhau và giữ nguyên scale cùng mã
 | Down, post-norm và residual | 3 | 2 |
 | **Tổng** | **10** | **6** |
 
-Hai đường HIP dùng chung một stream và giữ scale trên GPU. Mỗi đường cấp 353.508 byte trung gian, gồm các vector phục vụ kiểm tra, chưa tính padding, trọng số, residual đầu vào và đầu ra cuối. Đây là dung lượng vùng đệm theo mã nguồn. HIP event bao trọn chuỗi kernel, loại thời gian upload và đọc kết quả để kiểm tra. Trước khi đo, phải khớp từng bit giữa hai đường, đối chiếu phép chiếu với A8 thực tế và so BF16 LUT với Meta. Sau 6 lượt làm nóng, đo 60 lượt mỗi đường, luân phiên thứ tự. Chưa có số đo MI50 và chưa tự động chọn đường gộp.
+Hai đường HIP dùng chung một stream và giữ scale trên GPU. Mỗi đường cấp 353.508 byte trung gian, gồm các vector phục vụ kiểm tra, chưa tính padding, trọng số, residual đầu vào và đầu ra cuối. Đây là dung lượng vùng đệm theo mã nguồn. HIP event bao trọn chuỗi kernel, loại thời gian upload và đọc kết quả để kiểm tra. Trước khi đo, phải khớp từng bit giữa hai đường, đối chiếu phép chiếu với A8 thực tế và so BF16 LUT với Meta. Sau 6 lượt làm nóng, đo 60 lượt mỗi đường, luân phiên thứ tự. Số đo trên MI50 được lưu tại [p2b-ffn-mi50.jsonl](results/p2b-ffn-mi50.jsonl) (bản gộp 6 launch thắng 10 launch ở cả ba nhánh).
+
+## Chạy suy luận 52 lớp trên MI50 (`muse-run` và `chat.py`)
+
+Sau khi build `build-native-hip` và có `.local/glimmer-target.mi50`:
+
+~~~sh
+unset HSA_OVERRIDE_GFX_VERSION
+# Chat tương tác giữ phiên & KV prefix trên MI50 (không cần nạp lại 14,4 GB giữa các lượt)
+uv run --no-project --with tokenizers==0.23.3 python tools/chat.py --interactive --mode grouped --max-tokens 64
+
+# Đo hiệu năng, kiểm tra chunking, tái sử dụng prefix và HIP Graph
+build-native-hip/muse-run --model .local/glimmer-target.mi50 --mode grouped --ids 200000,101,102,103 --max-tokens 32 --warmup --profile-decode
+build-native-hip/muse-run --model .local/glimmer-target.mi50 --mode grouped --ids 200000,101,102,103,104,105,106,107 --max-tokens 64 --warmup --test-graph
+build-native-hip/muse-run --model .local/glimmer-target.mi50 --mode grouped --capacity 8192 --ids 200000,101,102,103,104,105,106,107,108,109,110,111 --max-tokens 16 --warmup --test-prefix-reuse
+
+# Đối chiếu trace 52 lớp GPU với fixture CPU Meta
+.venv/bin/python -m tools.verify_gpu_trace .local/glimmer-target.mi50 .local/fixtures/vi/meta --mode bf16_lut
+~~~
+
+## DFlash-2 W4A16 tùy chọn trên MI50 (`--assistant`)
+
+~~~sh
+# Tải và đóng gói assistant `.local/glimmer-assistant.mi50`
+.venv/bin/python -m tools.fetch_assistant .local/assistant
+.venv/bin/python -m tools.convert_assistant .local/assistant .local/glimmer-assistant.mi50 --target-config .local/target/config.json
+
+# Đo kernel W4A16/BF16 BF16-exact và kiểm parity greedy + rollback + benchmark DFlash-2
+unset HSA_OVERRIDE_GFX_VERSION
+build-native-hip/muse-w4a16
+build-native-hip/muse-run --model .local/glimmer-target.mi50 --assistant .local/glimmer-assistant.mi50 --mode grouped --capacity 8192 --max-tokens 64 --ids 200000,40,104,324,10733,159276,1556,198 --test-dflash
+build-native-hip/muse-run --model .local/glimmer-target.mi50 --assistant .local/glimmer-assistant.mi50 --mode grouped --capacity 8192 --max-tokens 128 --ids <ids> --bench-dflash
+~~~
+
+Kết quả kiểm chứng được lưu tại [p5-w4a16-mi50.json](results/p5-w4a16-mi50.json), [p5-dflash-parity-mi50.json](results/p5-dflash-parity-mi50.json) và [p5-dflash-bench-mi50.json](results/p5-dflash-bench-mi50.json). Target độc lập giữ làm mặc định (`--assistant` bật opt-in, đạt **56,53 tok/s** ở `block=16` và **54,31 tok/s** ở `block=8` trên sinh mã Python).
 
 ## Kiểm LoRA trên CPU
 
@@ -530,3 +565,18 @@ Kết quả nhánh `meta` với hệ số 0,75 trên ba chuỗi cố định nh�
 | meepen | 62/67 | 0,03879 | 5,9776 |
 
 Chuỗi tool chiếm 45 trên 64 nhãn. Các con số này chỉ dùng kiểm hồi quy, chưa đủ để chọn adapter mặc định.
+
+## Kiểm và đánh giá LoRA trên MI50 (P7-04 / P7-05)
+
+Biên dịch `lora-test` cùng `muse-run` và chạy kiểm parity/đánh giá 12 cấu hình trực tiếp trên MI50 (giữ nguyên ROCm env đã xuất và `unset HSA_OVERRIDE_GFX_VERSION`):
+
+~~~sh
+cmake --build build-native-hip --target lora-test muse-run -j
+./build-native-hip/lora-test
+build-native-hip/muse-run --model .local/glimmer-target.mi50 --assistant .local/glimmer-assistant.mi50 \
+  --mode grouped --capacity 8192 --ids 200000,135407,45404,2830,12077,7399,2469,25794,30309,26 \
+  --max-tokens 24 --adapter-strength 0.75 --test-lora
+.venv/bin/python -m tools.eval_lora_gpu
+~~~
+
+Tùy chọn suy luận với adapter giữ nguyên trạng thái tắt theo mặc định; khi cần bật một adapter cụ thể, truyền `--adapter AtomicChat|mrfakename|meepen --adapters-dir .local/adapters --adapter-strength <s >`. Kết quả MI50 xem tại [p7-lora-parity-mi50.json](results/p7-lora-parity-mi50.json) và [p7-lora-eval-mi50.json](results/p7-lora-eval-mi50.json).

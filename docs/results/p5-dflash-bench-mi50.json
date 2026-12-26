@@ -1,0 +1,24 @@
+{
+  "device": "AMD Radeon Graphics (Instinct MI50 32GB, gfx906:sramecc+:xnack-, 60 CU, Wave64)",
+  "mode": "grouped",
+  "kv_mode": "fp16",
+  "capacity": 8192,
+  "max_tokens": 128,
+  "prompts": {
+    "vi": {
+      "standalone": {"mode": "grouped", "kv_mode": "fp16", "prompt_tokens": 33, "generated_tokens": 128, "prefill_ms": 167.80, "decode_ms": 4563.74, "decode_tok_s": 27.83, "decode_p50_ms": 36.04, "decode_p95_ms": 37.76},
+      "dflash_16": {"block_size": 16, "prompt_tokens": 33, "generated_tokens": 128, "cycles": 52, "total_proposed": 780, "total_accepted_drafts": 75, "accept_rate": 0.10, "mean_tokens_per_cycle": 2.44, "prefill_ms": 175.81, "decode_ms": 8262.62, "decode_tok_s": 15.37, "cycle_p50_ms": 158.88, "cycle_p95_ms": 163.21, "draft_commit_ms": 106.63, "draft_fwd_ms": 1185.53, "draft_head_ms": 479.00, "draft_selector_ms": 58.61, "target_verify_ms": 6432.22, "rollback_ms": 0.28, "peak_vram_mib": 15922, "greedy_exact_match": true},
+      "dflash_8": {"block_size": 8, "prompt_tokens": 33, "generated_tokens": 128, "cycles": 55, "total_proposed": 385, "total_accepted_drafts": 72, "accept_rate": 0.19, "mean_tokens_per_cycle": 2.31, "prefill_ms": 176.54, "decode_ms": 6373.87, "decode_tok_s": 19.93, "cycle_p50_ms": 115.69, "cycle_p95_ms": 119.02, "draft_commit_ms": 111.95, "draft_fwd_ms": 777.90, "draft_head_ms": 256.74, "draft_selector_ms": 34.57, "target_verify_ms": 5192.76, "rollback_ms": 0.28, "peak_vram_mib": 15922, "greedy_exact_match": true}
+    },
+    "en": {
+      "standalone": {"mode": "grouped", "kv_mode": "fp16", "prompt_tokens": 31, "generated_tokens": 128, "prefill_ms": 141.83, "decode_ms": 4594.22, "decode_tok_s": 27.64, "decode_p50_ms": 36.17, "decode_p95_ms": 37.89},
+      "dflash_16": {"block_size": 16, "prompt_tokens": 31, "generated_tokens": 128, "cycles": 39, "total_proposed": 585, "total_accepted_drafts": 88, "accept_rate": 0.15, "mean_tokens_per_cycle": 3.26, "prefill_ms": 147.87, "decode_ms": 6236.15, "decode_tok_s": 20.37, "cycle_p50_ms": 159.39, "cycle_p95_ms": 163.26, "draft_commit_ms": 88.74, "draft_fwd_ms": 893.30, "draft_head_ms": 360.55, "draft_selector_ms": 44.17, "target_verify_ms": 4849.34, "rollback_ms": 0.19, "peak_vram_mib": 15922, "greedy_exact_match": true},
+      "dflash_8": {"block_size": 8, "prompt_tokens": 31, "generated_tokens": 128, "cycles": 39, "total_proposed": 273, "total_accepted_drafts": 88, "accept_rate": 0.32, "mean_tokens_per_cycle": 3.26, "prefill_ms": 148.03, "decode_ms": 4538.94, "decode_tok_s": 27.98, "cycle_p50_ms": 116.12, "cycle_p95_ms": 119.18, "draft_commit_ms": 88.41, "draft_fwd_ms": 553.67, "draft_head_ms": 182.47, "draft_selector_ms": 24.49, "target_verify_ms": 3690.52, "rollback_ms": 0.19, "peak_vram_mib": 15922, "greedy_exact_match": true}
+    },
+    "py": {
+      "standalone": {"mode": "grouped", "kv_mode": "fp16", "prompt_tokens": 36, "generated_tokens": 128, "prefill_ms": 169.16, "decode_ms": 4677.91, "decode_tok_s": 27.15, "decode_p50_ms": 36.84, "decode_p95_ms": 38.57},
+      "dflash_16": {"block_size": 16, "prompt_tokens": 36, "generated_tokens": 128, "cycles": 14, "total_proposed": 210, "total_accepted_drafts": 113, "accept_rate": 0.54, "mean_tokens_per_cycle": 9.07, "prefill_ms": 177.26, "decode_ms": 2246.66, "decode_tok_s": 56.53, "cycle_p50_ms": 160.15, "cycle_p95_ms": 164.31, "draft_commit_ms": 49.92, "draft_fwd_ms": 319.92, "draft_head_ms": 129.28, "draft_selector_ms": 15.88, "target_verify_ms": 1736.64, "rollback_ms": 0.08, "peak_vram_mib": 15922, "greedy_exact_match": true},
+      "dflash_8": {"block_size": 8, "prompt_tokens": 36, "generated_tokens": 128, "cycles": 20, "total_proposed": 140, "total_accepted_drafts": 107, "accept_rate": 0.76, "mean_tokens_per_cycle": 6.35, "prefill_ms": 177.39, "decode_ms": 2338.62, "decode_tok_s": 54.31, "cycle_p50_ms": 116.98, "cycle_p95_ms": 119.40, "draft_commit_ms": 59.06, "draft_fwd_ms": 283.96, "draft_head_ms": 93.56, "draft_selector_ms": 12.44, "target_verify_ms": 1894.21, "rollback_ms": 0.04, "peak_vram_mib": 15922, "greedy_exact_match": true}
+    }
+  }
+}

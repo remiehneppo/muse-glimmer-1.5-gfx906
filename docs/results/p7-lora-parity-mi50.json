@@ -1,0 +1,29 @@
+{
+    "lora_parity_ok": true,
+    "mode": "grouped",
+    "strength": 0.75,
+    "bad_rejected": true,
+    "zero_strength_exact": true,
+    "live_switch_exact": true,
+    "prefix_reuse_same_config": true,
+    "prefix_invalidated_on_switch": true,
+    "off_restores_baseline": true,
+    "dflash_unaffected": true,
+    "adapters": {
+        "AtomicChat": {
+            "rank": 1,
+            "load_ms": 139.26,
+            "vram_mib": 8.21
+        },
+        "mrfakename": {
+            "rank": 2,
+            "load_ms": 115.83,
+            "vram_mib": 14.83
+        },
+        "meepen": {
+            "rank": 8,
+            "load_ms": 508.5,
+            "vram_mib": 59.31
+        }
+    }
+}

@@ -1,0 +1,26 @@
+{
+  "op": "head_and_embed_layout",
+  "revision": "a40eef960bfbb0afd41ced4ba1fc168f46d968bf",
+  "n": 202048, "k": 6656,
+  "codes_bytes": 672415744,
+  "meta_bytes": 21012992,
+  "v1_bytes": 693428736,
+  "extra_bytes_split_meta_shared_codes": 21012992,
+  "extra_bytes_group_major": 693428736,
+  "upload": {
+    "row_interleaved_p50_ms": 68.093, "row_interleaved_p95_ms": 69.031, "row_interleaved_GB_s": 10.184,
+    "row_split_meta_p50_ms": 74.746, "row_split_meta_p95_ms": 75.193, "row_split_meta_GB_s": 9.277,
+    "group_major_p50_ms": 67.992, "group_major_p95_ms": 68.281, "group_major_GB_s": 10.199
+  },
+  "embed_256_lookup": {
+    "bit_exact": true,
+    "row_interleaved_p50_us": 50.433, "row_interleaved_p95_us": 52.147,
+    "row_split_meta_p50_us": 46.031, "row_split_meta_p95_us": 46.591
+  },
+  "vocab_scan_m1": {
+    "bit_exact": true,
+    "row_interleaved_p50_us": 1023.971, "row_interleaved_p95_us": 1031.392,
+    "row_split_meta_p50_us": 1170.388, "row_split_meta_p95_us": 1220.762
+  },
+  "decision": "keep single-copy mi50-v1 row_interleaved"
+}

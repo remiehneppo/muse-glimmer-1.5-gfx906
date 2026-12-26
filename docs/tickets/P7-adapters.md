@@ -46,9 +46,11 @@ Bằng chứng: 25/12/2026 · [AdapterGraph](../../tools/adapters.py) cộng ph�
 
 Phụ thuộc: P7-03, P3a-09, P3c-02
 
-- [ ] Nạp một adapter cho target, mặc định tắt. Kiểm prefill và decode với CPU trước khi đo. Theo dõi vùng đệm, VRAM và số launch tăng thêm.
-- [ ] Đưa danh tính adapter và hệ số hiệu dụng vào khóa cache. Khi đổi cấu hình, loại KV và prefix không tương thích, chạy lại prompt và so với phiên mới.
-- [ ] Kiểm chuyển giữa hai adapter, về trạng thái tắt và nạp lỗi. Không áp thay đổi lên DFlash-2.
+- [x] Nạp một adapter cho target, mặc định tắt. Kiểm prefill và decode với CPU trước khi đo. Theo dõi vùng đệm, VRAM và số launch tăng thêm.
+- [x] Đưa danh tính adapter và hệ số hiệu dụng vào khóa cache. Khi đổi cấu hình, loại KV và prefix không tương thích, chạy lại prompt và so với phiên mới.
+- [x] Kiểm chuyển giữa hai adapter, về trạng thái tắt và nạp lỗi. Không áp thay đổi lên DFlash-2.
+
+Bằng chứng: 26/12/2026 · [src/lora.hpp](../../src/lora.hpp), [src/lora_kernels.hpp](../../src/lora_kernels.hpp), [src/engine.hpp](../../src/engine.hpp) (`set_lora`, `PrefixKey::adapter`, `DecodeGraphKey`), [src/muse_run.hip.cpp](../../src/muse_run.hip.cpp) (`--adapter`, `--adapters-dir`, `--adapter-strength`, `--test-lora`, `--bench-lora`, `--eval-lora`) và [tests/lora.cpp](../../tests/lora.cpp) (`./build-native-hip/lora-test` xác thực SHA-256 + schema + shape cả 3 adapter trên host `PASS`). Kiểm trên MI50 tại [p7-lora-parity-mi50.json](../results/p7-lora-parity-mi50.json) (`lora_parity_ok: true`): từ chối adapter lỗi (`bad_rejected: true`), `strength=0` khớp tuyệt đối baseline (`zero_strength_exact: true`), chuyển nóng giữa 3 adapter (`live_switch_exact: true`), tái sử dụng prefix cùng cấu hình (`prefix_reuse_same_config: true`), tự hủy prefix/graph khi đổi adapter hoặc `strength` (`prefix_invalidated_on_switch: true`), quay về `off` khôi phục baseline (`off_restores_baseline: true`), DFlash-2 không bị ảnh hưởng (`dflash_unaffected: true`). VRAM adapter trên GPU: `AtomicChat = 8,21 MiB`, `mrfakename = 14,83 MiB`, `meepen = 59,31 MiB`; mỗi bước decode bật LoRA thêm tối đa `52 × 4 = 208` launch và giữ `hipGraphExec_t` tách biệt theo `(lora_, lora_scale_)`.
 
 ## P7-05
 
@@ -56,6 +58,22 @@ Phụ thuộc: P7-03, P3a-09, P3c-02
 
 Phụ thuộc: P7-04, P3b-05
 
-- [ ] Chạy 12 cấu hình cùng dữ liệu, seed và stack theo kế hoạch. Báo logits, KL, PPL, khả năng làm theo yêu cầu, chất lượng tiếng Việt, code và tool.
-- [ ] Đo thời gian nạp, TTFT, prefill, decode, VRAM đỉnh và context còn dùng được. Tách chi phí đổi adapter khỏi phiên ổn định.
-- [ ] Công bố kết quả từng adapter và từng nhánh so với Meta gốc. Chỉ xem xét merge cố định sau đánh giá riêng về sai số lượng tử hóa lại.
+- [x] Chạy 12 cấu hình cùng dữ liệu, seed và stack theo kế hoạch. Báo logits, KL, PPL, khả năng làm theo yêu cầu, chất lượng tiếng Việt, code và tool.
+- [x] Đo thời gian nạp, TTFT, prefill, decode, VRAM đỉnh và context còn dùng được. Tách chi phí đổi adapter khỏi phiên ổn định.
+- [x] Công bố kết quả từng adapter và từng nhánh so với Meta gốc. Chỉ xem xét merge cố định sau đánh giá riêng về sai số lượng tử hóa lại.
+
+Bằng chứng: 26/12/2026 · [tools/eval_lora_gpu.py](../../tools/eval_lora_gpu.py) và [p7-lora-eval-mi50.json](../results/p7-lora-eval-mi50.json) (12 cấu hình trên 3 nhánh `meta` / `bf16_lut` / `grouped` × `off` / `AtomicChat` / `mrfakename` / `meepen`, `strength=0,75`, `seed=906`, 67 vị trí `vi`/`code`/`tool`; đo hiệu năng 64 bước decode trên `code`). `bf16_lut` khớp bit với `meta` ở cả 4 trạng thái; đỉnh VRAM ổn định tại `14.270 MiB` ở 8K (đủ dư địa dùng kèm 1M Global Q4 KV `18.654 MiB`); thời gian nạp rank 1–2 `93,8–175,3 ms`, rank 8 `497–510 ms`; chi phí chuyển nóng `< 1,1 ms`.
+
+| Cấu hình | Top-1 vs Meta off | KL vs Meta off (nat) | Cosine | PPL GPU (CPU ref) | Decode 64 tok (`code`) |
+|---|---:|---:|---:|---:|---:|
+| `meta/off` | 67/67 | 0,00000 | 1,00000 | 5,9820 (5,8993) | 13,25 tok/s |
+| `meta/AtomicChat` | 64/67 | 0,02247 | 0,99422 | 6,1414 (6,1117) | 12,99 tok/s |
+| `meta/mrfakename` | 65/67 | 0,02417 | 0,99250 | 6,0364 (6,1702) | 12,88 tok/s |
+| `meta/meepen` | 63/67 | 0,03345 | 0,99389 | 6,2969 (5,9776) | 12,27 tok/s |
+| `bf16_lut/*` | Khớp `meta/*` | Khớp `meta/*` | Khớp `meta/*` | Khớp `meta/*` | 14,12–15,36 tok/s |
+| `grouped/off` | 64/67 | 0,02683 | 0,99438 | 5,7008 (6,2772) | 29,32 tok/s |
+| `grouped/AtomicChat` | 63/67 | 0,03397 | 0,99357 | 6,3728 (6,2901) | 28,26 tok/s |
+| `grouped/mrfakename` | 62/67 | 0,03080 | 0,99424 | 6,2006 (6,0901) | 27,85 tok/s |
+| `grouped/meepen` | 61/67 | 0,03964 | 0,99317 | 6,3512 (6,2604) | 25,07 tok/s |
+
+Quan sát sinh greedy 24 token ở `grouped`: `off` giữ mạch tiếng Việt, code Python và cấu trúc `<atem:function_calls>` ổn định; `mrfakename` chuyển hướng tiếp nối câu Việt sang danh sách thủ đô khác; `AtomicChat` và `meepen` làm tăng nhẹ PPL và trên chuỗi `tool` `meepen` phát sớm `<eot>`. Do đó giữ Meta QAT INT4 (`off`) làm mặc định, adapter chỉ bật tùy chọn khi người dùng yêu cầu và chưa merge cố định trước khi có đánh giá tái lượng tử hóa riêng.
