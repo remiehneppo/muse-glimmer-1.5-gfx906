@@ -13,13 +13,12 @@
 | [plan.hpp](../src/plan.hpp) và [attention.hpp](../src/attention.hpp) | Kiểm giới hạn context, tính số slot, khoảng chỉ số ring và phân đoạn global. Chưa cấp phát KV hoặc tính softmax |
 | [generation.hpp](../src/generation.hpp) | `extends` so tiền tố ID. `generate` gọi callback để lấy token, dừng ở 200001, 200008 hoặc giới hạn sinh. [Test host](../tests/host.cpp) dùng callback giả |
 | [device.hpp](../src/device.hpp) và [probe.hip.cpp](../src/probe.hip.cpp) | Xác minh MI50 (`gfx906`, chấp nhận PCI `0x66a0`), kiểm phép cộng, dot4, dot2 và đo launch, copy, đọc HBM trên MI50 |
-| [reference.py](../tools/reference.py) và [reference.cpp](../src/reference.cpp) | Trace CPU 52 lớp, tùy chọn tăng tốc projection bằng OpenMP |
+| [reference.py](../tools/reference.py) và [reference.cpp](../src/reference.cpp) | Trace CPU 52 lớp (`grouped`), tùy chọn tăng tốc projection bằng OpenMP |
 | [kv.py](../tools/kv.py) và [trace.py](../tools/trace.py) | Q4 KV nhóm 32 và so từng điểm giữa hai fixture |
-| [norm.hip.cpp](../src/norm.hip.cpp) và [bench_norm.py](../tools/bench_norm.py) | RMSNorm, A8 và tổng nhóm, chạy tách hoặc gộp. Đã kiểm 484 ca trên MI50 |
-| [unpack.hpp](../src/unpack.hpp) và [unpack.hip.cpp](../src/unpack.hip.cpp) | Hàm tách mã dùng chung với grouped. Đã đo 32/64/128 bit trên MI50 |
-| [gemv.hpp](../src/gemv.hpp) và [bench.hip.cpp](../src/bench.hip.cpp) | Ba nhánh GEMV M=1, tiled lanes, pipeline/prefetch và audit dot INT32 trên MI50 |
-| [layout.hip.cpp](../src/layout.hip.cpp) | Đo tốc độ quét vocab giữa `mi50-v1` và `row_split_meta` trên MI50 |
-| [gemm.hpp](../src/gemm.hpp), [gemm.hip.cpp](../src/gemm.hip.cpp) và [dispatch_gemm.hpp](../src/dispatch_gemm.hpp) | Kernel small-M (2/4/8) và GEMM prefill v2 (`16x64`/`32x64`/`64x64`, 0 spill, lên đến 24,5 TOPS) + bảng chọn kernel |
+| [norm.hip.cpp](../src/norm.hip.cpp) và [bench_norm.py](../tools/bench_norm.py) | RMSNorm, A8 và tổng nhóm, chạy tách hoặc gộp trên MI50 |
+| [unpack.hpp](../src/unpack.hpp) và [unpack.hip.cpp](../src/unpack.hip.cpp) | Hàm tách mã dùng chung với `grouped`. Đã đo 32/64/128 bit trên MI50 |
+| [gemv.hpp](../src/gemv.hpp) | Kernel `grouped` (`tiled_gemv`, `gemv`) trên MI50 |
+| [gemm.hpp](../src/gemm.hpp), [gemm.hip.cpp](../src/gemm.hip.cpp) và [dispatch_gemm.hpp](../src/dispatch_gemm.hpp) | Kernel small-M (2/4/8) và GEMM prefill `grouped` (`8x16`/`8x64`/`16x16`/`16x32`/`16x64`/`32x64`/`64x64`, 0 spill) + bảng chọn kernel |
 | [container.hpp](../src/container.hpp) và [workspace.hpp](../src/workspace.hpp) | Reader container `.mi50` v1 (kiểm SHA-256, layout) và cấp phát tĩnh VRAM weights/KV/scratch |
 | [attention_kernels.hpp](../src/attention_kernels.hpp) và [attention.hip.cpp](../src/attention.hip.cpp) | QK norm, half-split RoPE FP64, SWA ring FP16, GQA dùng chung tile KV và split-K global trên MI50 |
 | [kv_q4_kernels.hpp](../src/kv_q4_kernels.hpp) và [kv_q4.hip.cpp](../src/kv_q4.hip.cpp) | KV global Q4 nhóm 32 (`KvQ4Group` 20 B), kernel ghi/đọc tile dùng chung 1/2/4/8 head và benchmark đến 1M token trên MI50 |
@@ -28,8 +27,7 @@
 | [verify_gpu_trace.py](../tools/verify_gpu_trace.py) và [chat.py](../tools/chat.py) | Đối chiếu trace 52 lớp GPU với chuẩn CPU và CLI sinh văn bản một lượt / `--interactive` |
 | [fetch_assistant.py](../tools/fetch_assistant.py), [convert_assistant.py](../tools/convert_assistant.py) và [dflash_ref.py](../tools/dflash_ref.py) | Tải, đóng gói 107 section `.local/glimmer-assistant.mi50` (36 W4 + 45 BF16) và chuẩn BF16 NumPy DFlash-2 |
 | [w4a16_kernels.hpp](../src/w4a16_kernels.hpp), [dflash_kernels.hpp](../src/dflash_kernels.hpp) và [dflash.hpp](../src/dflash.hpp) | Kernel W4A16/BF16, dynamic 2-tap grouped conv, SWA-2048 BF16, top-16 CandidateSelector, tap capture và rollback ring trên MI50 |
-| [lora.hpp](../src/lora.hpp), [lora_kernels.hpp](../src/lora_kernels.hpp), [lora.cpp](../tests/lora.cpp) và [eval_lora_gpu.py](../tools/eval_lora_gpu.py) | Loader GGUF/PEFT ghim SHA-256, kernel HIP FP32 cho `embed_tokens`/`o_proj`/`down_proj`, tích hợp `PrefixKey`/`DecodeGraphKey` và đánh giá 12 cấu hình MI50 |
-| [bench_input.py](../tools/bench_input.py) và [check_gemv.cpp](../src/check_gemv.cpp) | Tạo ca đo từ artifact và mô phỏng cây cộng trên CPU |
+| [lora.hpp](../src/lora.hpp), [lora_kernels.hpp](../src/lora_kernels.hpp), [lora.cpp](../tests/lora.cpp) và [eval_lora_gpu.py](../tools/eval_lora_gpu.py) | Loader GGUF/PEFT ghim SHA-256, kernel HIP FP32 cho `embed_tokens`/`o_proj`/`down_proj`, tích hợp `PrefixKey`/`DecodeGraphKey` và đánh giá `grouped` + Q4 KV trên MI50 |
 | [score.py](../tools/score.py) | So hai bộ logits đã có cùng chuỗi ID. [Test](../tests/test_score.py) dùng fixture tổng hợp |
 
 Các mục dưới đây mô tả hợp đồng của model và thiết kế đích. Xem [checklist](tickets/README.md) để phân biệt phần đã kiểm trên host, phần đã cross-compile và phần cần chạy trên GPU.
@@ -55,7 +53,7 @@ Target có 52 block, hidden 6656, FFN 19968, vocab 202048. Có 418 ma trận × 
 
 - **W4.** Mỗi hàng chia nhóm 256 theo K. Cột chẵn nằm ở nibble thấp. Mã 0–15, scale và offset phân số FP16. Giải mã bằng `(q + offset) * scale` trong FP32. Chuẩn dequant Meta có bước cast BF16. Giữ nguyên bit của cả ba tensor khi repack.
 - **A8.** Mỗi token có một `sx = fp16(max(amax / 127, 2^-24))` trên toàn K. Làm tròn `x / sx` đến số nguyên gần nhất, hòa chọn số chẵn, chặn trong [-127,127]. Tính tổng mã INT32 riêng từng nhóm 256. Kernel GEMV grouped dùng lại tổng giữa các hàng trọng số. Bộ đo RMSNorm dùng 256 luồng cho một vector, cộng bình phương FP32 theo cây trong LDS. Mỗi wave 64 luồng tính tổng mã của từng nhóm 256. Đường gộp tính amax cục bộ khi ghi norm, vẫn giữ đầu ra FP32 để kiểm từng phần tử. Chỉ áp centered một lần khi đọc trọng số BF16 gốc đã mở rộng sang FP32.
-- **Projection.** [Chuẩn CPU](../tools/quant.py) tính `sx * Σg scale[g] * (dot_i32[g] + offset[g] * sum_i32[g])` với tích lũy ngoài nhóm FP32. Đây là chuẩn cho grouped. Meta và bf16_lut dùng chuẩn giải mã có làm tròn BF16. Dùng `meta` làm chuẩn duy nhất khi so độ chính xác và tốc độ giữa ba nhánh. Embedding chỉ giải mã hàng được chọn.
+- **Projection.** [Chuẩn CPU](../tools/quant.py) tính `sx * Σg scale[g] * (dot_i32[g] + offset[g] * sum_i32[g])` với tích lũy ngoài nhóm FP32. Theo [ADR-0001](adr/ADR-0001-grouped-only-architecture.md), toàn bộ runtime MI50 chỉ giữ nhánh **`grouped`** (`v_dot4_i32_i8`). Embedding chỉ giải mã hàng được chọn.
 
 ## Layout và kernel dự kiến
 
@@ -89,75 +87,13 @@ M là số hàng activation. N và K là số hàng và số cột của weight 
 
 Thử layout riêng cho GEMV (M=1), small-M (2–16), GEMM prefill (M>16), embedding và LM head. Đây là phân vùng khởi đầu. Đo cả hai phía của mỗi ngưỡng. Embedding cần truy cập một hàng, LM head thường quét toàn vocab. Mỗi tensor có mã layout và quy tắc đảo hoán vị. Chỉ giữ thêm bản sao cho ma trận có lợi ích toàn bước sau khi tính chi phí nạp, VRAM, KV và scratch ở context mục tiêu.
 
-### Ba nhánh GEMV giữ lại cho MI50
+### Nhánh `grouped` duy nhất cho MI50 ([ADR-0001](adr/ADR-0001-grouped-only-architecture.md))
 
-Ở cấu hình mặc định của bộ đo, mỗi workgroup 128 luồng xử lý bốn hàng. Trong một nhóm 256 trọng số, 32 lane mỗi hàng đọc 32 dword liên tiếp. Mỗi lane xử lý tám cột. Cây cộng theo bước 16, 8, 4, 2, 1 nằm trong nửa wave. Lane đầu cộng kết quả các nhóm. Ba nhánh A8 nhân sx một lần. Năm shape hiện tại đều có N chia hết cho 4.
-
-| Nhánh | Tính trong một nhóm | Chuẩn kiểm trước khi đo |
-|---|---|---|
-| `meta` | Giải mã từng mã, làm tròn BF16 rồi nhân mã A8 trong FP32 | CPU meta |
-| `grouped` | Hai dot4 có dấu mỗi lane, cộng INT32, hiệu chỉnh offset và scale sau reduction | CPU grouped, báo riêng sai lệch với meta |
-| `bf16_lut` | 16 lane lập bảng BF16 mở rộng FP32 trong LDS, đồng bộ trước tra và trước ghi nhóm mới | CPU meta và khớp bit với HIP meta |
-
-[Quy trình kiểm](BUILD.md#so-ba-nhánh-gemv) tách chi phí GEMV khỏi bước chuẩn bị A8. Trên MI50, nhánh `grouped` (`tiled_gemv` kết hợp `gemm_prefill`) đạt tốc độ cao nhất cả decode và prefill ([p2a-gemv-mi50-tradeoff.txt](results/p2a-gemv-mi50-tradeoff.txt), [p2c-gemm-mi50.jsonl](results/p2c-gemm-mi50.jsonl)).
-
-### Số lane mỗi hàng của grouped
-
-[Phép thử riêng](BUILD.md#so-số-lane-mỗi-hàng) giữ nguyên thứ tự áp offset, scale và phép cộng FP32. Với 8, 16 hoặc 32 lane mỗi hàng, mỗi lane lần lượt đọc 4, 2 hoặc 1 dword liên tiếp rồi cộng dot INT32 trong nhóm. Với 64 lane, hai nửa wave xử lý hai nhóm liên tiếp. Lane 0 lấy giá trị từ lane 32 rồi cộng nhóm chẵn trước, nhóm lẻ sau. Các K hiện tại có 16, 26 hoặc 78 nhóm. Mỗi workgroup 128 luồng xử lý lần lượt 16, 8, 4 hoặc 2 hàng. Cả năm N chia hết cho 16.
-
-### Reduction và fusion FFN
-
-So hai kernel trên cùng mã A8. Gọi D[g,l] là dot INT32 cục bộ của lane l trong nhóm g và S[g] là tổng A8 của cả nhóm.
-
-- **Theo nhóm** — cộng D[g,l] bằng INT32 trước khi áp scale và offset như chuẩn CPU.
-- **Cuối hàng** — mỗi lane tích lũy FP32 `scale[g] * D[g,l]`. Lane `g % 32` phụ trách nhóm g và cộng thêm `scale[g] * offset[g] * S[g]`. Cộng các lane của hàng rồi nhân sx. Kiểm cả nhóm chia qua nhiều vòng lặp. Đối chiếu dot cục bộ, sai số FP32 và thời gian, đặc biệt ở K=19968.
-
-Giữ đường FFN tách kernel làm chuẩn. Thử lần lượt năm bước sau, đo từng lần gộp.
-
-1. Gộp RMSNorm, lượng tử A8 và tổng nhóm sau khi đã có thống kê toàn hàng.
-2. Ghép hàng gate/up, tính SwiGLU ngay khi có cả hai kết quả, lưu z và amax cục bộ.
-3. Gộp amax trên đủ 19968 phần tử mỗi token rồi lượng tử z và tính tổng nhóm cho down.
-4. Tính down và tổng bình phương cục bộ.
-5. Gộp tổng bình phương, post-norm rồi cộng residual. Kiểm trace trước và sau từng điểm gộp.
-
-### Autotuner gfx906
-
-[Danh mục GEMV](../src/catalog.hpp) dùng chung cho mô phỏng CPU và bộ đo HIP. Mỗi cấu hình có ID phiên bản riêng. Khóa đầy đủ cần cả phép toán, M/N/K, layout, dtype và thông tin stack. Hiện hỗ trợ M=1 với năm shape của QKVG, O, gate/up, down và head. Dữ liệu `mi50-v1` dùng mã W4 xen kẽ, cặp scale/offset FP16, A8, tổng INT32 và đầu ra FP32.
-
-| ID | Lane/hàng | Căn chỉnh mã W4 |
-|---|---:|---:|
-| `gemv.meta.v1`, `gemv.bf16_lut.v1`, `gemv.grouped.v1`, `gemv.grouped_row.v1` | 32 | 4 byte |
-| `gemv.grouped.tile8.v1` | 8 | 16 byte |
-| `gemv.grouped.tile16.v1` | 16 | 8 byte |
-| `gemv.grouped.tile32.v1`, `gemv.grouped.tile64.v1` | 32 hoặc 64 | 4 byte |
-
-Các địa chỉ metadata, A8, tổng nhóm và đầu ra phải khác 0 và căn 4 byte. Kiểm toàn bộ điều kiện trước khi chạy. Phiên bản tile32 chuyên biệt theo K có ID riêng so với grouped tổng quát. [Cách kiểm danh mục](BUILD.md#danh-mục-kernel-gemv) bao gồm thử đường dự phòng Meta.
-
-[Bộ đo GEMV](BUILD.md#autotuner-gemv-gfx906) giới hạn ở 24 cấu hình cho mỗi shape. Bốn kernel cơ sở giữ 128 luồng. Bốn kernel tile dùng chung mã máy cho các workgroup 64, 128 và 256 luồng, tính chỉ số hàng từ blockDim.x. Mỗi cấu hình được nhận diện bằng ID kernel, số luồng, unroll và prefetch. Tên ứng viên có hậu tố @64 hoặc @256 khi khác 128 luồng. Với tile32 và 128 luồng, thử đủ chín cặp unroll 1/2/4 và prefetch 0/1/2. Cặp (1,0) dùng lại kernel tile32. Tám biến thể còn lại có hậu tố `@128-uU-pP`, với U là số nhóm mỗi vòng và P là số nhóm đọc trước. Giới hạn ở tile32 để tách ảnh hưởng của vòng K và kiểm soát kích thước binary. Bộ lọc từ chối các giá trị chưa biên dịch. Các lựa chọn còn lại trong bảng là kế hoạch mở rộng.
-
-Sinh tổ hợp hợp lệ theo tài nguyên và shape. Đo từng nhóm tham số trước khi phối hợp các cấu hình tốt.
-
-| Tham số | Ứng viên ban đầu |
-|---|---|
-| Lane/hàng và hàng/wave | 8, 16, 32, 64 lane tương ứng 8, 4, 2, 1 hàng khi chia đều Wave64 |
-| Workgroup và vector load | 64, 128, 256 thread · 64 hoặc 128 bit nếu đủ căn chỉnh |
-| Vòng K | Unroll 1, 2, 4 · prefetch trước 0, 1, 2 tile |
-| Dữ liệu | A8 qua cache hoặc LDS · metadata tách hoặc xen kẽ · hai cách reduction |
-| Tile GEMM (M × N) | 32×64, 64×64, 64×128 |
-
-Loại cấu hình vượt LDS, sai căn chỉnh, sai shape hoặc sai kết quả trước khi xếp hạng. Ghi VGPR, SGPR, scratch và spill. So thời gian cả bước có A8 và chi phí chuyển layout. Giới hạn số specialization theo lợi ích đo được và kích thước binary.
-
-[Profile GEMV](BUILD.md#profile-và-dispatch-gemv) dùng lược đồ `mi50.gemv.strict.v1`. Bộ đo gửi thông tin thiết bị, stack, flags, Wave64, revision model, layout, dtype, seed, số lượt làm nóng và op cùng M/N/K sau khi nạp ca. Python kiểm checksum JSON, kích thước và SHA-256 của binary, sau đó tính lại thứ hạng từ các lượt đo. Chỉ gửi ID kernel có phiên bản và tham số đã chọn về bộ đo. Profile thiếu, hỏng hoặc khác môi trường sẽ chọn Meta.
-
-[Thử nghiệm layout W4](BUILD.md#kiểm-layout-w4-trên-cpu) chạy riêng trên RAM. Các biến thể theo nhóm hoặc tách metadata chưa có ID trong container và chưa tham gia dispatch. Embedding và LM head có cùng shape nhưng lấy từ hai bộ trọng số riêng. Chỉ chia sẻ vùng mã giữa các layout của cùng ma trận khi thứ tự vật lý của mã giữ nguyên.
-
-C++ kiểm ID trong danh sách đã biên dịch, căn chỉnh bộ đệm và giới hạn tài nguyên. Nếu ứng viên bị loại hoặc lệch bit trên đầu vào hiện tại, bộ đo giữ kết quả Meta. Nếu chính Meta không tương thích, bộ đo dừng.
+Theo [ADR-0001](adr/ADR-0001-grouped-only-architecture.md), target W4A8 trên MI50 sử dụng duy nhất công thức **`grouped`** (`v_dot4_i32_i8` với bố trí `mi50-v1`), cùng `tiled_gemv_dev` cho decode `M=1`, `small_m_gemm` cho `M=2..4` và `gemm_prefill` (`8x16`/`8x64`/`16x16`/`16x32`/`16x64`/`32x64`/`64x64`) cho prefill `M>=5`. Các nhánh thử nghiệm `meta`, `bf16_lut`, `grouped_row`, `row_split_meta` và các bộ đo/test riêng của chúng đã được gỡ bỏ khỏi repo.
 
 ## Graph target
 
-[Trace CPU](BUILD.md#trace-cpu-52-lớp) chạy từ Safetensors. Các nhánh dùng chung A8, activation trung gian và residual FP32, KV local làm tròn BF16 và KV global Q4 nhóm 32. Nhánh `meta` giải mã trọng số projection trong FP32, làm tròn BF16 rồi nhân với mã A8. Nhánh `grouped` tích lũy dot INT32 và hiệu chỉnh offset theo nhóm, bỏ cast BF16 của trọng số projection. Các nhánh nhân sx sau tích lũy, dùng cùng embedding BF16. Đây là chuẩn CPU theo recipe, chưa đối chiếu toàn graph với runtime chính thức hay đường nạp .mi50 trên GPU.
-
-Nhánh [bf16_lut](BUILD.md#giữ-bước-làm-tròn-bf16-bằng-bảng-tra) tính bảng 16 phần tử tạm cho mỗi nhóm 256 trọng số. Mục q lưu giá trị FP32 của `BF16((q + offset) × scale)`, làm tròn gần nhất, hòa chọn chẵn. Tra bảng theo mã INT4 rồi dùng cùng thứ tự nhân và cộng FP32 với nhánh meta. Bảng không ghi vào artifact. Cách này giữ phép làm tròn trên từng trọng số, đánh đổi lợi thế của dot INT32 trong nhánh grouped.
+[Trace CPU](BUILD.md#trace-cpu-52-lớp) chạy `grouped` trực tiếp qua `project(interleave(packed), ...)` hoặc `libmuse-reference.so` với `OMP`, dùng chung activation A8, residual FP32, KV local BF16/FP16 và KV global Q4 nhóm 32.
 
 Bốn norm có trọng số trong mỗi block dùng hệ số 1 + weight. Final norm dùng weight trực tiếp. Embedding và QK norm không có trọng số.
 
@@ -176,9 +112,9 @@ Khởi đầu bằng một HIP stream, cấp phát workspace trước decode, kh
 
 ## Thiết kế KV và ngữ cảnh
 
-Chuẩn Meta dùng BF16 cho SWA và fractional Q4 nhóm 32 cho global, K sau QK norm và V sau projection. Trên MI50 đo FP16 toàn bộ trước, sau đó thay riêng global bằng Q4. Kiểm chứng sai lệch khi thay BF16 bằng FP16.
+Chuẩn QAT Meta dùng BF16 cho 39 lớp SWA (cửa sổ 2048 token) và Q4 nhóm 32 cho 13 lớp global (K sau QK norm và V sau projection, `20 B / 32` phần tử). Theo [ADR-0001](adr/ADR-0001-grouped-only-architecture.md), `MuseEngine` và `muse-run` **mặc định bật Global Q4 KV (`--kv-mode q4`)** kết hợp SWA FP16 (`swa-fp16-global-q4`), vẫn giữ `--kv-mode fp16` làm tùy chọn kiểm chứng.
 
-[Plan](../src/plan.hpp) cấp SWA `min(capacity, 2048 + chunk)` slot mỗi lớp để ghi trước chunk mà vẫn giữ lịch sử. [Key ranges](../src/attention.hpp) tách tối đa hai vùng khi vòng đệm quay đầu. Global giữ toàn bộ prefix. Tại 1.048.576 token, riêng 13 lớp global cần 13 GiB FP16 hoặc 4,0625 GiB Q4 (20 byte/32 giá trị). Đây là dự toán payload. Khả năng chạy còn phụ thuộc workspace, băng thông và chất lượng.
+[Plan](../src/plan.hpp) cấp SWA `min(capacity, 2048 + chunk)` slot mỗi lớp để ghi trước chunk mà vẫn giữ lịch sử. [Key ranges](../src/attention.hpp) tách tối đa hai vùng khi vòng đệm quay đầu. Global giữ toàn bộ prefix. Tại 1.048.576 token, 13 lớp global chỉ tốn 4,0625 GiB với Q4 (tổng VRAM với workspace `~18,65 GiB`, so với `27,81 GiB` của FP16) nên chạy trọn context 1M trên MI50 32 GiB ([p4-vram-matrix-mi50.json](results/p4-vram-matrix-mi50.json)).
 
 ### GQA và prefix cache
 
