@@ -1,0 +1,367 @@
+#include "bench_stats.hpp"
+#include "gemm.hpp"
+#include "hip_bench.hpp"
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iomanip>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace muse;
+
+constexpr unsigned kWarmup = 6;
+constexpr unsigned kRepeats = 40;
+constexpr unsigned kGuard = 64;
+constexpr uint32_t kGuardBits = 0x7f812345u; // signaling NaN pattern
+
+uint32_t next_u32(uint32_t &s) {
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    return s;
+}
+
+struct KernelMeta {
+    const char *name;
+    int regs;
+    int shared;
+    int local;
+};
+
+template <class Fn> KernelMeta inspect_kernel(const char *name, Fn fn) {
+    hipFuncAttributes attr{};
+    HIP(hipFuncGetAttributes(&attr, reinterpret_cast<const void *>(fn)));
+    return KernelMeta{name, attr.numRegs, int(attr.sharedSizeBytes), int(attr.localSizeBytes)};
+}
+
+struct BenchShape {
+    const char *op;
+    unsigned n;
+    unsigned k;
+};
+
+constexpr BenchShape kShapes[] = {
+    {"qkvg", 8704, 6656},
+    {"o", 6656, 4096},
+    {"gate_up", 39936, 6656},
+    {"down", 6656, 19968},
+    {"head", 202048, 6656},
+};
+
+struct MultiTokenData {
+    unsigned m, n, k;
+    unsigned stride_a, stride_sums, stride_out;
+    std::vector<uint32_t> codes;
+    std::vector<Params> params;
+    std::vector<int8_t> a;
+    std::vector<int32_t> sums;
+    std::vector<float> sx;
+};
+
+MultiTokenData make_synthetic(unsigned m, unsigned n, unsigned k, unsigned pad_a = 0,
+                              unsigned pad_s = 0, unsigned pad_o = 0, uint32_t seed = 906) {
+    MultiTokenData d{};
+    d.m = m;
+    d.n = n;
+    d.k = k;
+    unsigned groups = k / 256;
+    d.stride_a = k + pad_a;
+    d.stride_sums = groups + pad_s;
+    d.stride_out = n + pad_o;
+
+    uint32_t rng = seed ^ (n * 2654435761u) ^ (k * 40503u);
+    d.codes.resize(size_t(n) * (k / 8));
+    for (auto &w : d.codes)
+        w = next_u32(rng);
+    d.params.resize(size_t(n) * groups);
+    for (size_t i = 0; i < d.params.size(); ++i) {
+        float sc = (i % 2 == 0) ? 0.03125f : 0.0625f;
+        float of = (i % 3 == 0) ? -7.5f : ((i % 3 == 1) ? -8.0f : -7.25f);
+        d.params[i] = Params{_Float16(sc), _Float16(of)};
+    }
+
+    // Allocate +1 poisoned row beyond M to catch any OOB read when M is odd (e.g. M=15).
+    d.a.assign(size_t(m + 1) * d.stride_a, -128);
+    d.sums.assign(size_t(m + 1) * d.stride_sums, 0x3fffffff);
+    d.sx.assign(m + 1, std::numeric_limits<float>::quiet_NaN());
+
+    for (unsigned tok = 0; tok < m; ++tok) {
+        int8_t *a_row = d.a.data() + size_t(tok) * d.stride_a;
+        int32_t *s_row = d.sums.data() + size_t(tok) * d.stride_sums;
+        if (tok % 4 == 0) {
+            std::fill(a_row, a_row + k, int8_t(0));
+            d.sx[tok] = 0x1p-24f;
+        } else if (tok % 4 == 1) {
+            for (unsigned i = 0; i < k; ++i)
+                a_row[i] = (i & 1) ? int8_t(127) : int8_t(-127);
+            d.sx[tok] = 3.5f;
+        } else if (tok % 4 == 2) {
+            std::fill(a_row, a_row + k, int8_t(-127));
+            d.sx[tok] = 0.0625f;
+        } else {
+            for (unsigned i = 0; i < k; ++i)
+                a_row[i] = int8_t(int(next_u32(rng) % 255u) - 127);
+            d.sx[tok] = float(_Float16(0.02f * float(1 + (tok % 13))));
+        }
+        for (unsigned g = 0; g < groups; ++g) {
+            int32_t acc = 0;
+            for (unsigned i = 0; i < 256; ++i)
+                acc += a_row[g * 256 + i];
+            s_row[g] = acc;
+        }
+    }
+    return d;
+}
+
+void verify_guards(const std::vector<float> &buf, unsigned m, unsigned n, unsigned stride_out) {
+    for (unsigned i = 0; i < kGuard; ++i) {
+        if (std::bit_cast<uint32_t>(buf[i]) != kGuardBits ||
+            std::bit_cast<uint32_t>(buf[buf.size() - 1 - i]) != kGuardBits)
+            throw std::runtime_error("guard band corrupted");
+    }
+    for (unsigned tok = 0; tok < m; ++tok) {
+        for (unsigned col = n; col < stride_out; ++col) {
+            float v = buf[kGuard + size_t(tok) * stride_out + col];
+            if (std::bit_cast<uint32_t>(v) != kGuardBits)
+                throw std::runtime_error("stride padding corrupted");
+        }
+    }
+}
+
+void verify_bit_exact(const std::vector<float> &ref, const std::vector<float> &got, unsigned m,
+                      unsigned n, unsigned stride_out, const char *label) {
+    for (unsigned tok = 0; tok < m; ++tok) {
+        for (unsigned row = 0; row < n; ++row) {
+            float r = ref[kGuard + size_t(tok) * stride_out + row];
+            float g = got[kGuard + size_t(tok) * stride_out + row];
+            if (!std::isfinite(g) || std::bit_cast<uint32_t>(r) != std::bit_cast<uint32_t>(g)) {
+                throw std::runtime_error(std::string(label) + " mismatch at tok=" +
+                                         std::to_string(tok) + " row=" + std::to_string(row) +
+                                         " ref=" + std::to_string(r) + " got=" + std::to_string(g));
+            }
+        }
+    }
+}
+
+template <class Launcher>
+double measure_us(Launcher &&launch, hipStream_t stream, double &p95_us) {
+    for (unsigned i = 0; i < kWarmup; ++i)
+        launch();
+    HIP(hipStreamSynchronize(stream));
+    std::vector<double> samples;
+    samples.reserve(kRepeats);
+    Event start, stop;
+    for (unsigned i = 0; i < kRepeats; ++i) {
+        HIP(hipEventRecord(start.handle, stream));
+        launch();
+        HIP(hipEventRecord(stop.handle, stream));
+        HIP(hipEventSynchronize(stop.handle));
+        float ms = 0;
+        HIP(hipEventElapsedTime(&ms, start.handle, stop.handle));
+        samples.push_back(double(ms) * 1000.0);
+    }
+    auto t = timing(samples);
+    p95_us = t.p95;
+    return t.p50;
+}
+
+template <Mode mode>
+void run_mode(const char *mode_name, const char *op, const MultiTokenData &d,
+              const Buffer &d_codes, const Buffer &d_params, const Buffer &d_a,
+              const Buffer &d_sums, const Buffer &d_sx, Buffer &d_out, hipStream_t stream,
+              bool check_cpu) {
+    unsigned groups = d.k / 256;
+    unsigned stride_a_words = d.stride_a / 4;
+    size_t out_elems = size_t(d.m) * d.stride_out + 2 * kGuard;
+    std::vector<float> guard_init(out_elems, std::bit_cast<float>(kGuardBits));
+    std::vector<float> ref_host(out_elems), cand_host(out_elems);
+
+    auto reset_out = [&]() {
+        HIP(hipMemcpyAsync(d_out.ptr, guard_init.data(), out_elems * sizeof(float),
+                           hipMemcpyHostToDevice, stream));
+    };
+    auto read_out = [&](std::vector<float> &dst) {
+        HIP(hipMemcpyAsync(dst.data(), d_out.ptr, out_elems * sizeof(float),
+                           hipMemcpyDeviceToHost, stream));
+        HIP(hipStreamSynchronize(stream));
+        verify_guards(dst, d.m, d.n, d.stride_out);
+    };
+
+    dim3 grid_ref((d.n + 3) / 4, d.m);
+    auto launch_ref = [&]() {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_ref<mode>), grid_ref, dim3(128), 0, stream,
+                           d_codes.as<uint32_t>(), d_params.as<Params>(), d_a.as<uint32_t>(),
+                           stride_a_words, d_sums.as<int32_t>(), d.stride_sums, d_sx.as<float>(),
+                           d.m, d.n, groups, d_out.as<float>() + kGuard, d.stride_out);
+    };
+
+    reset_out();
+    launch_ref();
+    read_out(ref_host);
+
+    if (check_cpu) {
+        std::vector<float> cpu_out(size_t(d.m) * d.stride_out, std::bit_cast<float>(kGuardBits));
+        emulate_gemm(mode, d.m, d.n, d.k, d.codes.data(), d.params.data(), d.a.data(), d.stride_a,
+                     d.sums.data(), d.stride_sums, d.sx.data(), cpu_out.data(), d.stride_out);
+        for (unsigned tok = 0; tok < d.m; ++tok) {
+            for (unsigned row = 0; row < d.n; ++row) {
+                float c = cpu_out[size_t(tok) * d.stride_out + row];
+                float g = ref_host[kGuard + size_t(tok) * d.stride_out + row];
+                if (!std::isfinite(g) || std::fabs(c - g) > 1e-4f * (1.0f + std::fabs(c)))
+                    throw std::runtime_error("gemm_ref vs CPU mismatch");
+            }
+        }
+    }
+
+    auto emit = [&](const KernelMeta &meta, double p50, double p95, double ref_p50) {
+        double flops = 2.0 * double(d.m) * double(d.n) * double(d.k);
+        double tops = flops / (p50 * 1e6);
+        std::cout << std::fixed << std::setprecision(3)
+                  << "{\"op\":\"" << op << "\",\"mode\":\"" << mode_name << "\",\"kernel\":\""
+                  << meta.name << "\",\"m\":" << d.m << ",\"n\":" << d.n << ",\"k\":" << d.k
+                  << ",\"gpu_p50_us\":" << p50 << ",\"gpu_p95_us\":" << p95
+                  << ",\"us_per_tok\":" << (p50 / double(d.m))
+                  << ",\"speedup_vs_ref\":" << (ref_p50 / p50) << ",\"tops\":" << tops
+                  << ",\"vgpr\":" << meta.regs << ",\"lds\":" << meta.shared
+                  << ",\"local\":" << meta.local << "}\n";
+    };
+
+    double ref_p95 = 0;
+    double ref_p50 = measure_us(launch_ref, stream, ref_p95);
+    emit(inspect_kernel("gemm_ref", gemm_ref<mode>), ref_p50, ref_p95, ref_p50);
+
+    auto test_small = [&]<unsigned TileM, bool UseLds>(const char *kname) {
+        if (d.m < 2)
+            return;
+        dim3 grid((d.n + 3) / 4, (d.m + TileM - 1) / TileM);
+        auto launch = [&]() {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(small_m_gemm<mode, TileM, UseLds>), grid, dim3(128),
+                               0, stream, d_codes.as<uint32_t>(), d_params.as<Params>(),
+                               d_a.as<uint32_t>(), stride_a_words, d_sums.as<int32_t>(),
+                               d.stride_sums, d_sx.as<float>(), d.m, d.n, groups,
+                               d_out.as<float>() + kGuard, d.stride_out);
+        };
+        reset_out();
+        launch();
+        read_out(cand_host);
+        verify_bit_exact(ref_host, cand_host, d.m, d.n, d.stride_out, kname);
+        double p95 = 0;
+        double p50 = measure_us(launch, stream, p95);
+        emit(inspect_kernel(kname, small_m_gemm<mode, TileM, UseLds>), p50, p95, ref_p50);
+    };
+
+    if (d.m <= 4) {
+        test_small.template operator()<2, false>("small_m2_cache");
+        test_small.template operator()<2, true>("small_m2_lds");
+        test_small.template operator()<4, false>("small_m4_cache");
+        test_small.template operator()<4, true>("small_m4_lds");
+    } else if (d.m <= 8) {
+        test_small.template operator()<8, false>("small_m8_cache");
+        test_small.template operator()<8, true>("small_m8_lds");
+    } else if (d.m <= 17) {
+        test_small.template operator()<8, false>("small_m8_cache");
+        test_small.template operator()<8, true>("small_m8_lds");
+        test_small.template operator()<16, false>("small_m16_cache");
+        test_small.template operator()<16, true>("small_m16_lds");
+    }
+
+    if constexpr (mode == Grouped) {
+        auto test_prefill = [&]<unsigned TileM, unsigned TileN, unsigned RegM, unsigned RegN>(
+                                const char *kname, unsigned min_m) {
+            if (d.m < min_m)
+                return;
+            constexpr unsigned BlockThreads = (TileM / RegM) * (TileN / RegN);
+            dim3 grid((d.n + TileN - 1) / TileN, (d.m + TileM - 1) / TileM);
+            auto launch = [&]() {
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_prefill<TileM, TileN, RegM, RegN>), grid,
+                                   dim3(BlockThreads), 0, stream, d_codes.as<uint32_t>(),
+                                   d_params.as<Params>(), d_a.as<uint32_t>(), stride_a_words,
+                                   d_sums.as<int32_t>(), d.stride_sums, d_sx.as<float>(), d.m, d.n,
+                                   groups, d_out.as<float>() + kGuard, d.stride_out);
+            };
+            reset_out();
+            launch();
+            read_out(cand_host);
+            verify_bit_exact(ref_host, cand_host, d.m, d.n, d.stride_out, kname);
+            double p95 = 0;
+            double p50 = measure_us(launch, stream, p95);
+            emit(inspect_kernel(kname, gemm_prefill<TileM, TileN, RegM, RegN>), p50, p95, ref_p50);
+        };
+        test_prefill.template operator()<8, 16, 1, 2>("prefill_8x16", 5);
+        test_prefill.template operator()<8, 32, 2, 2>("prefill_8x32", 5);
+        test_prefill.template operator()<8, 64, 2, 4>("prefill_8x64", 5);
+        test_prefill.template operator()<16, 16, 2, 2>("prefill_16x16", 9);
+        test_prefill.template operator()<16, 32, 2, 4>("prefill_16x32", 9);
+        test_prefill.template operator()<16, 64, 4, 4>("prefill_16x64", 8);
+        test_prefill.template operator()<32, 64, 4, 4>("prefill_32x64", 12);
+        test_prefill.template operator()<64, 64, 4, 4>("prefill_64x64", 16);
+        test_prefill.template operator()<128, 64, 8, 4>("prefill_128x64", 32);
+        test_prefill.template operator()<64, 128, 4, 8>("prefill_64x128", 32);
+    }
+}
+
+void run_shape(const char *op, unsigned n, unsigned k, const std::vector<unsigned> &ms,
+               unsigned pad_a, unsigned pad_s, unsigned pad_o, bool check_cpu) {
+    Stream stream;
+    unsigned max_m = *std::max_element(ms.begin(), ms.end());
+    auto base = make_synthetic(max_m, n, k, pad_a, pad_s, pad_o);
+    Buffer d_codes, d_params, d_a, d_sums, d_sx, d_out;
+    upload(d_codes, base.codes, stream.handle);
+    upload(d_params, base.params, stream.handle);
+    upload(d_a, base.a, stream.handle);
+    upload(d_sums, base.sums, stream.handle);
+    upload(d_sx, base.sx, stream.handle);
+    d_out.allocate((size_t(max_m) * base.stride_out + 2 * kGuard) * sizeof(float));
+
+    for (unsigned m : ms) {
+        MultiTokenData view = base;
+        view.m = m;
+        // Upload valid rows 0..m-1 and poison row m on device so odd M (e.g. 15) proves no OOB read.
+        HIP(hipMemcpyAsync(d_a.ptr, base.a.data(), size_t(m) * base.stride_a,
+                           hipMemcpyHostToDevice, stream.handle));
+        HIP(hipMemcpyAsync(d_sums.ptr, base.sums.data(),
+                           size_t(m) * base.stride_sums * sizeof(int32_t), hipMemcpyHostToDevice,
+                           stream.handle));
+        HIP(hipMemcpyAsync(d_sx.ptr, base.sx.data(), size_t(m) * sizeof(float),
+                           hipMemcpyHostToDevice, stream.handle));
+        std::vector<int8_t> poison_a(base.stride_a, -128);
+        std::vector<int32_t> poison_s(base.stride_sums, 0x3fffffff);
+        float poison_sx = std::numeric_limits<float>::quiet_NaN();
+        HIP(hipMemcpyAsync(d_a.as<int8_t>() + size_t(m) * base.stride_a, poison_a.data(),
+                           poison_a.size(), hipMemcpyHostToDevice, stream.handle));
+        HIP(hipMemcpyAsync(d_sums.as<int32_t>() + size_t(m) * base.stride_sums, poison_s.data(),
+                           poison_s.size() * sizeof(int32_t), hipMemcpyHostToDevice,
+                           stream.handle));
+        HIP(hipMemcpyAsync(d_sx.as<float>() + m, &poison_sx, sizeof(float), hipMemcpyHostToDevice,
+                           stream.handle));
+
+        run_mode<Grouped>("grouped", op, view, d_codes, d_params, d_a, d_sums, d_sx, d_out,
+                          stream.handle, check_cpu);
+        run_mode<Lut>("bf16_lut", op, view, d_codes, d_params, d_a, d_sums, d_sx, d_out,
+                      stream.handle, check_cpu);
+    }
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    try {
+        require_mi50();
+        bool full = (argc > 1 && std::string(argv[1]) == "--full");
+        // First: edge-case correctness check with non-default strides + odd N + odd M vs CPU.
+        run_shape("edge_stride", 19, 512, {1, 2, 15, 16, 17}, 32, 3, 7, true);
+        std::vector<unsigned> ms = full
+                                       ? std::vector<unsigned>{1, 2, 4, 8, 12, 15, 16, 17, 32, 64, 128}
+                                       : std::vector<unsigned>{1, 2, 4, 8, 15, 16, 17};
+        for (const auto &s : kShapes)
+            run_shape(s.op, s.n, s.k, ms, 0, 0, 0, false);
+        return 0;
+    } catch (const std::exception &e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

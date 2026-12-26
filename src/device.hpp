@@ -40,9 +40,10 @@ inline size_t require_mi50() {
               << " subsystem=" << attr("subsystem_vendor") << ':' << attr("subsystem_device")
               << " VRAM=" << total << " free=" << available << '\n';
     std::string arch(p.gcnArchName);
+    bool is_mi50_id = (device == "0x66a0") || (std::string(p.name).find("MI50") != std::string::npos);
     if (vendor != "0x1002" || arch.substr(0, arch.find(':')) != "gfx906" || p.warpSize != 64 ||
         p.multiProcessorCount != 60 || total < (30ULL << 30) || total > (32ULL << 30) ||
-        std::string(p.name).find("MI50") == std::string::npos)
+        !is_mi50_id)
         throw std::runtime_error("cannot confirm MI50 32 GiB");
     return available;
 }

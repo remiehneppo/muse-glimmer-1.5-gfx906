@@ -1,0 +1,298 @@
+#pragma once
+#include "attention.hpp"
+#include <cmath>
+#include <cstdint>
+
+namespace muse {
+
+constexpr int kNumQHeads = 32;
+constexpr int kNumKVHeads = 2;
+constexpr int kHeadDim = 128;
+constexpr int kQkvgCols = 8704; // Q(4096) + K(256) + V(256) + Gate(4096)
+constexpr float kQScale = 3.87f;
+constexpr float kRopeTheta = 500000.0f;
+constexpr float kInvSqrtHeadDim = 0.08838834764831845f; // 1 / sqrt(128)
+
+} // namespace muse
+
+#ifdef __HIPCC__
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+namespace muse {
+
+// Precompute exact FP64 RoPE base frequencies on device (matches inline pow 0-ULP).
+// Grid: (1,), Block: 64 threads.
+__global__ void init_rope_freq(double *rope_freq) {
+    int j = threadIdx.x;
+    if (j < 64)
+        rope_freq[j] = pow(double(kRopeTheta), -double(j) / 64.0);
+}
+
+// QK RMSNorm + half-split RoPE (local) / NoPE (global) + KV FP16 cache write.
+// Input qkvg: [M, 8704] packed as [Q(4096), K(256), V(256), Gate(4096)].
+// Outputs:
+//   q_out: [M, 32, 128] FP32 (normalized, scaled by 3.87, RoPE if local)
+//   k_cache, v_cache: [slots, 2, 128] FP16 written at slot = local ? (pos % slots) : pos
+// Grid: (34 + 2, M) -> blockIdx.x in [0..31]: Q head, [32..33]: K head, [34..35]: V head.
+// Block: 64 threads (1 Wave64; each thread owns pair (j, j+64) for half-split RoPE!).
+__device__ __forceinline__ void qkv_norm_rope_kv_write_impl(
+    const float *qkvg, float *q_out, __half *k_cache, __half *v_cache, int pos, int tok,
+    int slots, bool local, const double *rope_freq) {
+    int bid = blockIdx.x;
+    int j = threadIdx.x; // 0..63
+    int slot = local ? (pos % slots) : pos;
+    const float *row = qkvg + size_t(tok) * kQkvgCols;
+
+    if (bid >= 34) {
+        // V head (bid 34 -> kv_h 0, bid 35 -> kv_h 1): copy directly to FP16 cache (never RoPE).
+        int kv_h = bid - 34;
+        const float *v_in = row + 4096 + 256 + kv_h * kHeadDim;
+        __half *v_dst = v_cache + (size_t(slot) * kNumKVHeads + kv_h) * kHeadDim;
+        v_dst[j] = __float2half(v_in[j]);
+        v_dst[j + 64] = __float2half(v_in[j + 64]);
+        return;
+    }
+
+    bool is_q = (bid < 32);
+    int head = is_q ? bid : (bid - 32);
+    const float *in_ptr = is_q ? (row + head * kHeadDim) : (row + 4096 + head * kHeadDim);
+
+    float a = in_ptr[j];
+    float b = in_ptr[j + 64];
+    float sq = a * a + b * b;
+    for (int d = 32; d; d /= 2)
+        sq += __shfl_down(sq, d, 64);
+    float inv_rms = rsqrtf(__shfl(sq, 0, 64) / float(kHeadDim) + 1e-5f);
+    if (is_q)
+        inv_rms *= kQScale;
+
+    a *= inv_rms;
+    b *= inv_rms;
+
+    if (local) {
+        double freq = rope_freq ? rope_freq[j] : pow(double(kRopeTheta), -double(j) / 64.0);
+        double angle = double(pos) * freq;
+        double sd, cd;
+        sincos(angle, &sd, &cd);
+        float s = float(sd), c = float(cd);
+        float ra = a * c - b * s;
+        float rb = b * c + a * s;
+        a = ra;
+        b = rb;
+    }
+
+    if (is_q) {
+        float *dst = q_out + (size_t(tok) * kNumQHeads + head) * kHeadDim;
+        dst[j] = a;
+        dst[j + 64] = b;
+    } else {
+        __half *k_dst = k_cache + (size_t(slot) * kNumKVHeads + head) * kHeadDim;
+        k_dst[j] = __float2half(a);
+        k_dst[j + 64] = __float2half(b);
+    }
+}
+
+__global__ void qkv_norm_rope_kv_write(const float *qkvg, float *q_out, __half *k_cache,
+                                       __half *v_cache, int pos_base, int m, int slots,
+                                       bool local, const double *rope_freq = nullptr) {
+    int tok = blockIdx.y;
+    if (tok >= m || threadIdx.x >= 64)
+        return;
+    qkv_norm_rope_kv_write_impl(qkvg, q_out, k_cache, v_cache, pos_base + tok, tok, slots, local,
+                                rope_freq);
+}
+
+// Device-position M=1 decode variant for HIP Graph capture across steps.
+__global__ void qkv_norm_rope_kv_write_devpos(const float *qkvg, float *q_out, __half *k_cache,
+                                              __half *v_cache, const int32_t *d_pos,
+                                              const double *rope_freq, int slots, bool local) {
+    if (blockIdx.y != 0 || threadIdx.x >= 64)
+        return;
+    qkv_norm_rope_kv_write_impl(qkvg, q_out, k_cache, v_cache, *d_pos, 0, slots, local, rope_freq);
+}
+
+// Single-pass or split-K GQA attention for SWA ring (local) or global FP16 KV cache.
+// Supports shared-KV GQA: `HeadsPerBlock` Q heads (1, 2, 4, or 8) share the same KV head
+// within one workgroup, loading each K/V vector from HBM once per workgroup!
+//
+// Each Q head is handled by 1 Wave64 (64 threads, 2 dims per thread: j and j+64).
+// BlockDim = HeadsPerBlock * 64 threads.
+// Grid = (32 / HeadsPerBlock, M, splits).
+//
+// When splits == 1: writes gated output directly into `out[tok, head, 128]` (applying sigmoid(gate)
+// if gate != nullptr).
+// When splits > 1: writes partial (max, sum_exp, acc[128]) per (tok, head, split) into scratch,
+// to be combined by `attention_splitk_reduce`.
+template <int HeadsPerBlock>
+__device__ __forceinline__ void attention_fp16_impl(
+    const float *q, const __half *k_cache, const __half *v_cache, const float *qkvg_for_gate,
+    float *out, float *partial_m, float *partial_l, float *partial_o, int pos, int tok, int slots,
+    bool local, int splits) {
+    static_assert(HeadsPerBlock == 1 || HeadsPerBlock == 2 || HeadsPerBlock == 4 ||
+                  HeadsPerBlock == 8);
+    int wave = threadIdx.x / 64;
+    int j = threadIdx.x % 64;
+    int head = blockIdx.x * HeadsPerBlock + wave;
+    int seg = blockIdx.z;
+    if (head >= kNumQHeads)
+        return;
+
+    int kv_h = head / (kNumQHeads / kNumKVHeads); // 16 Q heads per KV head
+    KeyRanges ranges = key_ranges(pos, slots, local, seg, splits);
+
+    const float *q_ptr = q + (size_t(tok) * kNumQHeads + head) * kHeadDim;
+    float q0 = q_ptr[j] * kInvSqrtHeadDim;
+    float q1 = q_ptr[j + 64] * kInvSqrtHeadDim;
+
+    // Shared memory buffer for a tile of K and V (one KV vector at a time, or tile of 16).
+    constexpr int kTileKV = 16;
+    __shared__ float k_lds[kTileKV][kHeadDim];
+    __shared__ float v_lds[kTileKV][kHeadDim];
+
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+
+    auto process_span = [&](KeySpan span) {
+        for (int off = 0; off < span.length; off += kTileKV) {
+            int count = span.length - off;
+            if (count > kTileKV)
+                count = kTileKV;
+
+            // Cooperatively load `count` K and V vectors into LDS once for all HeadsPerBlock!
+            int total_pairs = count * 64;
+            for (int idx = threadIdx.x; idx < total_pairs; idx += HeadsPerBlock * 64) {
+                int t = idx / 64;
+                int d = idx % 64;
+                int slot = span.first + off + t;
+                const __half *kp = k_cache + (size_t(slot) * kNumKVHeads + kv_h) * kHeadDim;
+                const __half *vp = v_cache + (size_t(slot) * kNumKVHeads + kv_h) * kHeadDim;
+                k_lds[t][d] = __half2float(kp[d]);
+                k_lds[t][d + 64] = __half2float(kp[d + 64]);
+                v_lds[t][d] = __half2float(vp[d]);
+                v_lds[t][d + 64] = __half2float(vp[d + 64]);
+            }
+            __syncthreads();
+
+            for (int t = 0; t < count; ++t) {
+                float dot = q0 * k_lds[t][j] + q1 * k_lds[t][j + 64];
+                for (int d = 32; d; d /= 2)
+                    dot += __shfl_down(dot, d, 64);
+                float score = __shfl(dot, 0, 64);
+
+                float new_max = fmaxf(m_max, score);
+                float scale_old = (m_max == -INFINITY) ? 0.0f : expf(m_max - new_max);
+                float p = expf(score - new_max);
+                l_sum = l_sum * scale_old + p;
+                acc0 = acc0 * scale_old + p * v_lds[t][j];
+                acc1 = acc1 * scale_old + p * v_lds[t][j + 64];
+                m_max = new_max;
+            }
+            __syncthreads();
+        }
+    };
+
+    if (ranges.first.length > 0)
+        process_span(ranges.first);
+    if (ranges.second.length > 0)
+        process_span(ranges.second);
+
+    if (splits == 1) {
+        float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        float o0 = acc0 * inv_l;
+        float o1 = acc1 * inv_l;
+        if (qkvg_for_gate) {
+            const float *gate = qkvg_for_gate + size_t(tok) * kQkvgCols + 4096 + 512 + head * kHeadDim;
+            float g0 = 1.0f / (1.0f + expf(-gate[j]));
+            float g1 = 1.0f / (1.0f + expf(-gate[j + 64]));
+            o0 *= g0;
+            o1 *= g1;
+        }
+        float *dst = out + (size_t(tok) * kNumQHeads + head) * kHeadDim;
+        dst[j] = o0;
+        dst[j + 64] = o1;
+    } else {
+        size_t idx = (size_t(tok) * kNumQHeads + head) * splits + seg;
+        if (j == 0) {
+            partial_m[idx] = m_max;
+            partial_l[idx] = l_sum;
+        }
+        float *po = partial_o + idx * kHeadDim;
+        po[j] = acc0;
+        po[j + 64] = acc1;
+    }
+}
+
+template <int HeadsPerBlock>
+__global__ void attention_fp16(const float *q, const __half *k_cache, const __half *v_cache,
+                               const float *qkvg_for_gate, float *out, float *partial_m,
+                               float *partial_l, float *partial_o, int pos_base, int m, int slots,
+                               bool local, int splits) {
+    int tok = blockIdx.y;
+    if (tok >= m)
+        return;
+    attention_fp16_impl<HeadsPerBlock>(q, k_cache, v_cache, qkvg_for_gate, out, partial_m,
+                                       partial_l, partial_o, pos_base + tok, tok, slots, local,
+                                       splits);
+}
+
+// Device-position M=1 decode variant for HIP Graph capture across steps.
+template <int HeadsPerBlock>
+__global__ void attention_fp16_devpos(const float *q, const __half *k_cache, const __half *v_cache,
+                                      const float *qkvg_for_gate, float *out, float *partial_m,
+                                      float *partial_l, float *partial_o, const int32_t *d_pos,
+                                      int slots, bool local, int splits) {
+    if (blockIdx.y != 0)
+        return;
+    attention_fp16_impl<HeadsPerBlock>(q, k_cache, v_cache, qkvg_for_gate, out, partial_m,
+                                       partial_l, partial_o, *d_pos, 0, slots, local, splits);
+}
+
+// Combine split-K partial softmax states (m, l, o) across `splits` segments and apply sigmoid(gate).
+// Grid: (32, M), Block: 64 threads.
+__global__ void attention_splitk_reduce(const float *partial_m, const float *partial_l,
+                                        const float *partial_o, const float *qkvg_for_gate,
+                                        float *out, int m, int splits) {
+    int head = blockIdx.x;
+    int tok = blockIdx.y;
+    int j = threadIdx.x;
+    if (tok >= m || head >= kNumQHeads || j >= 64)
+        return;
+
+    size_t base = (size_t(tok) * kNumQHeads + head) * splits;
+    float global_m = -INFINITY;
+    for (int s = 0; s < splits; ++s) {
+        if (partial_l[base + s] > 0.0f)
+            global_m = fmaxf(global_m, partial_m[base + s]);
+    }
+
+    float total_l = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int s = 0; s < splits; ++s) {
+        float ls = partial_l[base + s];
+        if (ls <= 0.0f)
+            continue;
+        float w = expf(partial_m[base + s] - global_m);
+        total_l += ls * w;
+        const float *po = partial_o + (base + s) * kHeadDim;
+        acc0 += po[j] * w;
+        acc1 += po[j + 64] * w;
+    }
+
+    float inv_l = (total_l > 0.0f) ? (1.0f / total_l) : 0.0f;
+    float o0 = acc0 * inv_l;
+    float o1 = acc1 * inv_l;
+    if (qkvg_for_gate) {
+        const float *gate = qkvg_for_gate + size_t(tok) * kQkvgCols + 4096 + 512 + head * kHeadDim;
+        o0 *= 1.0f / (1.0f + expf(-gate[j]));
+        o1 *= 1.0f / (1.0f + expf(-gate[j + 64]));
+    }
+    float *dst = out + (size_t(tok) * kNumQHeads + head) * kHeadDim;
+    dst[j] = o0;
+    dst[j + 64] = o1;
+}
+
+} // namespace muse
+
+#endif // __HIPCC__

@@ -101,7 +101,14 @@ def _pack_directory(entries):
     return b"".join(parts)
 
 
-def _pack_header(tensor_count, dir_length, data_offset, file_size, dir_sha256):
+def _pack_header(
+    tensor_count, dir_length, data_offset, file_size, dir_sha256, revision=REVISION
+):
+    rev_bytes = (
+        revision.encode("ascii") if isinstance(revision, str) else bytes(revision)
+    )
+    if len(rev_bytes) != 40:
+        raise ValueError("container revision must be a 40-byte ASCII hash")
     prefix = HEADER_STRUCT.pack(
         MAGIC,
         VERSION,
@@ -114,7 +121,7 @@ def _pack_header(tensor_count, dir_length, data_offset, file_size, dir_sha256):
         dir_length,
         data_offset,
         file_size,
-        REVISION_BYTES,
+        rev_bytes,
         dir_sha256,
         b"\x00" * 32,
     )[:-32]
@@ -149,7 +156,7 @@ def _write_zero_padding(stream, length):
         remaining -= n
 
 
-def write(path, specs, chunks):
+def write(path, specs, chunks, revision=REVISION):
     """Stream tensors described by ordered specs into path with full integrity metadata.
 
     specs maps tensor name -> (dtype in {'U8', 'F16', 'BF16'}, tuple shape).
@@ -236,6 +243,7 @@ def write(path, specs, chunks):
                 data_offset,
                 file_size,
                 hashlib.sha256(dir_bytes).digest(),
+                revision=revision,
             )
             stream.seek(0)
             stream.write(header_bytes)
@@ -308,8 +316,13 @@ def _parse_directory(dir_bytes, tensor_count, data_offset, file_size):
     return entries
 
 
-def open_container(path, specs):
+def open_container(path, specs, revision=REVISION):
     """Fully validate a .mi50 container and return name -> absolute int byte offset."""
+    rev_bytes = (
+        revision.encode("ascii") if isinstance(revision, str) else bytes(revision)
+    )
+    if len(rev_bytes) != 40:
+        raise ValueError("container revision must be a 40-byte ASCII hash")
     normalized = _normalize_specs(specs)
     expected = {
         name: (dtype, shape, nbytes) for name, _, dtype, _, shape, nbytes in normalized
@@ -333,7 +346,7 @@ def open_container(path, specs):
             dir_length,
             data_offset,
             file_size,
-            revision,
+            revision_hdr,
             dir_sha256,
             header_sha256,
         ) = HEADER_STRUCT.unpack(header_bytes)
@@ -348,7 +361,7 @@ def open_container(path, specs):
             raise ValueError("unsupported alignment")
         if reserved != 0:
             raise ValueError("non-zero reserved header field")
-        if revision != REVISION_BYTES:
+        if revision_hdr != rev_bytes:
             raise ValueError("unexpected revision")
         if hashlib.sha256(header_bytes[:-32]).digest() != header_sha256:
             raise ValueError("header checksum mismatch")
