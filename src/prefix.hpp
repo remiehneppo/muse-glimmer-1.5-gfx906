@@ -45,6 +45,12 @@ public:
         history.clear();
         logits = false;
     }
+    void rollback(size_t new_len) {
+        if (new_len > history.size())
+            throw std::invalid_argument("prefix rollback exceeds history size");
+        history.resize(new_len);
+        logits = false;
+    }
 
     // Return the number of reusable tokens. Only a complete prefix can be
     // extended: a shorter common prefix may have already fallen out of SWA.

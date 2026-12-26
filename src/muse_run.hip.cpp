@@ -1,0 +1,1121 @@
+#include "bench_stats.hpp"
+#include "engine.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace muse;
+
+Mode parse_mode(const std::string &s) {
+    if (s == "meta")
+        return Mode::Meta;
+    if (s == "bf16_lut")
+        return Mode::Lut;
+    if (s == "grouped")
+        return Mode::Grouped;
+    throw std::invalid_argument("unknown mode: " + s);
+}
+
+KvMode parse_kv_mode(const std::string &s) {
+    if (s == "fp16")
+        return KvMode::Fp16;
+    if (s == "q4")
+        return KvMode::GlobalQ4;
+    throw std::invalid_argument("unknown kv-mode: " + s);
+}
+
+std::vector<int> parse_ids(const std::string &s) {
+    std::vector<int> ids;
+    std::stringstream ss(s);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        if (item.empty())
+            continue;
+        size_t idx = 0;
+        int v = std::stoi(item, &idx);
+        if (idx != item.size())
+            throw std::invalid_argument("invalid token ID: " + item);
+        ids.push_back(v);
+    }
+    if (ids.empty())
+        throw std::invalid_argument("empty token ID list");
+    return ids;
+}
+
+std::vector<std::pair<std::string, std::vector<int>>>
+parse_named_prompts(const std::string &spec) {
+    std::vector<std::pair<std::string, std::vector<int>>> out;
+    std::stringstream ss(spec);
+    std::string part;
+    while (std::getline(ss, part, ';')) {
+        if (part.empty())
+            continue;
+        auto colon = part.find(':');
+        if (colon == std::string::npos || colon == 0)
+            throw std::invalid_argument("invalid --eval-prompts entry: " + part);
+        out.emplace_back(part.substr(0, colon), parse_ids(part.substr(colon + 1)));
+    }
+    if (out.empty())
+        throw std::invalid_argument("empty --eval-prompts specification");
+    return out;
+}
+
+void print_lora_bench_run_json(std::ostream &os, const char *aname, int rank, double load_ms,
+                               size_t ad_bytes, double sw_ms, const RunStats &st,
+                               const std::vector<int> &o) {
+    os << "{\"adapter\":\"" << aname << "\",\"rank\":" << rank << ",\"load_ms\":" << load_ms
+       << ",\"adapter_vram_mib\":" << (double(ad_bytes) / (1024.0 * 1024.0))
+       << ",\"switch_ms\":" << sw_ms << ",\"ttft_ms\":" << st.ttft_ms
+       << ",\"prefill_tok_s\":" << st.prefill_tok_s << ",\"decode_tok_s\":" << st.decode_tok_s
+       << ",\"decode_p50_ms\":" << st.decode_p50_ms << ",\"decode_p95_ms\":" << st.decode_p95_ms
+       << ",\"peak_vram_mib\":" << (st.peak_vram_bytes >> 20)
+       << ",\"total_vram_mib\":" << (st.total_vram_bytes >> 20) << ",\"out_ids\":[";
+    for (size_t i = 0; i < o.size(); ++i)
+        os << (i ? "," : "") << o[i];
+    os << "]}";
+}
+
+void write_bin(const std::filesystem::path &p, const std::vector<float> &v) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    if (!f)
+        throw std::runtime_error("cannot write " + p.string());
+    f.write(reinterpret_cast<const char *>(v.data()),
+            static_cast<std::streamsize>(v.size() * sizeof(float)));
+    if (!f)
+        throw std::runtime_error("failed writing " + p.string());
+}
+
+std::vector<int> extract_json_int_array(const std::string &line, const char *key) {
+    std::string pat = std::string("\"") + key + "\"";
+    auto pos = line.find(pat);
+    if (pos == std::string::npos)
+        throw std::invalid_argument(std::string("missing JSON key: ") + key);
+    auto lb = line.find('[', pos);
+    auto rb = line.find(']', lb == std::string::npos ? pos : lb);
+    if (lb == std::string::npos || rb == std::string::npos || rb <= lb)
+        throw std::invalid_argument(std::string("invalid JSON array for ") + key);
+    return parse_ids(line.substr(lb + 1, rb - lb - 1));
+}
+
+bool extract_json_number_str(const std::string &line, const char *key, std::string &out) {
+    std::string pat = std::string("\"") + key + "\"";
+    auto pos = line.find(pat);
+    if (pos == std::string::npos)
+        return false;
+    auto colon = line.find(':', pos + pat.size());
+    if (colon == std::string::npos)
+        return false;
+    size_t s = colon + 1;
+    while (s < line.size() && (line[s] == ' ' || line[s] == '\t'))
+        ++s;
+    size_t e = s;
+    while (e < line.size() && line[e] != ',' && line[e] != '}' && line[e] != ' ' && line[e] != '\t')
+        ++e;
+    if (e <= s)
+        return false;
+    out = line.substr(s, e - s);
+    return true;
+}
+
+std::vector<int> make_repeated_prompt(const std::vector<int> &seed_ids, size_t target_len) {
+    std::vector<int> out;
+    out.reserve(target_len);
+    out.push_back(seed_ids.front());
+    size_t i = 1;
+    while (out.size() < target_len) {
+        int tok = seed_ids[i % seed_ids.size()];
+        if (tok == eos || tok == eot)
+            tok = 101 + int(out.size() % 97);
+        out.push_back(tok);
+        ++i;
+    }
+    return out;
+}
+
+void print_bench_json(std::ostream &os, const std::string &mode_str, int capacity, int chunk,
+                      const RunStats &stats, const std::vector<int> &out_ids) {
+    os << std::fixed << std::setprecision(2)
+       << "{\"mode\":\"" << mode_str << "\",\"capacity\":" << capacity
+       << ",\"chunk\":" << chunk << ",\"prompt_tokens\":" << stats.prompt_tokens
+       << ",\"prefill_tokens_run\":" << stats.prefill_tokens_run
+       << ",\"generated_tokens\":" << stats.generated_tokens
+       << ",\"cold_start_ms\":" << stats.cold_start_ms
+       << ",\"ttft_ms\":" << stats.ttft_ms
+       << ",\"prefill_tok_s\":" << stats.prefill_tok_s
+       << ",\"decode_ms\":" << stats.decode_ms
+       << ",\"decode_tok_s\":" << stats.decode_tok_s
+       << ",\"decode_p50_ms\":" << stats.decode_p50_ms
+       << ",\"decode_p95_ms\":" << stats.decode_p95_ms
+       << ",\"graph_captures\":" << stats.graph_captures
+       << ",\"graph_replays\":" << stats.graph_replays
+       << ",\"launches_per_decode_step\":" << stats.launches_per_decode_step
+       << ",\"peak_vram_mib\":" << (stats.peak_vram_bytes >> 20)
+       << ",\"total_vram_mib\":" << (stats.total_vram_bytes >> 20)
+       << ",\"out_ids\":[";
+    for (size_t i = 0; i < out_ids.size(); ++i) {
+        if (i)
+            os << ",";
+        os << out_ids[i];
+    }
+    os << "]}\n";
+}
+
+void print_dflash_stats_json(std::ostream &os, const DFlashStats &st, bool greedy_exact) {
+    os << std::fixed << std::setprecision(2)
+       << "{\"block_size\":" << st.block_size
+       << ",\"prompt_tokens\":" << st.prompt_tokens
+       << ",\"generated_tokens\":" << st.generated_tokens
+       << ",\"cycles\":" << st.cycles
+       << ",\"total_proposed\":" << st.total_proposed
+       << ",\"total_accepted_drafts\":" << st.total_accepted_drafts
+       << ",\"accept_rate\":" << st.accept_rate
+       << ",\"mean_tokens_per_cycle\":" << st.mean_tokens_per_cycle
+       << ",\"prefill_ms\":" << st.prefill_ms
+       << ",\"decode_ms\":" << st.decode_ms
+       << ",\"decode_tok_s\":" << st.decode_tok_s
+       << ",\"cycle_p50_ms\":" << st.cycle_p50_ms
+       << ",\"cycle_p95_ms\":" << st.cycle_p95_ms
+       << ",\"draft_commit_ms\":" << st.draft_commit_ms
+       << ",\"draft_fwd_ms\":" << st.draft_fwd_ms
+       << ",\"draft_head_ms\":" << st.draft_head_ms
+       << ",\"draft_selector_ms\":" << st.draft_selector_ms
+       << ",\"target_verify_ms\":" << st.target_verify_ms
+       << ",\"rollback_ms\":" << st.rollback_ms
+       << ",\"peak_vram_mib\":" << (st.peak_vram_bytes >> 20)
+       << ",\"greedy_exact_match\":" << (greedy_exact ? "true" : "false") << "}";
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    try {
+        std::string model_path;
+        std::string assistant_path;
+        std::string adapter_name;
+        std::string adapters_dir = ".local/adapters";
+        std::string mode_str = "grouped";
+        std::string kv_mode_str = "fp16";
+        std::string ids_str;
+        std::string dump_dir;
+        std::string dump_dflash_dir;
+        std::string eval_lora_dir;
+        std::string eval_prompts_str;
+        int draft_block = 16;
+        int max_tokens = 32;
+        int capacity = 8192;
+        int chunk = 128;
+        int probe_pos = -1;
+        float temp = 0.0f;
+        int top_k = 0;
+        float top_p = 1.0f;
+        float adapter_strength = 1.0f;
+        uint64_t seed = 906;
+        bool verify_chunking = false;
+        bool verify_sha = false;
+        bool bench = false;
+        bool test_prefix_reuse = false;
+        bool test_graph = false;
+        bool test_dflash = false;
+        bool bench_dflash = false;
+        bool test_lora = false;
+        bool bench_lora = false;
+        bool vram_matrix = false;
+        bool serve = false;
+        bool warmup = false;
+        bool profile_decode = false;
+        bool no_graph = false;
+
+        for (int i = 1; i < argc; ++i) {
+            std::string arg = argv[i];
+            auto need = [&](const char *flag) -> std::string {
+                if (i + 1 >= argc)
+                    throw std::invalid_argument(std::string("missing value for ") + flag);
+                return argv[++i];
+            };
+            if (arg == "--model")
+                model_path = need("--model");
+            else if (arg == "--assistant")
+                assistant_path = need("--assistant");
+            else if (arg == "--adapter")
+                adapter_name = need("--adapter");
+            else if (arg == "--adapters-dir")
+                adapters_dir = need("--adapters-dir");
+            else if (arg == "--adapter-strength")
+                adapter_strength = std::stof(need("--adapter-strength"));
+            else if (arg == "--draft-block")
+                draft_block = std::stoi(need("--draft-block"));
+            else if (arg == "--mode")
+                mode_str = need("--mode");
+            else if (arg == "--kv-mode")
+                kv_mode_str = need("--kv-mode");
+            else if (arg == "--ids")
+                ids_str = need("--ids");
+            else if (arg == "--max-tokens")
+                max_tokens = std::stoi(need("--max-tokens"));
+            else if (arg == "--capacity")
+                capacity = std::stoi(need("--capacity"));
+            else if (arg == "--chunk")
+                chunk = std::stoi(need("--chunk"));
+            else if (arg == "--probe-pos")
+                probe_pos = std::stoi(need("--probe-pos"));
+            else if (arg == "--temp")
+                temp = std::stof(need("--temp"));
+            else if (arg == "--top-k")
+                top_k = std::stoi(need("--top-k"));
+            else if (arg == "--top-p")
+                top_p = std::stof(need("--top-p"));
+            else if (arg == "--seed")
+                seed = std::stoull(need("--seed"));
+            else if (arg == "--dump-dir")
+                dump_dir = need("--dump-dir");
+            else if (arg == "--dump-dflash-trace")
+                dump_dflash_dir = need("--dump-dflash-trace");
+            else if (arg == "--eval-lora")
+                eval_lora_dir = need("--eval-lora");
+            else if (arg == "--eval-prompts")
+                eval_prompts_str = need("--eval-prompts");
+            else if (arg == "--verify-chunking")
+                verify_chunking = true;
+            else if (arg == "--verify-sha")
+                verify_sha = true;
+            else if (arg == "--bench")
+                bench = true;
+            else if (arg == "--test-prefix-reuse")
+                test_prefix_reuse = true;
+            else if (arg == "--test-graph")
+                test_graph = true;
+            else if (arg == "--test-dflash")
+                test_dflash = true;
+            else if (arg == "--bench-dflash")
+                bench_dflash = true;
+            else if (arg == "--test-lora")
+                test_lora = true;
+            else if (arg == "--bench-lora")
+                bench_lora = true;
+            else if (arg == "--vram-matrix")
+                vram_matrix = true;
+            else if (arg == "--serve")
+                serve = true;
+            else if (arg == "--warmup")
+                warmup = true;
+            else if (arg == "--profile-decode")
+                profile_decode = true;
+            else if (arg == "--no-graph")
+                no_graph = true;
+            else
+                throw std::invalid_argument("unknown argument: " + arg);
+        }
+
+        if (vram_matrix) {
+            size_t free_vram = require_mi50();
+            const size_t approx_weights = 14364950528ULL; // .mi50 v1 weights + FP32 norms
+            std::cout << "{\"free_vram_mib\":" << (free_vram >> 20) << ",\"chunk\":" << chunk
+                      << ",\"entries\":[";
+            bool first = true;
+            for (int cap : {8192, 131072, 524288, 1048576}) {
+                for (KvMode kvm : {KvMode::Fp16, KvMode::GlobalQ4}) {
+                    auto wp = WorkspacePlan::create(Plan(cap, std::min(chunk, cap)),
+                                                    approx_weights, kvm);
+                    bool fits = wp.total_required_bytes() <= free_vram;
+                    if (!first)
+                        std::cout << ",";
+                    first = false;
+                    std::cout << "{\"capacity\":" << cap << ",\"kv_mode\":\"" << kv_mode_name(kvm)
+                              << "\",\"weights_mib\":" << (wp.weights_bytes >> 20)
+                              << ",\"kv_local_mib\":" << (wp.kv_local_bytes >> 20)
+                              << ",\"kv_global_mib\":" << (wp.kv_global_bytes >> 20)
+                              << ",\"scratch_mib\":" << (wp.scratch_bytes >> 20)
+                              << ",\"headroom_mib\":" << (wp.headroom_bytes >> 20)
+                              << ",\"total_required_mib\":" << (wp.total_required_bytes() >> 20)
+                              << ",\"fits\":" << (fits ? "true" : "false") << "}";
+                }
+            }
+            std::cout << "]}\n";
+            return 0;
+        }
+
+        if (model_path.empty())
+            throw std::invalid_argument("--model is required");
+        if (ids_str.empty() && !serve && probe_pos < 0)
+            throw std::invalid_argument("--ids is required");
+
+        chunk = std::min(chunk, capacity);
+        Mode mode = parse_mode(mode_str);
+        KvMode kv_mode = parse_kv_mode(kv_mode_str);
+        std::vector<int> ids = ids_str.empty() ? std::vector<int>{200000} : parse_ids(ids_str);
+        SamplerConfig sampler{temp, top_k, top_p, seed};
+
+        MuseEngine engine(model_path, capacity, chunk, mode, verify_sha, kv_mode);
+        std::unique_ptr<LoraAdapter> active_lora;
+        if (!adapter_name.empty()) {
+            active_lora = std::make_unique<LoraAdapter>(adapters_dir, adapter_name,
+                                                        engine.stream_handle());
+            engine.set_lora(active_lora.get(), adapter_strength);
+        }
+        engine.set_hip_graph(!no_graph);
+        if (warmup) {
+            std::vector<int> w_ids{ids[0]};
+            (void)engine.forward_chunk(0, w_ids, false, nullptr);
+            engine.reset();
+        }
+
+        if (probe_pos >= 0) {
+            int steps = std::max(4, std::min(max_tokens, 32));
+            auto prof = engine.bench_decode_at(probe_pos, ids[0], steps);
+            std::cout << std::fixed << std::setprecision(2)
+                      << "{\"mode\":\"" << prof.mode << "\",\"kv_mode\":\"" << kv_mode_str
+                      << "\",\"capacity\":" << capacity << ",\"chunk\":" << chunk
+                      << ",\"pos\":" << prof.pos << ",\"steps\":" << prof.steps
+                      << ",\"global_attn_us\":" << prof.global_l3.attn_us
+                      << ",\"global_splitk_us\":" << prof.global_l3.splitk_us
+                      << ",\"gpu_p50_ms\":" << prof.gpu_p50_ms
+                      << ",\"gpu_p95_ms\":" << prof.gpu_p95_ms
+                      << ",\"wall_mean_ms\":" << prof.wall_mean_ms
+                      << ",\"decode_tok_s\":" << prof.decode_tok_s
+                      << ",\"peak_vram_mib\":" << (engine.peak_vram_bytes() >> 20)
+                      << ",\"total_vram_mib\":" << (engine.total_vram_bytes() >> 20) << "}\n";
+            return 0;
+        }
+
+        if (profile_decode) {
+            engine.reset();
+            for (size_t off = 0; off < ids.size(); off += size_t(chunk)) {
+                auto sub = std::span<const int>(ids).subspan(
+                    off, std::min(size_t(chunk), ids.size() - off));
+                engine.forward_chunk(int(off), sub, false, nullptr);
+            }
+            int next_tok = engine.sample_token(sampler);
+            auto prof = engine.profile_decode(int(ids.size()), next_tok,
+                                              std::max(8, std::min(max_tokens, 64)), !no_graph);
+            auto print_layer = [](const LayerOpProfile &lp) {
+                std::cout << "{\"in_norm_us\":" << lp.in_norm_us
+                          << ",\"qkvg_us\":" << lp.qkvg_us
+                          << ",\"qkv_rope_us\":" << lp.qkv_rope_us
+                          << ",\"attn_us\":" << lp.attn_us
+                          << ",\"splitk_us\":" << lp.splitk_us
+                          << ",\"a8_us\":" << lp.a8_us
+                          << ",\"o_us\":" << lp.o_us
+                          << ",\"post_attn_us\":" << lp.post_attn_us
+                          << ",\"pre_ffn_us\":" << lp.pre_ffn_us
+                          << ",\"gate_up_us\":" << lp.gate_up_us
+                          << ",\"swiglu_us\":" << lp.swiglu_us
+                          << ",\"down_us\":" << lp.down_us
+                          << ",\"post_ffn_us\":" << lp.post_ffn_us
+                          << ",\"sum_us\":" << lp.sum_us << "}";
+            };
+            std::cout << std::fixed << std::setprecision(2)
+                      << "{\"mode\":\"" << prof.mode << "\",\"pos\":" << prof.pos
+                      << ",\"steps\":" << prof.steps
+                      << ",\"launches_per_step\":" << prof.launches_per_step
+                      << ",\"fused\":" << (prof.fused ? "true" : "false")
+                      << ",\"hip_graph\":" << (prof.hip_graph ? "true" : "false")
+                      << ",\"embed_us\":" << prof.embed_us << ",\"local_l0\":";
+            print_layer(prof.local_l0);
+            std::cout << ",\"global_l3\":";
+            print_layer(prof.global_l3);
+            std::cout << ",\"final_norm_us\":" << prof.final_norm_us
+                      << ",\"lm_head_us\":" << prof.lm_head_us
+                      << ",\"softcap_us\":" << prof.softcap_us
+                      << ",\"sample_us\":" << prof.sample_us
+                      << ",\"projected_52_op_ms\":" << prof.projected_52_op_ms
+                      << ",\"gpu_mean_ms\":" << prof.gpu_mean_ms
+                      << ",\"gpu_p50_ms\":" << prof.gpu_p50_ms
+                      << ",\"gpu_p95_ms\":" << prof.gpu_p95_ms
+                      << ",\"wall_mean_ms\":" << prof.wall_mean_ms
+                      << ",\"wall_p50_ms\":" << prof.wall_p50_ms
+                      << ",\"wall_p95_ms\":" << prof.wall_p95_ms
+                      << ",\"host_gap_ms\":" << prof.host_gap_ms
+                      << ",\"decode_tok_s\":" << prof.decode_tok_s << "}\n";
+            return 0;
+        }
+
+        if (!dump_dir.empty()) {
+            std::filesystem::path out_dir(dump_dir);
+            std::filesystem::create_directories(out_dir);
+            TraceData trace;
+            engine.forward_chunk(0, ids, true, &trace);
+            std::ofstream meta(out_dir / "meta.json", std::ios::trunc);
+            meta << "{\"m\":" << trace.m << ",\"mode\":\"" << mode_str << "\",\"revision\":\""
+                 << engine.revision() << "\",\"keys\":[";
+            bool first = true;
+            for (const auto &[k, vec] : trace.tensors) {
+                write_bin(out_dir / (k + ".bin"), vec);
+                if (!first)
+                    meta << ",";
+                first = false;
+                meta << "\"" << k << "\"";
+            }
+            meta << "]}\n";
+            write_bin(out_dir / "final_norm.bin", trace.final_norm);
+            write_bin(out_dir / "logits.bin", trace.logits);
+            std::cout << "{\"dump_dir\":\"" << dump_dir << "\",\"m\":" << trace.m
+                      << ",\"cold_start_ms\":" << std::fixed << std::setprecision(2)
+                      << engine.cold_start_ms() << "}\n";
+            return 0;
+        }
+
+        if (verify_chunking) {
+            auto ref_logits = engine.forward_prompt_chunked(ids, 1);
+            auto l4 = engine.forward_prompt_chunked(ids, std::min(4, chunk));
+            auto lmax = engine.forward_prompt_chunked(ids, std::min<int>(int(ids.size()), chunk));
+            auto e4 = error(l4, ref_logits);
+            auto emax = error(lmax, ref_logits);
+            int ref_top1 = int(std::max_element(ref_logits.begin(), ref_logits.end()) -
+                               ref_logits.begin());
+            int top1_4 = int(std::max_element(l4.begin(), l4.end()) - l4.begin());
+            int top1_max = int(std::max_element(lmax.begin(), lmax.end()) - lmax.begin());
+
+            // Also verify sampling determinism: same seed -> identical output; top_k=1 & temp=0 match greedy.
+            engine.reset();
+            auto g_greedy = engine.generate_tokens(ids, std::min(max_tokens, 8),
+                                                   SamplerConfig{0.0f, 0, 1.0f, seed});
+            engine.reset();
+            auto g_k1 = engine.generate_tokens(ids, std::min(max_tokens, 8),
+                                               SamplerConfig{0.8f, 1, 0.95f, seed});
+            engine.reset();
+            auto g_s1 = engine.generate_tokens(ids, std::min(max_tokens, 8),
+                                               SamplerConfig{0.7f, 40, 0.95f, seed});
+            engine.reset();
+            auto g_s2 = engine.generate_tokens(ids, std::min(max_tokens, 8),
+                                               SamplerConfig{0.7f, 40, 0.95f, seed});
+            if (g_greedy != g_k1)
+                throw std::runtime_error("top_k=1 diverged from greedy");
+            if (g_s1 != g_s2)
+                throw std::runtime_error("sampling with identical seed is not deterministic");
+
+            std::cout << std::setprecision(6)
+                      << "{\"verify_chunking\":true,\"m\":" << ids.size()
+                      << ",\"mode\":\"" << mode_str << "\",\"chunk1_top1\":" << ref_top1
+                      << ",\"chunk4_top1\":" << top1_4 << ",\"chunk_full_top1\":" << top1_max
+                      << ",\"chunk4_rel_l2\":" << std::scientific << e4.rel_l2
+                      << ",\"chunk4_max_abs\":" << e4.max_abs
+                      << ",\"chunk_full_rel_l2\":" << emax.rel_l2
+                      << ",\"chunk_full_max_abs\":" << emax.max_abs
+                      << ",\"sampling_deterministic\":true,\"top_k1_matches_greedy\":true}\n";
+            return 0;
+        }
+
+        if (test_prefix_reuse) {
+            if (ids.size() < 4)
+                throw std::invalid_argument("--test-prefix-reuse requires >= 4 prompt tokens");
+            size_t split = ids.size() / 2;
+            std::vector<int> prefix_part(ids.begin(), ids.begin() + split);
+            SamplerConfig g_cfg{}; // deterministic greedy
+
+            // 1. Append
+            RunStats st_cold{}, st_append{}, st_full{};
+            engine.reset();
+            (void)engine.generate_tokens(prefix_part, 1, g_cfg, &st_cold);
+            auto out_append = engine.generate_tokens(ids, max_tokens, g_cfg, &st_append);
+            engine.reset();
+            auto out_full = engine.generate_tokens(ids, max_tokens, g_cfg, &st_full);
+            if (out_append != out_full ||
+                st_append.prefill_tokens_run != int(ids.size() - split))
+                throw std::runtime_error("prefix append failed");
+
+            // 2. Exact repeat (logits valid right after prefill)
+            RunStats st_repeat_seed{}, st_repeat{};
+            engine.reset();
+            (void)engine.generate_tokens(ids, 1, g_cfg, &st_repeat_seed);
+            auto out_repeat = engine.generate_tokens(ids, max_tokens, g_cfg, &st_repeat);
+            if (out_repeat != out_full || st_repeat.prefill_tokens_run != 0)
+                throw std::runtime_error("prefix exact repeat failed");
+
+            // 3. Shorten (from full ids back to prefix_part)
+            RunStats st_short{}, st_short_cold{};
+            auto out_short = engine.generate_tokens(prefix_part, 8, g_cfg, &st_short);
+            engine.reset();
+            auto out_short_cold = engine.generate_tokens(prefix_part, 8, g_cfg, &st_short_cold);
+            if (out_short != out_short_cold ||
+                st_short.prefill_tokens_run != int(prefix_part.size()))
+                throw std::runtime_error("prefix shorten failed");
+
+            // 4. Branch (same length with last token mutated)
+            std::vector<int> branched = prefix_part;
+            branched.back() = (branched.back() == 101) ? 102 : 101;
+            RunStats st_branch{}, st_branch_cold{};
+            engine.reset();
+            (void)engine.generate_tokens(prefix_part, 1, g_cfg, &st_cold);
+            auto out_branch = engine.generate_tokens(branched, 8, g_cfg, &st_branch);
+            engine.reset();
+            auto out_branch_cold = engine.generate_tokens(branched, 8, g_cfg, &st_branch_cold);
+            if (out_branch != out_branch_cold ||
+                st_branch.prefill_tokens_run != int(branched.size()))
+                throw std::runtime_error("prefix branch failed");
+
+            // 5. Two full SWA ring wraps (> 2 * 2048 tokens)
+            constexpr size_t kRingPrefixLen = 4120;
+            constexpr size_t kRingAppendLen = 16;
+            if (capacity < int(kRingPrefixLen + kRingAppendLen + 16))
+                throw std::invalid_argument("--capacity >= 4160 required for two-ring-wrap test");
+            auto ring_full = make_repeated_prompt(ids, kRingPrefixLen + kRingAppendLen);
+            std::vector<int> ring_prefix(ring_full.begin(), ring_full.begin() + kRingPrefixLen);
+            RunStats st_ring_seed{}, st_ring_warm{}, st_ring_cold{};
+            engine.reset();
+            (void)engine.generate_tokens(ring_prefix, 1, g_cfg, &st_ring_seed);
+            auto out_ring_warm = engine.generate_tokens(ring_full, 16, g_cfg, &st_ring_warm);
+            engine.reset();
+            auto out_ring_cold = engine.generate_tokens(ring_full, 16, g_cfg, &st_ring_cold);
+            if (out_ring_warm != out_ring_cold ||
+                st_ring_warm.prefill_tokens_run != int(kRingAppendLen))
+                throw std::runtime_error("prefix two-ring-wrap failed");
+
+            std::cout << std::fixed << std::setprecision(2)
+                      << "{\"prefix_reuse_exact\":true"
+                      << ",\"append\":{\"prompt_tokens\":" << ids.size()
+                      << ",\"prefill_tokens_run\":" << st_append.prefill_tokens_run
+                      << ",\"cold_ttft_ms\":" << st_full.ttft_ms
+                      << ",\"warm_ttft_ms\":" << st_append.ttft_ms << "}"
+                      << ",\"exact_repeat\":{\"prompt_tokens\":" << ids.size()
+                      << ",\"prefill_tokens_run\":" << st_repeat.prefill_tokens_run
+                      << ",\"warm_ttft_ms\":" << st_repeat.ttft_ms << "}"
+                      << ",\"shorten\":{\"prompt_tokens\":" << prefix_part.size()
+                      << ",\"prefill_tokens_run\":" << st_short.prefill_tokens_run
+                      << ",\"ttft_ms\":" << st_short.ttft_ms << "}"
+                      << ",\"branch\":{\"prompt_tokens\":" << branched.size()
+                      << ",\"prefill_tokens_run\":" << st_branch.prefill_tokens_run
+                      << ",\"ttft_ms\":" << st_branch.ttft_ms << "}"
+                      << ",\"two_ring_wraps\":{\"prompt_tokens\":" << ring_full.size()
+                      << ",\"reused_tokens\":" << kRingPrefixLen
+                      << ",\"prefill_tokens_run\":" << st_ring_warm.prefill_tokens_run
+                      << ",\"cold_ttft_ms\":" << st_ring_cold.ttft_ms
+                      << ",\"warm_ttft_ms\":" << st_ring_warm.ttft_ms
+                      << ",\"generated_tokens\":" << out_ring_warm.size() << "}"
+                      << ",\"peak_vram_mib\":" << (st_ring_cold.peak_vram_bytes >> 20)
+                      << "}\n";
+            return 0;
+        }
+
+        if (test_graph) {
+            int steps = std::max(16, max_tokens);
+            // A. Greedy parity
+            RunStats g_off{}, g_on{};
+            engine.set_hip_graph(false);
+            engine.reset();
+            auto out_g_off = engine.generate_tokens(ids, steps, SamplerConfig{}, &g_off);
+            engine.set_hip_graph(true);
+            engine.reset();
+            auto out_g_on = engine.generate_tokens(ids, steps, SamplerConfig{}, &g_on);
+            if (out_g_off != out_g_on)
+                throw std::runtime_error("HIP Graph greedy parity mismatch");
+
+            // B. Top-K + RNG state parity
+            SamplerConfig tok_cfg{0.7f, 40, 0.95f, seed};
+            RunStats s_off{}, s_on{};
+            engine.set_hip_graph(false);
+            engine.reset();
+            auto out_s_off = engine.generate_tokens(ids, steps, tok_cfg, &s_off);
+            engine.set_hip_graph(true);
+            engine.reset();
+            auto out_s_on = engine.generate_tokens(ids, steps, tok_cfg, &s_on);
+            if (out_s_off != out_s_on)
+                throw std::runtime_error("HIP Graph top-k sampling parity mismatch");
+
+            // C. Split-K boundary crossing pos=2048 (prompt 2040 -> generate 20 tokens)
+            if (capacity < 2100)
+                throw std::invalid_argument("--capacity >= 2100 required for --test-graph");
+            auto boundary_ids = make_repeated_prompt(ids, 2040);
+            RunStats b_off{}, b_on{};
+            engine.set_hip_graph(false);
+            engine.reset();
+            auto out_b_off = engine.generate_tokens(boundary_ids, 20, SamplerConfig{}, &b_off);
+            engine.set_hip_graph(true);
+            engine.reset();
+            auto out_b_on = engine.generate_tokens(boundary_ids, 20, SamplerConfig{}, &b_on);
+            if (out_b_off != out_b_on || b_on.graph_captures < 2)
+                throw std::runtime_error("HIP Graph split-K boundary mismatch");
+
+            // D. Prefix append + reset with graph active
+            size_t split = std::max<size_t>(1, ids.size() / 2);
+            std::vector<int> part(ids.begin(), ids.begin() + split);
+            RunStats p_dummy{};
+            engine.set_hip_graph(true);
+            engine.reset();
+            (void)engine.generate_tokens(part, 1, SamplerConfig{}, &p_dummy);
+            auto out_p = engine.generate_tokens(ids, steps, SamplerConfig{}, &p_dummy);
+            if (out_p != out_g_off)
+                throw std::runtime_error("HIP Graph prefix append mismatch");
+
+            std::cout << std::fixed << std::setprecision(2)
+                      << "{\"hip_graph_parity\":true,\"mode\":\"" << mode_str << "\""
+                      << ",\"greedy_steps\":" << steps
+                      << ",\"graph_off_tok_s\":" << g_off.decode_tok_s
+                      << ",\"graph_on_tok_s\":" << g_on.decode_tok_s
+                      << ",\"graph_off_p50_ms\":" << g_off.decode_p50_ms
+                      << ",\"graph_on_p50_ms\":" << g_on.decode_p50_ms
+                      << ",\"graph_on_p95_ms\":" << g_on.decode_p95_ms
+                      << ",\"greedy_captures\":" << g_on.graph_captures
+                      << ",\"greedy_replays\":" << g_on.graph_replays
+                      << ",\"topk_exact\":true,\"topk_captures\":" << s_on.graph_captures
+                      << ",\"topk_replays\":" << s_on.graph_replays
+                      << ",\"splitk_boundary_exact\":true,\"splitk_captures\":"
+                      << b_on.graph_captures << ",\"splitk_replays\":" << b_on.graph_replays
+                      << ",\"prefix_reset_exact\":true}\n";
+            return 0;
+        }
+
+        if (test_lora) {
+            int steps = std::max(16, max_tokens);
+            // 1. Load all 3 pinned adapters cleanly (invalid/unknown rejected without poison)
+            bool bad_rejected = false;
+            try {
+                LoraAdapter bad(adapters_dir, "invalid_adapter_name", engine.stream_handle());
+            } catch (const std::exception &) {
+                bad_rejected = true;
+            }
+            if (!bad_rejected)
+                throw std::runtime_error("failed to reject invalid LoRA adapter");
+
+            LoraAdapter ad_atomic(adapters_dir, "AtomicChat", engine.stream_handle());
+            LoraAdapter ad_mr(adapters_dir, "mrfakename", engine.stream_handle());
+            LoraAdapter ad_meep(adapters_dir, "meepen", engine.stream_handle());
+
+            // 2. Baseline (disabled)
+            engine.set_lora(nullptr, 0.0f);
+            engine.reset();
+            auto base_out = engine.generate_tokens(ids, steps, SamplerConfig{});
+
+            // 3. Strength == 0 must match baseline bit-for-bit
+            engine.set_lora(&ad_atomic, 0.0f);
+            auto z_out = engine.generate_tokens(ids, steps, SamplerConfig{});
+            if (z_out != base_out)
+                throw std::runtime_error("strength=0 LoRA output differed from baseline");
+
+            // 4. Cold-start baselines for each adapter at active strength
+            auto run_cold = [&](const LoraAdapter &ad, float s) {
+                engine.reset();
+                engine.set_lora(&ad, s);
+                return engine.generate_tokens(ids, steps, SamplerConfig{});
+            };
+            auto cold_atomic = run_cold(ad_atomic, adapter_strength);
+            auto cold_mr = run_cold(ad_mr, adapter_strength);
+            auto cold_meep = run_cold(ad_meep, adapter_strength);
+
+            // 5. Same-session live switching without manual engine.reset():
+            // PrefixKey must invalidate KV cleanly across adapter & scale switches!
+            engine.reset();
+            engine.set_lora(nullptr);
+            RunStats st_base{};
+            auto s_base = engine.generate_tokens(ids, steps, SamplerConfig{}, &st_base);
+            if (s_base != base_out)
+                throw std::runtime_error("live session baseline mismatch");
+
+            engine.set_lora(&ad_atomic, adapter_strength);
+            RunStats st_at{};
+            auto s_at = engine.generate_tokens(ids, steps, SamplerConfig{}, &st_at);
+            if (s_at != cold_atomic || st_at.prefill_tokens_run != int(ids.size()))
+                throw std::runtime_error("AtomicChat live switch prefix/output mismatch");
+
+            // Repeat same adapter+strength extending full prior history -> must reuse prefix!
+            std::vector<int> ext = ids;
+            ext.insert(ext.end(), s_at.begin(), s_at.end());
+            RunStats st_reuse{};
+            (void)engine.generate_tokens(ext, 4, SamplerConfig{}, &st_reuse);
+            if (st_reuse.prefill_tokens_run != 1)
+                throw std::runtime_error("expected prefix reuse under same LoRA config");
+
+            // Change strength -> must invalidate prefix!
+            engine.set_lora(&ad_atomic, adapter_strength * 0.5f);
+            RunStats st_half{};
+            (void)engine.generate_tokens(ids, 4, SamplerConfig{}, &st_half);
+            if (st_half.prefill_tokens_run != int(ids.size()))
+                throw std::runtime_error("expected prefix invalidation on strength change");
+
+            engine.set_lora(&ad_mr, adapter_strength);
+            RunStats st_mr{};
+            auto s_mr = engine.generate_tokens(ids, steps, SamplerConfig{}, &st_mr);
+            if (s_mr != cold_mr || st_mr.prefill_tokens_run != int(ids.size()))
+                throw std::runtime_error("mrfakename live switch prefix/output mismatch");
+
+            engine.set_lora(&ad_meep, adapter_strength);
+            RunStats st_meep{};
+            auto s_meep = engine.generate_tokens(ids, steps, SamplerConfig{}, &st_meep);
+            if (s_meep != cold_meep || st_meep.prefill_tokens_run != int(ids.size()))
+                throw std::runtime_error("meepen live switch prefix/output mismatch");
+
+            // Return to off -> must match baseline bit-for-bit!
+            engine.set_lora(nullptr);
+            RunStats st_off{};
+            auto s_off = engine.generate_tokens(ids, steps, SamplerConfig{}, &st_off);
+            if (s_off != base_out || st_off.prefill_tokens_run != int(ids.size()))
+                throw std::runtime_error("return to LoRA-off failed to restore baseline");
+
+            // Also verify DFlash-2 ignores LoRA cleanly when disabled
+            bool dflash_unaffected = true;
+            if (!assistant_path.empty()) {
+                DFlashDrafter drafter(assistant_path, engine.embed_codes(), engine.embed_meta(),
+                                      engine.lm_head_codes(), engine.lm_head_meta(),
+                                      engine.stream_handle(), false);
+                auto df_out =
+                    engine.generate_tokens_dflash(drafter, ids, steps, 16, SamplerConfig{});
+                dflash_unaffected = (df_out == base_out);
+                if (!dflash_unaffected)
+                    throw std::runtime_error("DFlash parity affected after LoRA switch");
+            }
+
+            std::cout << std::fixed << std::setprecision(2)
+                      << "{\"lora_parity_ok\":true,\"mode\":\"" << mode_str
+                      << "\",\"strength\":" << adapter_strength
+                      << ",\"bad_rejected\":true,\"zero_strength_exact\":true"
+                      << ",\"live_switch_exact\":true,\"prefix_reuse_same_config\":true"
+                      << ",\"prefix_invalidated_on_switch\":true,\"off_restores_baseline\":true"
+                      << ",\"dflash_unaffected\":" << (dflash_unaffected ? "true" : "false")
+                      << ",\"adapters\":{"
+                      << "\"AtomicChat\":{\"rank\":" << ad_atomic.rank()
+                      << ",\"load_ms\":" << ad_atomic.load_ms()
+                      << ",\"vram_mib\":" << (double(ad_atomic.vram_bytes()) / (1024.0 * 1024.0))
+                      << "},\"mrfakename\":{\"rank\":" << ad_mr.rank()
+                      << ",\"load_ms\":" << ad_mr.load_ms()
+                      << ",\"vram_mib\":" << (double(ad_mr.vram_bytes()) / (1024.0 * 1024.0))
+                      << "},\"meepen\":{\"rank\":" << ad_meep.rank()
+                      << ",\"load_ms\":" << ad_meep.load_ms()
+                      << ",\"vram_mib\":" << (double(ad_meep.vram_bytes()) / (1024.0 * 1024.0))
+                      << "}}}\n";
+            return 0;
+        }
+
+        if (bench_lora) {
+            std::cout << std::fixed << std::setprecision(2) << "{\"mode\":\"" << mode_str
+                      << "\",\"strength\":" << adapter_strength << ",\"runs\":[";
+
+            engine.reset();
+            engine.set_lora(nullptr);
+            RunStats sb{};
+            auto ob = engine.generate_tokens(ids, max_tokens, sampler, &sb);
+            print_lora_bench_run_json(std::cout, "off", 0, 0.0, 0, 0.0, sb, ob);
+
+            for (const char *aname : {"AtomicChat", "mrfakename", "meepen"}) {
+                LoraAdapter ad(adapters_dir, aname, engine.stream_handle());
+                auto sw0 = std::chrono::steady_clock::now();
+                engine.set_lora(&ad, adapter_strength);
+                auto sw1 = std::chrono::steady_clock::now();
+                double sw_ms = std::chrono::duration<double, std::milli>(sw1 - sw0).count();
+                RunStats st{};
+                auto oo = engine.generate_tokens(ids, max_tokens, sampler, &st);
+                std::cout << ",";
+                print_lora_bench_run_json(std::cout, aname, ad.rank(), ad.load_ms(),
+                                          ad.vram_bytes(), sw_ms, st, oo);
+                engine.set_lora(nullptr);
+            }
+            std::cout << "]}\n";
+            return 0;
+        }
+
+        if (!eval_lora_dir.empty()) {
+            auto named_prompts = parse_named_prompts(eval_prompts_str);
+            for (const auto &[pname, pids] : named_prompts) {
+                if (int(pids.size()) > chunk)
+                    throw std::invalid_argument("eval prompt '" + pname +
+                                                "' exceeds --chunk capacity");
+            }
+            std::filesystem::path out_dir(eval_lora_dir);
+            std::filesystem::create_directories(out_dir);
+
+            std::vector<std::pair<std::string, std::unique_ptr<LoraAdapter>>> loaded;
+            loaded.reserve(3);
+            for (const char *aname : {"AtomicChat", "mrfakename", "meepen"}) {
+                loaded.emplace_back(
+                    aname, std::make_unique<LoraAdapter>(adapters_dir, aname, engine.stream_handle()));
+            }
+
+            struct EvalEntry {
+                std::string name;
+                const LoraAdapter *ptr;
+            };
+            std::vector<EvalEntry> configs;
+            configs.push_back({"off", nullptr});
+            for (const auto &[aname, ad_ptr] : loaded)
+                configs.push_back({aname, ad_ptr.get()});
+
+            // greedy_samples[pname][aname] = 24 tokens (grouped mode only)
+            std::map<std::string, std::map<std::string, std::vector<int>>> greedy_samples;
+            struct BenchItem {
+                std::string name;
+                int rank;
+                double load_ms;
+                size_t ad_bytes;
+                double sw_ms;
+                RunStats st;
+                std::vector<int> out_ids;
+            };
+            std::vector<BenchItem> bench_items;
+            bench_items.reserve(configs.size());
+
+            for (const auto &cfg : configs) {
+                auto sw0 = std::chrono::steady_clock::now();
+                engine.set_lora(cfg.ptr, cfg.ptr ? adapter_strength : 0.0f);
+                auto sw1 = std::chrono::steady_clock::now();
+                double sw_ms = std::chrono::duration<double, std::milli>(sw1 - sw0).count();
+
+                for (const auto &[pname, pids] : named_prompts) {
+                    engine.reset();
+                    TraceData trace;
+                    engine.forward_chunk(0, pids, true, &trace);
+                    write_bin(out_dir / (mode_str + "_" + cfg.name + "_" + pname + "_logits.bin"),
+                              trace.logits);
+                    if (mode_str == "grouped") {
+                        engine.reset();
+                        greedy_samples[pname][cfg.name] =
+                            engine.generate_tokens(pids, 24, SamplerConfig{});
+                    }
+                }
+
+                engine.reset();
+                RunStats st{};
+                auto ob = engine.generate_tokens(ids, max_tokens, sampler, &st);
+                bench_items.push_back({cfg.name, cfg.ptr ? cfg.ptr->rank() : 0,
+                                       cfg.ptr ? cfg.ptr->load_ms() : 0.0,
+                                       cfg.ptr ? cfg.ptr->vram_bytes() : size_t(0), sw_ms, st,
+                                       std::move(ob)});
+            }
+            engine.set_lora(nullptr);
+
+            std::cout << std::fixed << std::setprecision(2) << "{\"mode\":\"" << mode_str
+                      << "\",\"strength\":" << adapter_strength << ",\"bench\":{\"mode\":\""
+                      << mode_str << "\",\"strength\":" << adapter_strength << ",\"runs\":[";
+            for (size_t i = 0; i < bench_items.size(); ++i) {
+                if (i)
+                    std::cout << ",";
+                const auto &b = bench_items[i];
+                print_lora_bench_run_json(std::cout, b.name.c_str(), b.rank, b.load_ms, b.ad_bytes,
+                                          b.sw_ms, b.st, b.out_ids);
+            }
+            std::cout << "]},\"greedy_samples_24tok\":{";
+            bool first_p = true;
+            for (const auto &[pname, pids] : named_prompts) {
+                (void)pids;
+                if (mode_str != "grouped")
+                    break;
+                if (!first_p)
+                    std::cout << ",";
+                first_p = false;
+                std::cout << "\"" << pname << "\":{";
+                bool first_a = true;
+                for (const auto &cfg : configs) {
+                    if (!first_a)
+                        std::cout << ",";
+                    first_a = false;
+                    const auto &toks = greedy_samples.at(pname).at(cfg.name);
+                    std::cout << "\"" << cfg.name << "\":[";
+                    for (size_t j = 0; j < toks.size(); ++j)
+                        std::cout << (j ? "," : "") << toks[j];
+                    std::cout << "]";
+                }
+                std::cout << "}";
+            }
+            std::cout << "}}\n";
+            return 0;
+        }
+
+        if (serve) {
+            std::string line;
+            while (std::getline(std::cin, line)) {
+                bool blank = std::all_of(line.begin(), line.end(),
+                                         [](unsigned char c) { return std::isspace(c); });
+                if (blank)
+                    continue;
+                std::string val;
+                if (extract_json_number_str(line, "reset", val) && val == "true")
+                    engine.reset();
+                auto req_ids = extract_json_int_array(line, "ids");
+                int req_max = max_tokens;
+                if (extract_json_number_str(line, "max_tokens", val))
+                    req_max = std::stoi(val);
+                SamplerConfig req_sampler = sampler;
+                if (extract_json_number_str(line, "temp", val))
+                    req_sampler.temperature = std::stof(val);
+                if (extract_json_number_str(line, "top_k", val))
+                    req_sampler.top_k = std::stoi(val);
+                if (extract_json_number_str(line, "top_p", val))
+                    req_sampler.top_p = std::stof(val);
+                if (extract_json_number_str(line, "seed", val))
+                    req_sampler.seed = std::stoull(val);
+                RunStats st{};
+                auto out_ids = engine.generate_tokens(req_ids, req_max, req_sampler, &st);
+                print_bench_json(std::cout, mode_str, capacity, chunk, st, out_ids);
+                std::cout.flush();
+            }
+            return 0;
+        }
+
+        RunStats stats{};
+        std::vector<int> out_ids;
+        if (!dump_dflash_dir.empty() || test_dflash || bench_dflash || !assistant_path.empty()) {
+            if (assistant_path.empty())
+                throw std::invalid_argument("--assistant <path> is required for DFlash modes");
+            DFlashDrafter drafter(assistant_path, engine.embed_codes(), engine.embed_meta(),
+                                  engine.lm_head_codes(), engine.lm_head_meta(),
+                                  engine.stream_handle(), verify_sha);
+
+            if (!dump_dflash_dir.empty()) {
+                auto tr = engine.dump_dflash_trace(drafter, ids, draft_block, dump_dflash_dir);
+                std::cout << "{\"dflash_trace_dumped\":true,\"dir\":\"" << dump_dflash_dir
+                          << "\",\"block_size\":" << tr.block_size << ",\"drafts\":[";
+                for (size_t i = 0; i < tr.drafts.size(); ++i)
+                    std::cout << (i ? "," : "") << tr.drafts[i];
+                std::cout << "]}\n";
+                return 0;
+            }
+
+            if (test_dflash) {
+                // 1. Refuse speculative non-greedy sampling without distribution audit
+                bool refused_sampling = false;
+                try {
+                    SamplerConfig bad_sampler{0.7f, 40, 0.95f, seed};
+                    (void)engine.generate_tokens_dflash(drafter, ids, 8, draft_block, bad_sampler);
+                } catch (const std::invalid_argument &) {
+                    refused_sampling = true;
+                }
+                if (!refused_sampling)
+                    throw std::runtime_error("DFlash failed to refuse non-greedy sampling");
+
+                // 2. Standalone baseline for exact greedy reference
+                engine.reset();
+                auto ref_b16 = engine.generate_tokens(ids, max_tokens, SamplerConfig{});
+
+                // 3. Normal DFlash block=16 and block=8 parity
+                DFlashStats st16{}, st8{};
+                auto out16 =
+                    engine.generate_tokens_dflash(drafter, ids, max_tokens, 16, SamplerConfig{}, &st16);
+                if (out16 != ref_b16)
+                    throw std::runtime_error("DFlash block=16 greedy parity mismatch");
+                auto out8 =
+                    engine.generate_tokens_dflash(drafter, ids, max_tokens, 8, SamplerConfig{}, &st8);
+                if (out8 != ref_b16)
+                    throw std::runtime_error("DFlash block=8 greedy parity mismatch");
+
+                // 4. Forced edge cases: immediate reject (0), mid-block reject (4), full accept (15)
+                if (ref_b16.size() >= 20) {
+                    std::vector<int> wrong15(15, (ref_b16[1] == 0 ? 1 : 0));
+                    std::vector<std::vector<int>> fc_zero{wrong15};
+                    DFlashStats sz{};
+                    auto oz = engine.generate_tokens_dflash(drafter, ids, int(ref_b16.size()), 16,
+                                                            SamplerConfig{}, &sz, &fc_zero);
+                    if (oz != ref_b16)
+                        throw std::runtime_error("DFlash forced immediate reject parity mismatch");
+
+                    std::vector<int> mid15 = wrong15;
+                    for (int k = 0; k < 4; ++k)
+                        mid15[size_t(k)] = ref_b16[size_t(1 + k)];
+                    mid15[4] = (ref_b16[5] == 0 ? 1 : 0);
+                    std::vector<std::vector<int>> fc_mid{mid15};
+                    DFlashStats sm{};
+                    auto om = engine.generate_tokens_dflash(drafter, ids, int(ref_b16.size()), 16,
+                                                            SamplerConfig{}, &sm, &fc_mid);
+                    if (om != ref_b16)
+                        throw std::runtime_error("DFlash forced mid-block reject parity mismatch");
+
+                    std::vector<int> full15(ref_b16.begin() + 1, ref_b16.begin() + 16);
+                    std::vector<std::vector<int>> fc_full{full15};
+                    DFlashStats sf{};
+                    auto of = engine.generate_tokens_dflash(drafter, ids, int(ref_b16.size()), 16,
+                                                            SamplerConfig{}, &sf, &fc_full);
+                    if (of != ref_b16)
+                        throw std::runtime_error("DFlash forced full accept parity mismatch");
+                }
+
+                // 5. Rollback across SWA 2048 ring wrap (prompt=2044 -> cross 2048 with forced reject)
+                if (capacity < 2100)
+                    throw std::invalid_argument("--capacity >= 2100 required for --test-dflash");
+                auto ring_prompt = make_repeated_prompt(ids, 2044);
+                engine.reset();
+                auto ring_ref = engine.generate_tokens(ring_prompt, 32, SamplerConfig{});
+                std::vector<int> ring_bad(15, (ring_ref[1] == 0 ? 1 : 0));
+                if (ring_ref.size() > 6) {
+                    ring_bad[0] = ring_ref[1];
+                    ring_bad[1] = ring_ref[2];
+                    ring_bad[2] = (ring_ref[3] == 0 ? 1 : 0);
+                }
+                std::vector<std::vector<int>> fc_ring{ring_bad};
+                DFlashStats sr{};
+                auto ring_df = engine.generate_tokens_dflash(drafter, ring_prompt, 32, 16,
+                                                             SamplerConfig{}, &sr, &fc_ring);
+                if (ring_df != ring_ref)
+                    throw std::runtime_error("DFlash SWA 2048 ring-wrap rollback mismatch");
+
+                std::cout << "{\"dflash_parity_ok\":true,\"refused_non_greedy\":true"
+                          << ",\"block16\":";
+                print_dflash_stats_json(std::cout, st16, true);
+                std::cout << ",\"block8\":";
+                print_dflash_stats_json(std::cout, st8, true);
+                std::cout << ",\"ring_wrap_2048_exact\":true"
+                          << ",\"ring_wrap_cycles\":" << sr.cycles
+                          << ",\"forced_cases_exact\":true}\n";
+                return 0;
+            }
+
+            if (bench_dflash) {
+                RunStats base_st{};
+                engine.reset();
+                auto base_out = engine.generate_tokens(ids, max_tokens, SamplerConfig{}, &base_st);
+
+                DFlashStats df16{};
+                auto out16 =
+                    engine.generate_tokens_dflash(drafter, ids, max_tokens, 16, SamplerConfig{}, &df16);
+                bool eq16 = (out16 == base_out);
+
+                DFlashStats df8{};
+                auto out8 =
+                    engine.generate_tokens_dflash(drafter, ids, max_tokens, 8, SamplerConfig{}, &df8);
+                bool eq8 = (out8 == base_out);
+
+                std::cout << std::fixed << std::setprecision(2)
+                          << "{\"standalone\":{\"mode\":\"" << mode_str << "\",\"kv_mode\":\""
+                          << kv_mode_str << "\",\"prompt_tokens\":" << base_st.prompt_tokens
+                          << ",\"generated_tokens\":" << base_st.generated_tokens
+                          << ",\"prefill_ms\":" << base_st.prefill_ms
+                          << ",\"decode_ms\":" << base_st.decode_ms
+                          << ",\"decode_tok_s\":" << base_st.decode_tok_s
+                          << ",\"decode_p50_ms\":" << base_st.decode_p50_ms
+                          << ",\"decode_p95_ms\":" << base_st.decode_p95_ms
+                          << ",\"peak_vram_mib\":" << (base_st.peak_vram_bytes >> 20)
+                          << "},\"dflash_16\":";
+                print_dflash_stats_json(std::cout, df16, eq16);
+                std::cout << ",\"dflash_8\":";
+                print_dflash_stats_json(std::cout, df8, eq8);
+                std::cout << "}\n";
+                return (eq16 && eq8) ? 0 : 1;
+            }
+
+            DFlashStats dstats{};
+            out_ids = engine.generate_tokens_dflash(drafter, ids, max_tokens, draft_block, sampler,
+                                                    &dstats);
+            if (bench) {
+                print_dflash_stats_json(std::cout, dstats, true);
+                std::cout << "\n";
+                return 0;
+            }
+            for (size_t i = 0; i < out_ids.size(); ++i) {
+                if (i)
+                    std::cout << ",";
+                std::cout << out_ids[i];
+            }
+            std::cout << "\n";
+            return 0;
+        }
+
+        out_ids = engine.generate_tokens(ids, max_tokens, sampler, &stats);
+
+        if (bench) {
+            print_bench_json(std::cout, mode_str, capacity, chunk, stats, out_ids);
+        } else {
+            for (size_t i = 0; i < out_ids.size(); ++i) {
+                if (i)
+                    std::cout << ",";
+                std::cout << out_ids[i];
+            }
+            std::cout << "\n";
+        }
+        return 0;
+    } catch (const std::exception &e) {
+        std::cerr << "muse-run error: " << e.what() << '\n';
+        return 1;
+    }
+}

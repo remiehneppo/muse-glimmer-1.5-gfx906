@@ -1,0 +1,207 @@
+"""Validate, convert, and reverse-verify the pinned DFlash-2 assistant checkpoint (.mi50)."""
+
+import argparse
+import json
+import mmap
+import struct
+from pathlib import Path
+
+import numpy as np
+
+from .checkpoint import verify_file
+from .container import open_container, write
+from .fetch_assistant import PIN, REVISION
+from .quant import deinterleave, interleave
+
+EXPECTED_TAPS = [1, 13, 25, 37, 49]
+NUM_LAYERS = 5
+BLOCK_ROWS = 512
+SAFETENSORS_DTYPES = {"U8": ("U8", np.dtype("<u1")), "F16": ("F16", np.dtype("<f2")), "BF16": ("BF16", np.dtype("<u2"))}
+
+
+def validate_config(root: Path, target_cfg: dict | None = None):
+    for name, spec in PIN["files"].items():
+        p = root / name
+        if not p.exists():
+            raise FileNotFoundError(f"missing assistant file: {p}")
+        verify_file(p, spec)
+
+    cfg = json.loads((root / "config.json").read_text(encoding="utf-8"))
+    quant_cfg = json.loads((root / "packed_quant_config.json").read_text(encoding="utf-8"))
+    df = cfg.get("dflash_config", {})
+
+    if cfg.get("architectures") != ["DFlash2DraftModel"]:
+        raise ValueError(f"unexpected assistant architecture: {cfg.get('architectures')}")
+    if quant_cfg.get("target") != "Muse-Glimmer-1.5-30B-INT4":
+        raise ValueError(f"unexpected assistant target name: {quant_cfg.get('target')}")
+    if cfg.get("vocab_size") != 202048 or cfg.get("hidden_size") != 6656:
+        raise ValueError("assistant vocab_size/hidden_size mismatch")
+    if cfg.get("num_hidden_layers") != NUM_LAYERS or cfg.get("num_target_layers") != 52:
+        raise ValueError("assistant layer count mismatch")
+    if df.get("target_layer_ids") != EXPECTED_TAPS:
+        raise ValueError(f"unexpected target_layer_ids: {df.get('target_layer_ids')}")
+    if df.get("block_size") != 16 or df.get("selector_top_k") != 16 or df.get("selector_rank") != 256:
+        raise ValueError("unexpected DFlash-2 block/selector parameters")
+    if df.get("conv_kernel_size") != 2 or df.get("conv_group_size") != 16:
+        raise ValueError("unexpected DFlash-2 conv parameters")
+
+    if target_cfg is not None:
+        t_text = target_cfg.get("text_config", target_cfg)
+        if t_text.get("vocab_size") != cfg.get("vocab_size"):
+            raise ValueError("target/assistant vocab_size mismatch")
+        if t_text.get("hidden_size") != cfg.get("hidden_size"):
+            raise ValueError("target/assistant hidden_size mismatch")
+        if t_text.get("num_hidden_layers") != cfg.get("num_target_layers"):
+            raise ValueError("target/assistant num_target_layers mismatch")
+    return cfg, quant_cfg
+
+
+class AssistantSafetensors:
+    def __init__(self, path: Path):
+        self.path = path
+        self._file = path.open("rb")
+        self._mm = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
+        hdr_len = struct.unpack_from("<Q", self._mm, 0)[0]
+        self.data_start = 8 + hdr_len
+        raw = json.loads(bytes(self._mm[8 : 8 + hdr_len]).decode("utf-8"))
+        self.entries = {k: v for k, v in raw.items() if k != "__metadata__"}
+        w4_count = sum(1 for k in self.entries if k.endswith(".weight_packed"))
+        bf16_count = sum(1 for v in self.entries.values() if v["dtype"] == "BF16")
+        if w4_count != 36 or bf16_count != 45 or len(self.entries) != 153:
+            raise ValueError(
+                f"unexpected assistant tensor counts: w4={w4_count}, bf16={bf16_count}, total={len(self.entries)}"
+            )
+
+    def close(self):
+        self._mm.close()
+        self._file.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def array(self, name: str) -> np.ndarray:
+        meta = self.entries[name]
+        _, dt = SAFETENSORS_DTYPES[meta["dtype"]]
+        off0, off1 = meta["data_offsets"]
+        arr = np.frombuffer(self._mm, dtype=dt, count=(off1 - off0) // dt.itemsize, offset=self.data_start + off0)
+        return arr.reshape(tuple(meta["shape"]))
+
+    def rows(self, name: str, first: int, count: int) -> np.ndarray:
+        arr = self.array(name)
+        return np.array(arr[first : first + count], copy=True)
+
+
+def plan(st: AssistantSafetensors):
+    specs = {}
+    sources = {}
+
+    def matrix(dest: str, *branches: str):
+        rows = sum(st.entries[b + ".weight_packed"]["shape"][0] for b in branches)
+        width = st.entries[branches[0] + ".weight_packed"]["shape"][1]
+        specs[dest + ".codes"] = ("U8", (rows, width))
+        specs[dest + ".meta"] = ("F16", (rows, width // 128, 2))
+        sources[dest + ".codes"] = sources[dest + ".meta"] = branches
+
+    matrix("fc", "fc")
+    for i in range(NUM_LAYERS):
+        p = f"layers.{i}."
+        attn = p + "self_attn."
+        mlp = p + "mlp."
+        for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            matrix(attn + proj, attn + proj)
+        matrix(mlp + "gate_up", mlp + "gate_proj", mlp + "up_proj")
+        matrix(mlp + "down_proj", mlp + "down_proj")
+
+    for name, meta in st.entries.items():
+        if meta["dtype"] == "BF16":
+            specs[name] = ("BF16", tuple(meta["shape"]))
+            sources[name] = (name,)
+    return specs, sources
+
+
+def batches(st: AssistantSafetensors, section: str, branches: tuple[str, ...]):
+    if not (section.endswith(".codes") or section.endswith(".meta")):
+        yield (np.array(st.array(branches[0]), copy=True),)
+        return
+    paired = len(branches) == 2
+    n = st.entries[branches[0] + ".weight_packed"]["shape"][0]
+    for first in range(0, n, BLOCK_ROWS):
+        count = min(BLOCK_ROWS, n - first)
+        if section.endswith(".codes"):
+            yield tuple(st.rows(b + ".weight_packed", first, count) for b in branches)
+        else:
+            yield tuple(
+                np.stack(
+                    [st.rows(b + ".weight_" + s, first, count) for s in ("scale", "offset")],
+                    axis=-1,
+                )
+                for b in branches
+            )
+
+
+def chunks(st: AssistantSafetensors, section: str, branches: tuple[str, ...]):
+    for parts in batches(st, section, branches):
+        data = parts[0]
+        if len(parts) == 2:
+            data = np.stack(parts, axis=1).reshape(-1, *data.shape[1:])
+        if section.endswith(".codes"):
+            data = interleave(data)
+        yield memoryview(data).cast("B")
+
+
+def verify_container_bytes(st: AssistantSafetensors, out_path: Path, specs: dict, sources: dict):
+    offsets = open_container(out_path, specs, revision=REVISION)
+    checked_tensors = 0
+    with out_path.open("rb") as stream:
+        for section, branches in sources.items():
+            stream.seek(offsets[section])
+            for parts in batches(st, section, branches):
+                ref = parts[0]
+                data = np.frombuffer(
+                    stream.read(ref.nbytes * len(parts)), ref.dtype
+                ).reshape(-1, *ref.shape[1:])
+                if section.endswith(".codes"):
+                    data = deinterleave(data)
+                if len(parts) == 2:
+                    if not (
+                        np.array_equal(data[0::2], parts[0])
+                        and np.array_equal(data[1::2], parts[1])
+                    ):
+                        raise ValueError(f"paired mismatch in {section}")
+                else:
+                    if not np.array_equal(data, parts[0]):
+                        raise ValueError(f"byte mismatch in {section}")
+            checked_tensors += 1
+    return checked_tensors
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--target-config", type=Path, default=Path(".local/target/config.json"))
+    parser.add_argument("--verify-only", action="store_true")
+    args = parser.parse_args()
+
+    target_cfg = (
+        json.loads(args.target_config.read_text(encoding="utf-8"))
+        if args.target_config.exists()
+        else None
+    )
+    validate_config(args.source, target_cfg)
+    with AssistantSafetensors(args.source / "model.safetensors") as st:
+        specs, sources = plan(st)
+        if not args.verify_only:
+            if args.output.exists():
+                raise FileExistsError(f"output already exists: {args.output}")
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            write(args.output, specs, lambda s: chunks(st, s, sources[s]), revision=REVISION)
+        checked = verify_container_bytes(st, args.output, specs, sources)
+    print(f"verified {args.output} ({checked} sections, revision={REVISION}, 36 W4 + 45 BF16 exact)")
+
+
+if __name__ == "__main__":
+    main()

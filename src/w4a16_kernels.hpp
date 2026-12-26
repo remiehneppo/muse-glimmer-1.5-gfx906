@@ -1,0 +1,460 @@
+#pragma once
+#include "bench_input.hpp"
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace muse {
+
+inline uint16_t host_f32_to_bf16_rtne(float v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u)
+        return uint16_t((u >> 16) | 0x0040u);
+    uint32_t rounding_bias = 0x7FFFu + ((u >> 16) & 1u);
+    return uint16_t((u + rounding_bias) >> 16);
+}
+
+inline float host_bf16_to_f32(uint16_t b) {
+    uint32_t u = uint32_t(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+inline float host_round_bf16_f32(float v) {
+    return host_bf16_to_f32(host_f32_to_bf16_rtne(v));
+}
+
+// Exact CPU BF16 reference for W4A16 GEMM (mi50-v1 interleaved W4 codes + F16 (scale, offset)
+// pairs, BF16 activations, FP32 accumulation, optional BF16 output rounding).
+inline std::vector<float> w4a16_project_cpu(const uint32_t *codes, const Params *params,
+                                            const uint16_t *x_bf16, unsigned stride_x, unsigned m,
+                                            unsigned n, unsigned k, bool round_out_bf16 = false) {
+    unsigned groups = k / 256;
+    std::vector<float> out(size_t(m) * n, 0.0f);
+    for (unsigned row = 0; row < n; ++row) {
+        std::vector<float> acc(m, 0.0f);
+        for (unsigned g = 0; g < groups; ++g) {
+            size_t j = size_t(row) * groups + g;
+            float s = float(params[j].scale);
+            float o = float(params[j].offset);
+            float lut[16];
+            for (int q = 0; q < 16; ++q)
+                lut[q] = host_round_bf16_f32((float(q) + o) * s);
+            const uint32_t *row_w = codes + j * 32;
+            for (unsigned lane = 0; lane < 32; ++lane) {
+                uint32_t w = row_w[lane];
+                for (int half = 0; half < 2; ++half) {
+                    for (int b = 0; b < 4; ++b) {
+                        int q = int((w >> (b * 8 + half * 4)) & 15u);
+                        float wt = lut[q];
+                        unsigned col = g * 256 + lane * 8 + half * 4 + b;
+                        for (unsigned tok = 0; tok < m; ++tok) {
+                            float xv = host_bf16_to_f32(x_bf16[size_t(tok) * stride_x + col]);
+                            acc[tok] += wt * xv;
+                        }
+                    }
+                }
+            }
+        }
+        for (unsigned tok = 0; tok < m; ++tok) {
+            float v = round_out_bf16 ? host_round_bf16_f32(acc[tok]) : acc[tok];
+            out[size_t(tok) * n + row] = v;
+        }
+    }
+    return out;
+}
+
+inline std::vector<float> bf16_linear_cpu(const uint16_t *w_bf16, const uint16_t *x_bf16,
+                                          unsigned stride_x, unsigned m, unsigned n, unsigned k,
+                                          bool round_out_bf16 = false) {
+    std::vector<float> out(size_t(m) * n, 0.0f);
+    for (unsigned tok = 0; tok < m; ++tok) {
+        const uint16_t *xr = x_bf16 + size_t(tok) * stride_x;
+        for (unsigned row = 0; row < n; ++row) {
+            const uint16_t *wr = w_bf16 + size_t(row) * k;
+            float sum = 0.0f;
+            for (unsigned col = 0; col < k; ++col)
+                sum += host_bf16_to_f32(wr[col]) * host_bf16_to_f32(xr[col]);
+            out[size_t(tok) * n + row] = round_out_bf16 ? host_round_bf16_f32(sum) : sum;
+        }
+    }
+    return out;
+}
+
+#ifdef __HIPCC__
+
+__device__ __forceinline__ uint16_t f32_to_bf16_rtne(float v) {
+    uint32_t u = __float_as_uint(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u)
+        return uint16_t((u >> 16) | 0x0040u);
+    uint32_t bias = 0x7FFFu + ((u >> 16) & 1u);
+    return uint16_t((u + bias) >> 16);
+}
+
+__device__ __forceinline__ float bf16_to_f32_dev(uint16_t b) {
+    return __uint_as_float(uint32_t(b) << 16);
+}
+
+__device__ __forceinline__ float round_bf16_dev(float v) {
+    unsigned b = __float_as_uint(v);
+    return __uint_as_float((b + 0x7fffu + ((b >> 16) & 1u)) & 0xffff0000u);
+}
+
+// Convert FP32 tensor [count] -> BF16 [count].
+__global__ void f32_to_bf16_kernel(const float *src, uint16_t *dst, size_t count) {
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count)
+        dst[i] = f32_to_bf16_rtne(src[i]);
+}
+
+// W4A16 BF16 weight-only GEMM kernel reading mi50-v1 interleaved W4 weights via 64-bit
+// `uint2` loads (16 lanes/row) + VALU BF16 dequant (avoids ds_bpermute LDS-pipe bottleneck)
+// + packed-BF16 LDS with bank-conflict-free ds_read_b64 across tokens.
+// Preserves exact Meta BF16 dequant `bf16((q + o) * s)` * BF16(x) with FP32 accumulation.
+template <int TileM, int MSub, int RowTile, bool OutBf16>
+__launch_bounds__(256, 2)
+__global__ void w4a16_gemm_small_m(const uint32_t *codes, const Params *params,
+                                   const uint16_t *x_bf16, unsigned stride_x, unsigned m,
+                                   unsigned n, unsigned groups, void *out, unsigned stride_out) {
+    static_assert(TileM == 1 || TileM == 4 || TileM == 8 || TileM == 16);
+    static_assert(TileM % MSub == 0);
+    static_assert(MSub == 1 || MSub == 4 || MSub == 8 || MSub == 16);
+    static_assert(RowTile >= 1 && RowTile <= 4);
+
+    constexpr int MG = TileM / MSub;
+    constexpr int ThreadsPerMG = 256 / MG;
+    constexpr int SlotsPerMG = ThreadsPerMG / 16;
+    constexpr int Pairs = (TileM + 1) / 2;
+    constexpr int SubPairs = (MSub + 1) / 2;
+    constexpr int LdsStride = (Pairs == 1) ? 1 : (Pairs == 2) ? 2 : (Pairs == 4) ? 6 : 10;
+
+    int tid = threadIdx.x;
+    int m_gid = tid / ThreadsPerMG;
+    int local_tid = tid - m_gid * ThreadsPerMG;
+    int l16 = local_tid & 15;
+    int slot = local_tid >> 4;
+    unsigned row_base = blockIdx.x * unsigned(SlotsPerMG * RowTile) + unsigned(slot * RowTile);
+    unsigned m_base = blockIdx.y * unsigned(TileM);
+    unsigned m_count = (m_base < m) ? min(unsigned(TileM), m - m_base) : 0u;
+    int tm_base = m_gid * MSub;
+
+    __shared__ uint32_t x2_lds[16][16][LdsStride];
+
+    float acc[RowTile][MSub];
+#pragma unroll
+    for (int r = 0; r < RowTile; ++r) {
+#pragma unroll
+        for (int tm = 0; tm < MSub; ++tm)
+            acc[r][tm] = 0.0f;
+    }
+
+    int c16_w = tid & 15;
+    int l16_w = tid >> 4;
+    for (unsigned g = 0; g < groups; ++g) {
+        size_t col_global = size_t(g) * 256 + unsigned(tid);
+        if constexpr (TileM == 1) {
+            uint16_t b0 = (0u < m_count) ? x_bf16[size_t(m_base) * stride_x + col_global] : 0u;
+            x2_lds[c16_w][l16_w][0] = uint32_t(b0);
+        } else {
+#pragma unroll
+            for (int p = 0; p < Pairs; ++p) {
+                unsigned tm0 = unsigned(p * 2);
+                unsigned tm1 = tm0 + 1u;
+                uint16_t b0 = (tm0 < m_count)
+                                  ? x_bf16[size_t(m_base + tm0) * stride_x + col_global]
+                                  : 0u;
+                uint16_t b1 = (tm1 < m_count)
+                                  ? x_bf16[size_t(m_base + tm1) * stride_x + col_global]
+                                  : 0u;
+                x2_lds[c16_w][l16_w][p] = uint32_t(b0) | (uint32_t(b1) << 16);
+            }
+        }
+        __syncthreads();
+
+        float s_arr[RowTile];
+        float o_arr[RowTile];
+        uint2 w_pair[RowTile];
+#pragma unroll
+        for (int r = 0; r < RowTile; ++r) {
+            unsigned row = row_base + unsigned(r);
+            if (row < n) {
+                size_t j = size_t(row) * groups + g;
+                Params p = params[j];
+                s_arr[r] = float(p.scale);
+                o_arr[r] = float(p.offset);
+                w_pair[r] = *reinterpret_cast<const uint2 *>(codes + j * 32 + l16 * 2);
+            } else {
+                s_arr[r] = 0.0f;
+                o_arr[r] = 0.0f;
+                w_pair[r] = make_uint2(0u, 0u);
+            }
+        }
+
+#pragma unroll
+        for (int wi = 0; wi < 2; ++wi) {
+            uint32_t w_cur[RowTile];
+#pragma unroll
+            for (int r = 0; r < RowTile; ++r)
+                w_cur[r] = (wi == 0) ? w_pair[r].x : w_pair[r].y;
+
+#pragma clang loop unroll(disable)
+            for (int c8 = 0; c8 < 8; ++c8) {
+                int c16 = wi * 8 + c8;
+                float xv[MSub];
+                if constexpr (MSub == 1) {
+                    uint32_t packed = x2_lds[c16][l16][0];
+                    xv[0] = __uint_as_float(packed << 16);
+                } else {
+                    const uint32_t *xp = &x2_lds[c16][l16][tm_base >> 1];
+#pragma unroll
+                    for (int p = 0; p < SubPairs; p += 2) {
+                        uint2 p2 = *reinterpret_cast<const uint2 *>(xp + p);
+                        xv[p * 2 + 0] = __uint_as_float(p2.x << 16);
+                        xv[p * 2 + 1] = __uint_as_float(p2.x & 0xffff0000u);
+                        xv[p * 2 + 2] = __uint_as_float(p2.y << 16);
+                        xv[p * 2 + 3] = __uint_as_float(p2.y & 0xffff0000u);
+                    }
+                }
+
+                int half = (c8 >> 2) & 1;
+                int b = c8 & 3;
+                int shift = b * 8 + half * 4;
+
+#pragma unroll
+                for (int r = 0; r < RowTile; ++r) {
+                    int q = int((w_cur[r] >> shift) & 15u);
+                    float wt = round_bf16_dev((float(q) + o_arr[r]) * s_arr[r]);
+#pragma unroll
+                    for (int tm = 0; tm < MSub; ++tm)
+                        acc[r][tm] = fmaf(wt, xv[tm], acc[r][tm]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int r = 0; r < RowTile; ++r) {
+        unsigned row = row_base + unsigned(r);
+        if (row < n) {
+#pragma unroll
+            for (int tm = 0; tm < MSub; ++tm) {
+                unsigned tok_local = unsigned(tm_base + tm);
+                if (tok_local < m_count) {
+                    float val = acc[r][tm];
+                    val += __shfl_down(val, 8, 16);
+                    val += __shfl_down(val, 4, 16);
+                    val += __shfl_down(val, 2, 16);
+                    val += __shfl_down(val, 1, 16);
+                    if (l16 == 0) {
+                        size_t out_idx = size_t(m_base + tok_local) * stride_out + row;
+                        if constexpr (OutBf16) {
+                            static_cast<uint16_t *>(out)[out_idx] = f32_to_bf16_rtne(val);
+                        } else {
+                            static_cast<float *>(out)[out_idx] = val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <bool OutBf16>
+inline void launch_w4a16_projection(hipStream_t stream, const uint32_t *codes, const Params *params,
+                                    const uint16_t *x_bf16, unsigned stride_x, unsigned m,
+                                    unsigned n, unsigned k, void *out, unsigned stride_out) {
+    unsigned groups = k / 256;
+    dim3 block(256);
+    if (m <= 1) {
+        constexpr unsigned rows_per_blk = 64;
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(w4a16_gemm_small_m<1, 1, 4, OutBf16>),
+                           dim3((n + rows_per_blk - 1) / rows_per_blk, m), block, 0, stream, codes,
+                           params, x_bf16, stride_x, m, n, groups, out, stride_out);
+    } else if (m <= 4) {
+        constexpr unsigned rows_per_blk = 64;
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(w4a16_gemm_small_m<4, 4, 4, OutBf16>),
+                           dim3((n + rows_per_blk - 1) / rows_per_blk, (m + 3) / 4), block, 0,
+                           stream, codes, params, x_bf16, stride_x, m, n, groups, out, stride_out);
+    } else if (m <= 8) {
+        constexpr unsigned rows_per_blk = 64;
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(w4a16_gemm_small_m<8, 8, 4, OutBf16>),
+                           dim3((n + rows_per_blk - 1) / rows_per_blk, (m + 7) / 8), block, 0,
+                           stream, codes, params, x_bf16, stride_x, m, n, groups, out, stride_out);
+    } else {
+        constexpr unsigned rows_per_blk = 32;
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(w4a16_gemm_small_m<16, 16, 2, OutBf16>),
+                           dim3((n + rows_per_blk - 1) / rows_per_blk, (m + 15) / 16), block, 0,
+                           stream, codes, params, x_bf16, stride_x, m, n, groups, out, stride_out);
+    }
+}
+
+// BF16 linear projection (y = x @ W.T) for assistant conv kernel_projection [1664, 6656] and
+// selector hidden_projection [256, 6656]. K must be a multiple of 256.
+template <int TileM, int MSub, int RowTile, bool OutBf16>
+__launch_bounds__(256)
+__global__ void bf16_gemm_small_m(const uint16_t *w_bf16, const uint16_t *x_bf16,
+                                   unsigned stride_x, unsigned m, unsigned n, unsigned k,
+                                   void *out, unsigned stride_out) {
+    static_assert(TileM == 1 || TileM == 4 || TileM == 8 || TileM == 16);
+    static_assert(TileM % MSub == 0);
+    static_assert(MSub == 1 || MSub == 4 || MSub == 8 || MSub == 16);
+    static_assert(RowTile >= 1 && RowTile <= 4);
+
+    constexpr int MG = TileM / MSub;
+    constexpr int ThreadsPerMG = 256 / MG;
+    constexpr int SlotsPerMG = ThreadsPerMG / 32;
+    constexpr int Pairs = (TileM + 1) / 2;
+    constexpr int SubPairs = (MSub + 1) / 2;
+    constexpr int LdsStride = (Pairs == 1) ? 1 : (Pairs == 2) ? 2 : (Pairs == 4) ? 6 : 10;
+
+    int tid = threadIdx.x;
+    int m_gid = tid / ThreadsPerMG;
+    int local_tid = tid - m_gid * ThreadsPerMG;
+    int lane = local_tid & 31;  // 0..31 -> owns 8 BF16 weights (`uint4`) per 256-group
+    int slot = local_tid >> 5;
+    unsigned row_base = blockIdx.x * unsigned(SlotsPerMG * RowTile) + unsigned(slot * RowTile);
+    unsigned m_base = blockIdx.y * unsigned(TileM);
+    unsigned m_count = (m_base < m) ? min(unsigned(TileM), m - m_base) : 0u;
+    int tm_base = m_gid * MSub;
+
+    __shared__ uint32_t x2_lds[8][32][LdsStride];
+
+    float acc[RowTile][MSub];
+#pragma unroll
+    for (int r = 0; r < RowTile; ++r) {
+#pragma unroll
+        for (int tm = 0; tm < MSub; ++tm)
+            acc[r][tm] = 0.0f;
+    }
+
+    int c8_w = tid & 7;
+    int l32_w = tid >> 3;
+    unsigned groups = k / 256;
+    for (unsigned g = 0; g < groups; ++g) {
+        size_t col_global = size_t(g) * 256 + unsigned(tid);
+        if constexpr (TileM == 1) {
+            uint16_t b0 = (0u < m_count) ? x_bf16[size_t(m_base) * stride_x + col_global] : 0u;
+            x2_lds[c8_w][l32_w][0] = uint32_t(b0);
+        } else {
+#pragma unroll
+            for (int p = 0; p < Pairs; ++p) {
+                unsigned tm0 = unsigned(p * 2);
+                unsigned tm1 = tm0 + 1u;
+                uint16_t b0 = (tm0 < m_count)
+                                  ? x_bf16[size_t(m_base + tm0) * stride_x + col_global]
+                                  : 0u;
+                uint16_t b1 = (tm1 < m_count)
+                                  ? x_bf16[size_t(m_base + tm1) * stride_x + col_global]
+                                  : 0u;
+                x2_lds[c8_w][l32_w][p] = uint32_t(b0) | (uint32_t(b1) << 16);
+            }
+        }
+        __syncthreads();
+
+        uint4 w4[RowTile];
+#pragma unroll
+        for (int r = 0; r < RowTile; ++r) {
+            unsigned row = row_base + unsigned(r);
+            if (row < n) {
+                w4[r] = *reinterpret_cast<const uint4 *>(w_bf16 + size_t(row) * k + g * 256 +
+                                                         lane * 8);
+            } else {
+                w4[r] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+
+#pragma clang loop unroll(disable)
+        for (int c8 = 0; c8 < 8; ++c8) {
+            float xv[MSub];
+            if constexpr (MSub == 1) {
+                uint32_t packed = x2_lds[c8][lane][0];
+                xv[0] = __uint_as_float(packed << 16);
+            } else {
+                const uint32_t *xp = &x2_lds[c8][lane][tm_base >> 1];
+#pragma unroll
+                for (int p = 0; p < SubPairs; p += 2) {
+                    uint2 p2 = *reinterpret_cast<const uint2 *>(xp + p);
+                    xv[p * 2 + 0] = __uint_as_float(p2.x << 16);
+                    xv[p * 2 + 1] = __uint_as_float(p2.x & 0xffff0000u);
+                    xv[p * 2 + 2] = __uint_as_float(p2.y << 16);
+                    xv[p * 2 + 3] = __uint_as_float(p2.y & 0xffff0000u);
+                }
+            }
+            int wd = c8 >> 1;
+            int odd = c8 & 1;
+#pragma unroll
+            for (int r = 0; r < RowTile; ++r) {
+                uint32_t raw_w = (wd == 0) ? w4[r].x
+                                 : (wd == 1) ? w4[r].y
+                                 : (wd == 2) ? w4[r].z
+                                             : w4[r].w;
+                float wt = odd ? __uint_as_float(raw_w & 0xffff0000u)
+                               : __uint_as_float(raw_w << 16);
+#pragma unroll
+                for (int tm = 0; tm < MSub; ++tm)
+                    acc[r][tm] = fmaf(wt, xv[tm], acc[r][tm]);
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int r = 0; r < RowTile; ++r) {
+        unsigned row = row_base + unsigned(r);
+        if (row < n) {
+#pragma unroll
+            for (int tm = 0; tm < MSub; ++tm) {
+                unsigned tok_local = unsigned(tm_base + tm);
+                if (tok_local < m_count) {
+                    float val = acc[r][tm];
+                    for (int d = 16; d; d >>= 1)
+                        val += __shfl_down(val, d, 32);
+                    if (lane == 0) {
+                        size_t out_idx = size_t(m_base + tok_local) * stride_out + row;
+                        if constexpr (OutBf16) {
+                            static_cast<uint16_t *>(out)[out_idx] = f32_to_bf16_rtne(val);
+                        } else {
+                            static_cast<float *>(out)[out_idx] = val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <bool OutBf16>
+inline void launch_bf16_linear(hipStream_t stream, const uint16_t *w_bf16, const uint16_t *x_bf16,
+                               unsigned stride_x, unsigned m, unsigned n, unsigned k, void *out,
+                               unsigned stride_out) {
+    dim3 block(256);
+    if (m <= 1) {
+        constexpr unsigned rows_per_blk = 32;
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(bf16_gemm_small_m<1, 1, 4, OutBf16>),
+                           dim3((n + rows_per_blk - 1) / rows_per_blk, m), block, 0, stream,
+                           w_bf16, x_bf16, stride_x, m, n, k, out, stride_out);
+    } else if (m <= 4) {
+        constexpr unsigned rows_per_blk = 32;
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(bf16_gemm_small_m<4, 4, 4, OutBf16>),
+                           dim3((n + rows_per_blk - 1) / rows_per_blk, (m + 3) / 4), block, 0,
+                           stream, w_bf16, x_bf16, stride_x, m, n, k, out, stride_out);
+    } else if (m <= 8) {
+        constexpr unsigned rows_per_blk = 16;
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(bf16_gemm_small_m<8, 4, 4, OutBf16>),
+                           dim3((n + rows_per_blk - 1) / rows_per_blk, (m + 7) / 8), block, 0,
+                           stream, w_bf16, x_bf16, stride_x, m, n, k, out, stride_out);
+    } else {
+        constexpr unsigned rows_per_blk = 8;
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(bf16_gemm_small_m<16, 4, 4, OutBf16>),
+                           dim3((n + rows_per_blk - 1) / rows_per_blk, (m + 15) / 16), block, 0,
+                           stream, w_bf16, x_bf16, stride_x, m, n, k, out, stride_out);
+    }
+}
+
+#endif // __HIPCC__
+
+} // namespace muse
