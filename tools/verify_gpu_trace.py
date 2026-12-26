@@ -28,10 +28,10 @@ def _shape_for_key(key, m):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mi50_model", type=Path)
-    parser.add_argument("ref_fixture", type=Path, help="e.g. .local/fixtures/vi/meta")
+    parser.add_argument("ref_fixture", type=Path, help="e.g. .local/fixtures/vi/grouped")
     parser.add_argument("--binary", type=Path, default=Path("build-native-hip/muse-run"))
-    parser.add_argument("--mode", choices=("meta", "bf16_lut", "grouped"), default="bf16_lut")
-    parser.add_argument("--kv-mode", choices=("fp16", "q4"), default="fp16")
+    parser.add_argument("--mode", choices=("grouped",), default="grouped")
+    parser.add_argument("--kv-mode", choices=("fp16", "q4"), default="q4")
     parser.add_argument("--capacity", type=int, default=8192)
     parser.add_argument("--chunk", type=int, default=64)
     parser.add_argument("--out", type=Path, default=None)

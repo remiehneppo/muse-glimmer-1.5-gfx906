@@ -130,18 +130,17 @@ int main() {
         d_out_val.allocate(sizeof(float));
 
         auto run_full = [&]() {
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(gemv<Grouped>), dim3(num_blocks), dim3(128), 0,
-                               stream.handle, d_codes.as<uint32_t>(), d_params.as<Params>(),
-                               d_a.as<uint32_t>(), d_sums.as<int32_t>(), sx, groups,
-                               d_logits.as<float>());
+            hipLaunchKernelGGL(gemv, dim3(num_blocks), dim3(128), 0, stream.handle,
+                               d_codes.as<uint32_t>(), d_params.as<Params>(), d_a.as<uint32_t>(),
+                               d_sums.as<int32_t>(), sx, groups, d_logits.as<float>());
             hipLaunchKernelGGL(apply_softcap, dim3((n + 255) / 256), dim3(256), 0, stream.handle,
                                d_logits.as<float>(), size_t(n));
         };
         auto run_fused = [&]() {
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(lm_head_greedy_stage1<Grouped>), dim3(num_blocks),
-                               dim3(128), 0, stream.handle, d_codes.as<uint32_t>(),
-                               d_params.as<Params>(), d_a.as<uint32_t>(), d_sums.as<int32_t>(), sx,
-                               n, groups, d_bvals.as<float>(), d_bids.as<int32_t>());
+            hipLaunchKernelGGL(lm_head_greedy_stage1, dim3(num_blocks), dim3(128), 0,
+                               stream.handle, d_codes.as<uint32_t>(), d_params.as<Params>(),
+                               d_a.as<uint32_t>(), d_sums.as<int32_t>(), sx, n, groups,
+                               d_bvals.as<float>(), d_bids.as<int32_t>());
             hipLaunchKernelGGL(greedy_stage2, dim3(1), dim3(256), 0, stream.handle,
                                d_bvals.as<float>(), d_bids.as<int32_t>(), num_blocks,
                                d_out_id.as<int32_t>(), d_out_val.as<float>());

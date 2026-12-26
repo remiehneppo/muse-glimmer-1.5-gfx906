@@ -134,10 +134,10 @@ def main():
         "--binary", type=Path, default=Path("build-native-hip/muse-run")
     )
     parser.add_argument(
-        "--mode", choices=("meta", "bf16_lut", "grouped"), default="grouped"
+        "--mode", choices=("grouped",), default="grouped"
     )
     parser.add_argument(
-        "--kv-mode", choices=("fp16", "q4"), default="fp16"
+        "--kv-mode", choices=("fp16", "q4"), default="q4"
     )
     parser.add_argument("--max-tokens", type=int, default=64)
     parser.add_argument("--temp", type=float, default=0.0)

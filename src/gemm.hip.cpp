@@ -170,11 +170,10 @@ double measure_us(Launcher &&launch, hipStream_t stream, double &p95_us) {
     return t.p50;
 }
 
-template <Mode mode>
-void run_mode(const char *mode_name, const char *op, const MultiTokenData &d,
-              const Buffer &d_codes, const Buffer &d_params, const Buffer &d_a,
-              const Buffer &d_sums, const Buffer &d_sx, Buffer &d_out, hipStream_t stream,
-              bool check_cpu) {
+void run_grouped(const char *op, const MultiTokenData &d, const Buffer &d_codes,
+                 const Buffer &d_params, const Buffer &d_a, const Buffer &d_sums,
+                 const Buffer &d_sx, Buffer &d_out, hipStream_t stream, bool check_cpu) {
+    const char *mode_name = "grouped";
     unsigned groups = d.k / 256;
     unsigned stride_a_words = d.stride_a / 4;
     size_t out_elems = size_t(d.m) * d.stride_out + 2 * kGuard;
@@ -194,10 +193,10 @@ void run_mode(const char *mode_name, const char *op, const MultiTokenData &d,
 
     dim3 grid_ref((d.n + 3) / 4, d.m);
     auto launch_ref = [&]() {
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_ref<mode>), grid_ref, dim3(128), 0, stream,
-                           d_codes.as<uint32_t>(), d_params.as<Params>(), d_a.as<uint32_t>(),
-                           stride_a_words, d_sums.as<int32_t>(), d.stride_sums, d_sx.as<float>(),
-                           d.m, d.n, groups, d_out.as<float>() + kGuard, d.stride_out);
+        hipLaunchKernelGGL(gemm_ref, grid_ref, dim3(128), 0, stream, d_codes.as<uint32_t>(),
+                           d_params.as<Params>(), d_a.as<uint32_t>(), stride_a_words,
+                           d_sums.as<int32_t>(), d.stride_sums, d_sx.as<float>(), d.m, d.n, groups,
+                           d_out.as<float>() + kGuard, d.stride_out);
     };
 
     reset_out();
@@ -206,7 +205,7 @@ void run_mode(const char *mode_name, const char *op, const MultiTokenData &d,
 
     if (check_cpu) {
         std::vector<float> cpu_out(size_t(d.m) * d.stride_out, std::bit_cast<float>(kGuardBits));
-        emulate_gemm(mode, d.m, d.n, d.k, d.codes.data(), d.params.data(), d.a.data(), d.stride_a,
+        emulate_gemm(d.m, d.n, d.k, d.codes.data(), d.params.data(), d.a.data(), d.stride_a,
                      d.sums.data(), d.stride_sums, d.sx.data(), cpu_out.data(), d.stride_out);
         for (unsigned tok = 0; tok < d.m; ++tok) {
             for (unsigned row = 0; row < d.n; ++row) {
@@ -233,15 +232,15 @@ void run_mode(const char *mode_name, const char *op, const MultiTokenData &d,
 
     double ref_p95 = 0;
     double ref_p50 = measure_us(launch_ref, stream, ref_p95);
-    emit(inspect_kernel("gemm_ref", gemm_ref<mode>), ref_p50, ref_p95, ref_p50);
+    emit(inspect_kernel("gemm_ref", gemm_ref), ref_p50, ref_p95, ref_p50);
 
     auto test_small = [&]<unsigned TileM, bool UseLds>(const char *kname) {
         if (d.m < 2)
             return;
         dim3 grid((d.n + 3) / 4, (d.m + TileM - 1) / TileM);
         auto launch = [&]() {
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(small_m_gemm<mode, TileM, UseLds>), grid, dim3(128),
-                               0, stream, d_codes.as<uint32_t>(), d_params.as<Params>(),
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(small_m_gemm<TileM, UseLds>), grid, dim3(128), 0,
+                               stream, d_codes.as<uint32_t>(), d_params.as<Params>(),
                                d_a.as<uint32_t>(), stride_a_words, d_sums.as<int32_t>(),
                                d.stride_sums, d_sx.as<float>(), d.m, d.n, groups,
                                d_out.as<float>() + kGuard, d.stride_out);
@@ -252,7 +251,7 @@ void run_mode(const char *mode_name, const char *op, const MultiTokenData &d,
         verify_bit_exact(ref_host, cand_host, d.m, d.n, d.stride_out, kname);
         double p95 = 0;
         double p50 = measure_us(launch, stream, p95);
-        emit(inspect_kernel(kname, small_m_gemm<mode, TileM, UseLds>), p50, p95, ref_p50);
+        emit(inspect_kernel(kname, small_m_gemm<TileM, UseLds>), p50, p95, ref_p50);
     };
 
     if (d.m <= 4) {
@@ -270,7 +269,7 @@ void run_mode(const char *mode_name, const char *op, const MultiTokenData &d,
         test_small.template operator()<16, true>("small_m16_lds");
     }
 
-    if constexpr (mode == Grouped) {
+    {
         auto test_prefill = [&]<unsigned TileM, unsigned TileN, unsigned RegM, unsigned RegN>(
                                 const char *kname, unsigned min_m) {
             if (d.m < min_m)
@@ -340,10 +339,8 @@ void run_shape(const char *op, unsigned n, unsigned k, const std::vector<unsigne
         HIP(hipMemcpyAsync(d_sx.as<float>() + m, &poison_sx, sizeof(float), hipMemcpyHostToDevice,
                            stream.handle));
 
-        run_mode<Grouped>("grouped", op, view, d_codes, d_params, d_a, d_sums, d_sx, d_out,
-                          stream.handle, check_cpu);
-        run_mode<Lut>("bf16_lut", op, view, d_codes, d_params, d_a, d_sums, d_sx, d_out,
-                      stream.handle, check_cpu);
+        run_grouped(op, view, d_codes, d_params, d_a, d_sums, d_sx, d_out, stream.handle,
+                    check_cpu);
     }
 }
 } // namespace

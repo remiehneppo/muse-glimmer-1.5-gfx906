@@ -145,7 +145,6 @@ struct DFlashStats {
 class MuseEngine {
     static constexpr int kGlobalQ4HeadsPerBlock = 8;
     Plan plan_;
-    Mode mode_;
     KvMode kv_mode_;
     Stream stream_;
     Buffer d_weights_;
@@ -182,7 +181,6 @@ class MuseEngine {
     bool rng_initialized_ = false;
 
     struct DecodeGraphKey {
-        Mode mode;
         KvMode kv_mode;
         int splits;
         bool fused_greedy;
@@ -216,18 +214,7 @@ class MuseEngine {
         return f;
     }
 
-    static const char *mode_name(Mode m) {
-        switch (m) {
-        case Mode::Meta:
-            return "meta";
-        case Mode::Lut:
-            return "bf16_lut";
-        case Mode::Grouped:
-            return "grouped";
-        default:
-            return "unknown";
-        }
-    }
+    static const char *mode_name() { return "grouped"; }
 
     template <class T> T *scratch_ptr(size_t offset) const {
         return reinterpret_cast<T *>(static_cast<char *>(d_scratch_.ptr) + offset);
@@ -258,22 +245,8 @@ class MuseEngine {
                  unsigned stride_a_words, const int32_t *sums, unsigned stride_sums,
                  const float *sx, unsigned m, unsigned n, unsigned k, float *out,
                  unsigned stride_out) {
-        switch (mode_) {
-        case Mode::Meta:
-            launch_projection<Mode::Meta>(stream_.handle, codes, params, a, stride_a_words, sums,
-                                          stride_sums, sx, m, n, k, out, stride_out);
-            break;
-        case Mode::Lut:
-            launch_projection<Mode::Lut>(stream_.handle, codes, params, a, stride_a_words, sums,
-                                         stride_sums, sx, m, n, k, out, stride_out);
-            break;
-        case Mode::Grouped:
-            launch_projection<Mode::Grouped>(stream_.handle, codes, params, a, stride_a_words, sums,
-                                             stride_sums, sx, m, n, k, out, stride_out);
-            break;
-        default:
-            throw std::invalid_argument("unsupported projection mode");
-        }
+        launch_projection(stream_.handle, codes, params, a, stride_a_words, sums, stride_sums, sx,
+                          m, n, k, out, stride_out);
     }
 
     void sync_rng(uint64_t seed) {
@@ -287,9 +260,9 @@ class MuseEngine {
     }
 
 public:
-    MuseEngine(const std::string &mi50_path, int capacity, int chunk, Mode mode,
-               bool verify_tensor_sha = false, KvMode kv_mode = KvMode::Fp16)
-        : plan_(capacity, chunk), mode_(mode), kv_mode_(kv_mode), prefix_(plan_) {
+    MuseEngine(const std::string &mi50_path, int capacity, int chunk,
+               bool verify_tensor_sha = false, KvMode kv_mode = KvMode::GlobalQ4)
+        : plan_(capacity, chunk), kv_mode_(kv_mode), prefix_(plan_) {
         auto t0 = std::chrono::steady_clock::now();
         size_t free_vram = require_mi50();
         size_t dev_free = 0, dev_total = 0;
@@ -447,7 +420,6 @@ public:
     }
 
     const Plan &plan() const { return plan_; }
-    Mode mode() const { return mode_; }
     KvMode kv_mode() const { return kv_mode_; }
     double cold_start_ms() const { return cold_start_ms_; }
     size_t peak_vram_bytes() const { return peak_vram_bytes_; }
@@ -512,7 +484,7 @@ public:
         if (lora_ != nullptr) {
             ak = AdapterKey{lora_->revision(), lora_->sha256(), "hip-fp32-v1", lora_scale_};
         }
-        return PrefixKey{model_revision_, "a40eef9-tok", layout, mode_name(mode_), ak};
+        return PrefixKey{model_revision_, "a40eef9-tok", layout, mode_name(), ak};
     }
 
     // Run 52 blocks starting at absolute `pos` for `ids.size() <= plan.chunk` tokens.
@@ -1101,9 +1073,8 @@ public:
     bool run_decode_device_step(int pos, const SamplerConfig &sampler) {
         int splits = decode_splits(pos);
         bool is_greedy = (sampler.temperature <= 0.0f || sampler.top_k == 1);
-        bool can_fused_greedy = is_greedy && (mode_ == Mode::Grouped);
-        DecodeGraphKey key{mode_,
-                           kv_mode_,
+        bool can_fused_greedy = is_greedy;
+        DecodeGraphKey key{kv_mode_,
                            splits,
                            can_fused_greedy,
                            is_greedy,
@@ -1261,8 +1232,7 @@ public:
                 (use_gpu_sampler && hip_graph_enabled_ && !hip_graph_failed_ &&
                  stats->graph_replays > 0)
                     ? 1
-                    : decode_step_launch_count(last_splits, is_greedy && mode_ == Mode::Grouped,
-                                               is_greedy);
+                    : decode_step_launch_count(last_splits, is_greedy, is_greedy);
             size_t free_vram = 0, total_vram = 0;
             HIP(hipMemGetInfo(&free_vram, &total_vram));
             peak_vram_bytes_ = std::max(peak_vram_bytes_, total_vram - free_vram);
@@ -1274,7 +1244,7 @@ public:
 
     DecodeProfile profile_decode(int pos, int token_id, int steps = 32, bool use_graph = true) {
         DecodeProfile prof{};
-        prof.mode = mode_name(mode_);
+        prof.mode = mode_name();
         prof.pos = pos;
         prof.steps = steps;
         prof.fused = true;
@@ -1320,7 +1290,6 @@ public:
         float *d_swiglu = scratch_ptr<float>(ws_.off_swiglu);
         float *d_swiglu_peaks = scratch_ptr<float>(ws_.off_swiglu_peaks);
         float *d_down = scratch_ptr<float>(ws_.off_down);
-        float *d_logits = scratch_ptr<float>(ws_.off_logits);
         int32_t *d_out_id = scratch_ptr<int32_t>(ws_.off_out_id);
 
         constexpr int kOpRepeats = 5;
@@ -1445,37 +1414,16 @@ public:
         prof.local_l0 = profile_layer(0);
         prof.global_l3 = profile_layer(3);
 
-        if (mode_ == Mode::Grouped) {
-            prof.lm_head_us = avg_op([&] {
-                int num_blocks = (vocab + 15) / 16;
-                hipLaunchKernelGGL(tiled_lm_head_greedy_stage1, dim3(num_blocks), dim3(128), 0,
-                                   stream_.handle, lm_head_codes_, lm_head_meta_,
-                                   reinterpret_cast<const uint32_t *>(d_a8), d_sums, d_sx, vocab,
-                                   d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>());
-                hipLaunchKernelGGL(greedy_stage2, dim3(1), dim3(256), 0, stream_.handle,
-                                   d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>(),
-                                   num_blocks, d_out_id, nullptr);
-            });
-        } else {
-            prof.lm_head_us = avg_op([&] {
-                project(lm_head_codes_, lm_head_meta_, reinterpret_cast<const uint32_t *>(d_a8),
-                        WorkspacePlan::kHidden / 4, d_sums, WorkspacePlan::kHidden / 256, d_sx, 1,
-                        vocab, WorkspacePlan::kHidden, d_logits, vocab);
-            });
-            prof.softcap_us = avg_op([&] {
-                hipLaunchKernelGGL(apply_softcap, dim3((vocab + 255) / 256), dim3(256), 0,
-                                   stream_.handle, d_logits, size_t(vocab));
-            });
-            prof.sample_us = avg_op([&] {
-                int num_blocks = (vocab + 255) / 256;
-                hipLaunchKernelGGL(logits_argmax_stage1, dim3(num_blocks), dim3(256), 0,
-                                   stream_.handle, d_logits, vocab, d_sample_vals_.as<float>(),
-                                   d_sample_ids_.as<int32_t>());
-                hipLaunchKernelGGL(greedy_stage2, dim3(1), dim3(256), 0, stream_.handle,
-                                   d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>(),
-                                   num_blocks, d_out_id, nullptr);
-            });
-        }
+        prof.lm_head_us = avg_op([&] {
+            int num_blocks = (vocab + 15) / 16;
+            hipLaunchKernelGGL(tiled_lm_head_greedy_stage1, dim3(num_blocks), dim3(128), 0,
+                               stream_.handle, lm_head_codes_, lm_head_meta_,
+                               reinterpret_cast<const uint32_t *>(d_a8), d_sums, d_sx, vocab,
+                               d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>());
+            hipLaunchKernelGGL(greedy_stage2, dim3(1), dim3(256), 0, stream_.handle,
+                               d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>(), num_blocks,
+                               d_out_id, nullptr);
+        });
 
         prof.projected_52_op_ms =
             (prof.embed_us + prof.local_l0.in_norm_us +
@@ -1488,8 +1436,7 @@ public:
         set_hip_graph(use_graph);
         SamplerConfig greedy_cfg{};
         int splits_g = decode_splits(pos + steps - 1);
-        int inner_launches =
-            decode_step_launch_count(splits_g, mode_ == Mode::Grouped, true);
+        int inner_launches = decode_step_launch_count(splits_g, true, true);
         prof.launches_per_step = use_graph ? 1 : inner_launches;
 
         // Re-seed device pos/tok and run one warmup step (which captures graph if enabled).

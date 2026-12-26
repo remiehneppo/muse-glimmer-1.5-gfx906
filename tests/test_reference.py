@@ -73,14 +73,18 @@ class Reference(unittest.TestCase):
 
     def test_fixture_and_score(self):
         with tempfile.TemporaryDirectory() as root:
-            folders = [Path(root) / mode for mode in MODES]
-            for folder, mode in zip(folders, MODES, strict=True):
+            folders = [Path(root) / "a", Path(root) / "b"]
+            for i, folder in enumerate(folders):
                 folder.mkdir()
                 ids = np.array([200000, 1, 202047])
                 logits = np.ones((3, 202048), "f4")
-                logits[-1, 1 if mode == "meta" else 2] = 3
+                logits[-1, 1 if i == 0 else 2] = 3
                 fixture(
-                    folder, ids, mode, {"final_norm": np.ones((3, 8), "f4")}, logits
+                    folder,
+                    ids,
+                    "grouped",
+                    {"final_norm": np.ones((3, 8), "f4")},
+                    logits,
                 )
             with self.assertRaisesRegex(
                 ValueError, "byte mismatch for head-0.npz:logits"

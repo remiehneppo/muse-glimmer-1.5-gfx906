@@ -75,11 +75,10 @@ __global__ void apply_softcap(float *logits, size_t count) {
         logits[i] = softcap_logit(logits[i]);
 }
 
-// Fused LM-head (M=1, K=6656, N=202048) + softcap + block-local greedy argmax.
+// Fused Grouped LM-head (M=1, K=6656, N=202048) + softcap + block-local greedy argmax.
 // Tie-breaking rule: smallest token ID wins (strictly `val > best_val || (val == best_val && id < best_id)`).
 // Block = 128 threads (4 rows per block). Grid = (ceil(N/4),).
 // Writes 1 (best_val, best_id) per block into partial buffers.
-template <Mode mode>
 __global__ void lm_head_greedy_stage1(const uint32_t *codes, const Params *params,
                                       const uint32_t *a, const int32_t *sums, float sx, int n,
                                       int groups, float *block_vals, int32_t *block_ids) {
@@ -87,7 +86,6 @@ __global__ void lm_head_greedy_stage1(const uint32_t *codes, const Params *param
     int row = int(blockIdx.x) * 4 + int(slot);
     bool valid = row < n;
 
-    __shared__ float lut[4][16];
     float total = 0.0f;
     for (int g = 0; g < groups; ++g) {
         size_t j = valid ? (size_t(row) * groups + g) : 0;
@@ -95,38 +93,11 @@ __global__ void lm_head_greedy_stage1(const uint32_t *codes, const Params *param
         float o = valid ? float(params[j].offset) : 0.0f;
         uint32_t w = valid ? codes[j * 32 + lane] : 0u;
         unsigned base = unsigned(g) * 64 + lane * 2;
-        if constexpr (mode == Grouped) {
-            int dot = valid ? lane_dot(w, a[base], a[base + 1]) : 0;
-            for (int d = 16; d; d /= 2)
-                dot += __shfl_down(dot, d, 32);
-            if (!lane && valid)
-                total += (dot + sums[g] * o) * s;
-        } else {
-            if constexpr (mode == Lut) {
-                if (lane < 16 && valid)
-                    lut[slot][lane] = lm_round_bf16((lane + o) * s);
-                __syncthreads();
-            }
-            float sum = 0.0f;
-            if (valid) {
-#pragma unroll
-                for (int half = 0; half < 2; ++half) {
-                    unsigned x = a[base + half];
-#pragma unroll
-                    for (int b = 0; b < 4; ++b) {
-                        int q = (w >> (b * 8 + half * 4)) & 15;
-                        float wt = (mode == Lut) ? lut[slot][q] : lm_round_bf16((q + o) * s);
-                        sum += wt * int8_t(x >> (8 * b));
-                    }
-                }
-            }
-            if constexpr (mode == Lut)
-                __syncthreads();
-            for (int d = 16; d; d /= 2)
-                sum += __shfl_down(sum, d, 32);
-            if (!lane && valid)
-                total += sum;
-        }
+        int dot = valid ? lane_dot(w, a[base], a[base + 1]) : 0;
+        for (int d = 16; d; d /= 2)
+            dot += __shfl_down(dot, d, 32);
+        if (!lane && valid)
+            total += (dot + sums[g] * o) * s;
     }
 
     __shared__ float slot_vals[4];

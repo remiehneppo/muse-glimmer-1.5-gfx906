@@ -10,8 +10,16 @@ from .bench_norm import run as run_cases
 from .checkpoint import REVISION, Checkpoint
 from .quant import activation, group_sums
 from .reference import BASE, TRACE, Graph, load_kernel, sigmoid
-from .replay import exact
 from .rows import FFN
+
+
+def _exact(name, expected, actual):
+    if (
+        expected.shape != actual.shape
+        or expected.dtype != actual.dtype
+        or expected.tobytes() != actual.tobytes()
+    ):
+        raise ValueError(f"{name}: byte mismatch")
 
 
 def encode(pairs):
@@ -69,14 +77,14 @@ def synthetic():
 
 
 def traces(root, fixtures, kernel):
-    graph = Graph(Checkpoint(root), "meta", load_kernel(kernel))
+    graph = Graph(Checkpoint(root), "grouped", load_kernel(kernel))
     for task in ("vi", "code", "tool"):
-        with np.load(fixtures / task / "meta" / "blocks.npz") as f:
+        with np.load(fixtures / task / "grouped" / "blocks.npz") as f:
             if (
                 f["revision"].item() != REVISION
-                or f["mode"].item() != "meta-a8-swaBF16-globalQ4"
+                or f["mode"].item() != "grouped-a8-swaBF16-globalQ4"
             ):
-                raise ValueError("unexpected Meta fixture")
+                raise ValueError("unexpected grouped fixture")
             for layer in TRACE:
                 base = f"{BASE}layers.{layer}."
                 x = graph.norm(
@@ -92,7 +100,7 @@ def traces(root, fixtures, kernel):
                 saved = f[f"blk.{layer}.swiglu"]
                 for token, row in enumerate(pairs):
                     data = encode(row)
-                    exact(
+                    _exact(
                         "swiglu",
                         saved[token],
                         np.frombuffer(data, "<f4", offset=row.nbytes),

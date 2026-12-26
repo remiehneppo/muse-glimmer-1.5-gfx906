@@ -100,7 +100,10 @@ def verify(source, path, specs, sources):
                     data = deinterleave(data)
                 for index, expected in enumerate(parts):
                     actual = data[index :: len(parts)]
-                    if not np.array_equal(actual.view("u1"), expected.view("u1")):
+                    if not np.array_equal(
+                        np.ascontiguousarray(actual).view("u1"),
+                        np.ascontiguousarray(expected).view("u1"),
+                    ):
                         raise ValueError(
                             f"inverse mismatch in {section} branch {index}"
                         )

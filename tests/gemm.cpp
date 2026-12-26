@@ -72,38 +72,27 @@ void check_gemm_case(unsigned m, unsigned n, unsigned k, unsigned pad_a, unsigne
     }
 
     const float sentinel = -99999.25f;
-    for (Mode mode : {Meta, Lut, Grouped}) {
-        std::vector<float> out(size_t(m) * stride_out, sentinel);
-        emulate_gemm(mode, m, n, k, codes.data(), params.data(), a.data(), stride_a, sums.data(),
-                     stride_sums, sx.data(), out.data(), stride_out);
+    std::vector<float> out(size_t(m) * stride_out, sentinel);
+    emulate_gemm(m, n, k, codes.data(), params.data(), a.data(), stride_a, sums.data(),
+                 stride_sums, sx.data(), out.data(), stride_out);
 
-        // Verify padding untouched and every token matches M=1 GEMV bit-for-bit.
-        for (unsigned tok = 0; tok < m; ++tok) {
-            for (unsigned p = n; p < stride_out; ++p)
-                assert(out[size_t(tok) * stride_out + p] == sentinel);
+    // Verify padding untouched and every token matches M=1 GEMV bit-for-bit.
+    for (unsigned tok = 0; tok < m; ++tok) {
+        for (unsigned p = n; p < stride_out; ++p)
+            assert(out[size_t(tok) * stride_out + p] == sentinel);
 
-            std::vector<float> single(n, sentinel);
-            emulate_gemm(mode, 1, n, k, codes.data(), params.data(), a.data() + size_t(tok) * stride_a,
-                         k, sums.data() + size_t(tok) * stride_sums, groups, sx.data() + tok,
-                         single.data(), n);
-            for (unsigned row = 0; row < n; ++row) {
-                float got = out[size_t(tok) * stride_out + row];
-                float exp = single[row];
-                assert(std::bit_cast<uint32_t>(got) == std::bit_cast<uint32_t>(exp));
-                if (tok % 4 == 0)
-                    assert(got == 0.0f);
-            }
+        std::vector<float> single(n, sentinel);
+        emulate_gemm(1, n, k, codes.data(), params.data(), a.data() + size_t(tok) * stride_a, k,
+                     sums.data() + size_t(tok) * stride_sums, groups, sx.data() + tok,
+                     single.data(), n);
+        for (unsigned row = 0; row < n; ++row) {
+            float got = out[size_t(tok) * stride_out + row];
+            float exp = single[row];
+            assert(std::bit_cast<uint32_t>(got) == std::bit_cast<uint32_t>(exp));
+            if (tok % 4 == 0)
+                assert(got == 0.0f);
         }
     }
-
-    // Meta and Lut must match bit-for-bit across all tokens.
-    std::vector<float> out_meta(size_t(m) * stride_out, sentinel);
-    std::vector<float> out_lut(size_t(m) * stride_out, sentinel);
-    emulate_gemm(Meta, m, n, k, codes.data(), params.data(), a.data(), stride_a, sums.data(),
-                 stride_sums, sx.data(), out_meta.data(), stride_out);
-    emulate_gemm(Lut, m, n, k, codes.data(), params.data(), a.data(), stride_a, sums.data(),
-                 stride_sums, sx.data(), out_lut.data(), stride_out);
-    assert(out_meta == out_lut);
 }
 } // namespace
 
@@ -114,45 +103,37 @@ int main() {
     }
     check_gemm_case(3, 8, 768, 16, 2, 5);
 
-    // Dispatch threshold & fallback tests (P2c-04)
+    // Dispatch threshold & fallback tests (Grouped-only)
     for (unsigned n : {8704u, 6656u, 39936u, 202048u}) {
         unsigned k = (n == 6656u) ? 4096u : 6656u;
-        assert(select_gemm_kernel(Mode::Grouped, 1, n, k) == GemmKernel::GemvTuned);
-        assert(select_gemm_kernel(Mode::Grouped, 2, n, k) == GemmKernel::SmallM2Lds);
-        assert(select_gemm_kernel(Mode::Grouped, 3, n, k) == GemmKernel::SmallM4Lds);
-        assert(select_gemm_kernel(Mode::Grouped, 4, n, k) == GemmKernel::SmallM4Lds);
-        assert(select_gemm_kernel(Mode::Grouped, 5, n, k) ==
+        assert(select_gemm_kernel(1, n, k) == GemmKernel::GemvTuned);
+        assert(select_gemm_kernel(2, n, k) == GemmKernel::SmallM2Lds);
+        assert(select_gemm_kernel(3, n, k) == GemmKernel::SmallM4Lds);
+        assert(select_gemm_kernel(4, n, k) == GemmKernel::SmallM4Lds);
+        assert(select_gemm_kernel(5, n, k) ==
                ((n >= 39936u) ? GemmKernel::Prefill8x64 : GemmKernel::Prefill8x16));
-        assert(select_gemm_kernel(Mode::Grouped, 8, n, k) ==
+        assert(select_gemm_kernel(8, n, k) ==
                ((n >= 39936u) ? GemmKernel::Prefill8x64 : GemmKernel::Prefill8x16));
-        assert(select_gemm_kernel(Mode::Grouped, 12, n, k) ==
+        assert(select_gemm_kernel(12, n, k) ==
                ((n == 202048u) ? GemmKernel::Prefill16x64 : GemmKernel::Prefill16x16));
-        assert(select_gemm_kernel(Mode::Grouped, 16, n, k) ==
+        assert(select_gemm_kernel(16, n, k) ==
                ((n == 202048u) ? GemmKernel::Prefill16x64 : GemmKernel::Prefill16x16));
-        assert(select_gemm_kernel(Mode::Grouped, 17, n, k) == GemmKernel::Prefill32x64);
-        assert(select_gemm_kernel(Mode::Grouped, 32, n, k) == GemmKernel::Prefill32x64);
-        assert(select_gemm_kernel(Mode::Grouped, 33, n, k) == GemmKernel::Prefill64x64);
-        assert(select_gemm_kernel(Mode::Grouped, 64, n, k) == GemmKernel::Prefill64x64);
-        assert(select_gemm_kernel(Mode::Grouped, 128, n, k) == GemmKernel::Prefill64x64);
+        assert(select_gemm_kernel(17, n, k) == GemmKernel::Prefill32x64);
+        assert(select_gemm_kernel(32, n, k) == GemmKernel::Prefill32x64);
+        assert(select_gemm_kernel(33, n, k) == GemmKernel::Prefill64x64);
+        assert(select_gemm_kernel(64, n, k) == GemmKernel::Prefill64x64);
+        assert(select_gemm_kernel(128, n, k) == GemmKernel::Prefill64x64);
     }
-    assert(select_gemm_kernel(Mode::Grouped, 1, 6656, 19968) == GemmKernel::GemvTuned);
-    assert(select_gemm_kernel(Mode::Grouped, 8, 6656, 19968) == GemmKernel::Prefill8x16);
-    assert(select_gemm_kernel(Mode::Grouped, 16, 6656, 19968) == GemmKernel::Prefill16x32);
-    assert(select_gemm_kernel(Mode::Grouped, 64, 6656, 19968) == GemmKernel::Prefill64x64);
-
-    // Non-grouped modes use SmallM across all M >= 5 (no gemm_ref fallback for M > 16)
-    assert(select_gemm_kernel(Mode::Lut, 1, 8704, 6656) == GemmKernel::GemvTuned);
-    assert(select_gemm_kernel(Mode::Lut, 8, 8704, 6656) == GemmKernel::SmallM8Lds);
-    assert(select_gemm_kernel(Mode::Lut, 16, 8704, 6656) == GemmKernel::SmallM8Lds);
-    assert(select_gemm_kernel(Mode::Lut, 21, 8704, 6656) == GemmKernel::SmallM8Lds);
-    assert(select_gemm_kernel(Mode::Lut, 64, 8704, 6656) == GemmKernel::SmallM8Lds);
-    assert(select_gemm_kernel(Mode::Meta, 32, 8704, 6656) == GemmKernel::SmallM8Lds);
+    assert(select_gemm_kernel(1, 6656, 19968) == GemmKernel::GemvTuned);
+    assert(select_gemm_kernel(8, 6656, 19968) == GemmKernel::Prefill8x16);
+    assert(select_gemm_kernel(16, 6656, 19968) == GemmKernel::Prefill16x32);
+    assert(select_gemm_kernel(64, 6656, 19968) == GemmKernel::Prefill64x64);
 
     // Unknown or invalid shapes fall back cleanly to Ref
-    assert(select_gemm_kernel(Mode::Grouped, 1, 1024, 6656) == GemmKernel::Ref);
-    assert(select_gemm_kernel(Mode::Grouped, 16, 1024, 512) == GemmKernel::Ref);
-    assert(select_gemm_kernel(Mode::Grouped, 0, 8704, 6656) == GemmKernel::Ref);
-    assert(select_gemm_kernel(Mode::Grouped, 1, 8704, 100) == GemmKernel::Ref);
+    assert(select_gemm_kernel(1, 1024, 6656) == GemmKernel::Ref);
+    assert(select_gemm_kernel(16, 1024, 512) == GemmKernel::Ref);
+    assert(select_gemm_kernel(0, 8704, 6656) == GemmKernel::Ref);
+    assert(select_gemm_kernel(1, 8704, 100) == GemmKernel::Ref);
 
     std::cout << "gemm host tests PASS\n";
     return 0;

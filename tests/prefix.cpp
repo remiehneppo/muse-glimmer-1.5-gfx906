@@ -6,7 +6,7 @@
 using namespace muse;
 
 int main() {
-    const PrefixKey base{"model", "tokenizer", "fp16", "meta", std::nullopt};
+    const PrefixKey base{"model", "tokenizer", "fp16", "grouped", std::nullopt};
     PrefixKey enabled = base;
     enabled.adapter = AdapterKey{"revision", "hash", "fp32-v1", 0.75f};
     PrefixState session(Plan(8192, 128));
@@ -46,7 +46,7 @@ int main() {
         case 4: other.model_revision = "other"; break;
         case 5: other.tokenizer_hash = "other"; break;
         case 6: other.kv_layout = "q4"; break;
-        case 7: other.arithmetic = "grouped"; break;
+        case 7: other.arithmetic = "other"; break;
         }
         cold(other);
         cold(enabled);

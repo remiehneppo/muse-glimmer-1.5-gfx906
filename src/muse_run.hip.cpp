@@ -14,16 +14,6 @@
 namespace {
 using namespace muse;
 
-Mode parse_mode(const std::string &s) {
-    if (s == "meta")
-        return Mode::Meta;
-    if (s == "bf16_lut")
-        return Mode::Lut;
-    if (s == "grouped")
-        return Mode::Grouped;
-    throw std::invalid_argument("unknown mode: " + s);
-}
-
 KvMode parse_kv_mode(const std::string &s) {
     if (s == "fp16")
         return KvMode::Fp16;
@@ -201,7 +191,7 @@ int main(int argc, char **argv) {
         std::string adapter_name;
         std::string adapters_dir = ".local/adapters";
         std::string mode_str = "grouped";
-        std::string kv_mode_str = "fp16";
+        std::string kv_mode_str = "q4";
         std::string ids_str;
         std::string dump_dir;
         std::string dump_dflash_dir;
@@ -347,12 +337,13 @@ int main(int argc, char **argv) {
             throw std::invalid_argument("--ids is required");
 
         chunk = std::min(chunk, capacity);
-        Mode mode = parse_mode(mode_str);
+        if (mode_str != "grouped")
+            throw std::invalid_argument("only --mode grouped is supported (ADR-0001)");
         KvMode kv_mode = parse_kv_mode(kv_mode_str);
         std::vector<int> ids = ids_str.empty() ? std::vector<int>{200000} : parse_ids(ids_str);
         SamplerConfig sampler{temp, top_k, top_p, seed};
 
-        MuseEngine engine(model_path, capacity, chunk, mode, verify_sha, kv_mode);
+        MuseEngine engine(model_path, capacity, chunk, verify_sha, kv_mode);
         std::unique_ptr<LoraAdapter> active_lora;
         if (!adapter_name.empty()) {
             active_lora = std::make_unique<LoraAdapter>(adapters_dir, adapter_name,
@@ -860,11 +851,9 @@ int main(int argc, char **argv) {
                     engine.forward_chunk(0, pids, true, &trace);
                     write_bin(out_dir / (mode_str + "_" + cfg.name + "_" + pname + "_logits.bin"),
                               trace.logits);
-                    if (mode_str == "grouped") {
-                        engine.reset();
-                        greedy_samples[pname][cfg.name] =
-                            engine.generate_tokens(pids, 24, SamplerConfig{});
-                    }
+                    engine.reset();
+                    greedy_samples[pname][cfg.name] =
+                        engine.generate_tokens(pids, 24, SamplerConfig{});
                 }
 
                 engine.reset();
@@ -891,8 +880,6 @@ int main(int argc, char **argv) {
             bool first_p = true;
             for (const auto &[pname, pids] : named_prompts) {
                 (void)pids;
-                if (mode_str != "grouped")
-                    break;
                 if (!first_p)
                     std::cout << ",";
                 first_p = false;

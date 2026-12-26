@@ -71,7 +71,7 @@ class AdapterTests(unittest.TestCase):
         b = np.array([[1], [2]], "f4")
         table = np.array([[2], [3], [5]], "f4")
         adapter = Adapter("test", 1, 1.0, {"o_proj": (a, b), EMBED: (table, b)})
-        graph = AdapterGraph(None, "meta")
+        graph = AdapterGraph(None, "grouped")
         x = np.array([[0.001, 1]], "f4")
         graph.select(adapter, 0.5)
         with patch.object(Graph, "linear", side_effect=lambda *_: np.zeros_like(x)):

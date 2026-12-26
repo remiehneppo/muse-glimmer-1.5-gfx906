@@ -13,10 +13,10 @@
 
 namespace muse {
 
-// CPU reference for multi-token W4A8 projection with arbitrary M and strides.
+// CPU reference for multi-token Grouped W4A8 projection with arbitrary M and strides.
 // A8 is [M, stride_a] (first K columns valid per row), sums is [M, stride_sums]
 // (first K/256 valid), sx is [M], and out is [M, stride_out] (first N written).
-inline void emulate_gemm(Mode mode, unsigned m, unsigned n, unsigned k, const uint32_t *codes,
+inline void emulate_gemm(unsigned m, unsigned n, unsigned k, const uint32_t *codes,
                          const Params *params, const int8_t *a, unsigned stride_a,
                          const int32_t *sums, unsigned stride_sums, const float *sx, float *out,
                          unsigned stride_out) {
@@ -35,43 +35,17 @@ inline void emulate_gemm(Mode mode, unsigned m, unsigned n, unsigned k, const ui
             for (unsigned g = 0; g < groups; ++g) {
                 unsigned j = row * groups + g;
                 float s = float(params[j].scale), o = float(params[j].offset);
-                if (mode == Grouped) {
-                    int32_t lanes[32];
-                    const int8_t *x = a_row + g * 256;
-                    for (unsigned l = 0; l < 32; ++l) {
-                        uint32_t pair[2];
-                        std::memcpy(pair, x + 8 * l, sizeof(pair));
-                        lanes[l] = lane_dot(codes[j * 32 + l], pair[0], pair[1]);
-                    }
-                    for (int d = 16; d; d /= 2)
-                        for (int i = 0; i < d; ++i)
-                            lanes[i] += lanes[i + d];
-                    total += (lanes[0] + s_row[g] * o) * s;
-                } else {
-                    float lanes[32] = {};
-                    float table[16];
-                    auto round_weight = [&](unsigned q) {
-                        uint32_t bits = std::bit_cast<uint32_t>((q + o) * s);
-                        bits += 0x7fffu + ((bits >> 16) & 1u);
-                        return std::bit_cast<float>(bits & 0xffff0000u);
-                    };
-                    if (mode == Lut)
-                        for (unsigned c = 0; c < 16; ++c)
-                            table[c] = round_weight(c);
-                    for (unsigned l = 0; l < 32; ++l) {
-                        uint32_t word = codes[j * 32 + l];
-                        for (unsigned i = 0; i < 8; ++i) {
-                            unsigned q = (word >> (8 * (i % 4) + 4 * (i / 4))) & 15u;
-                            unsigned col = g * 256 + l * 8 + i;
-                            float w = mode == Lut ? table[q] : round_weight(q);
-                            lanes[l] += w * a_row[col];
-                        }
-                    }
-                    for (int d = 16; d; d /= 2)
-                        for (int i = 0; i < d; ++i)
-                            lanes[i] += lanes[i + d];
-                    total += lanes[0];
+                int32_t lanes[32];
+                const int8_t *x = a_row + g * 256;
+                for (unsigned l = 0; l < 32; ++l) {
+                    uint32_t pair[2];
+                    std::memcpy(pair, x + 8 * l, sizeof(pair));
+                    lanes[l] = lane_dot(codes[j * 32 + l], pair[0], pair[1]);
                 }
+                for (int d = 16; d; d /= 2)
+                    for (int i = 0; i < d; ++i)
+                        lanes[i] += lanes[i + d];
+                total += (lanes[0] + s_row[g] * o) * s;
             }
             o_row[row] = total * scale_x;
         }
@@ -80,14 +54,8 @@ inline void emulate_gemm(Mode mode, unsigned m, unsigned n, unsigned k, const ui
 
 #ifdef __HIPCC__
 
-__device__ inline float gemm_round_bf16(float v) {
-    unsigned b = __float_as_uint(v);
-    return __uint_as_float((b + 0x7fffu + ((b >> 16) & 1u)) & 0xffff0000u);
-}
-
-// Reference multi-token kernel: 1D-equivalent GEMV over (row, tok) with stride support.
+// Reference multi-token Grouped kernel: 1D-equivalent GEMV over (row, tok) with stride support.
 // Block = 128 threads (4 rows x 32 lanes). Grid = (ceil(N/4), M).
-template <Mode mode>
 __global__ void gemm_ref(const uint32_t *codes, const Params *params, const uint32_t *a,
                          unsigned stride_a_words, const int32_t *sums, unsigned stride_sums,
                          const float *sx, unsigned m, unsigned n, unsigned groups, float *out,
@@ -97,7 +65,6 @@ __global__ void gemm_ref(const uint32_t *codes, const Params *params, const uint
     unsigned tok = blockIdx.y;
     if (tok >= m)
         return;
-    __shared__ float lut[4][16];
     const uint32_t *a_tok = a + size_t(tok) * stride_a_words;
     const int32_t *s_tok = sums + size_t(tok) * stride_sums;
     float total = 0;
@@ -108,38 +75,11 @@ __global__ void gemm_ref(const uint32_t *codes, const Params *params, const uint
         float o = valid_row ? float(params[j].offset) : 0.0f;
         uint32_t w = valid_row ? codes[j * 32 + lane] : 0u;
         unsigned base = g * 64 + lane * 2;
-        if constexpr (mode == Grouped) {
-            int dot = valid_row ? lane_dot(w, a_tok[base], a_tok[base + 1]) : 0;
-            for (int d = 16; d; d /= 2)
-                dot += __shfl_down(dot, d, 32);
-            if (!lane && valid_row)
-                total += (dot + s_tok[g] * o) * s;
-        } else {
-            if constexpr (mode == Lut) {
-                if (lane < 16 && valid_row)
-                    lut[slot][lane] = gemm_round_bf16((lane + o) * s);
-                __syncthreads();
-            }
-            float sum = 0;
-            if (valid_row) {
-#pragma unroll
-                for (int half = 0; half < 2; ++half) {
-                    unsigned x = a_tok[base + half];
-#pragma unroll
-                    for (int b = 0; b < 4; ++b) {
-                        int q = (w >> (b * 8 + half * 4)) & 15;
-                        float weight = mode == Lut ? lut[slot][q] : gemm_round_bf16((q + o) * s);
-                        sum += weight * int8_t(x >> (8 * b));
-                    }
-                }
-            }
-            if constexpr (mode == Lut)
-                __syncthreads();
-            for (int d = 16; d; d /= 2)
-                sum += __shfl_down(sum, d, 32);
-            if (!lane && valid_row)
-                total += sum;
-        }
+        int dot = valid_row ? lane_dot(w, a_tok[base], a_tok[base + 1]) : 0;
+        for (int d = 16; d; d /= 2)
+            dot += __shfl_down(dot, d, 32);
+        if (!lane && valid_row)
+            total += (dot + s_tok[g] * o) * s;
     }
     if (!lane && row < n)
         out[size_t(tok) * stride_out + row] = total * sx[tok];
@@ -149,7 +89,7 @@ __global__ void gemm_ref(const uint32_t *codes, const Params *params, const uint
 // Block = 128 threads (4 rows x 32 lanes). Grid = (ceil(N/4), ceil(M/TileM)).
 // Loads each W4 weight word and FP16 Params once and reuses across up to TileM tokens.
 // Strictly guards tok < m so odd M (e.g. M=15) never reads padding rows.
-template <Mode mode, unsigned TileM, bool UseLds>
+template <unsigned TileM, bool UseLds>
 __global__ void small_m_gemm(const uint32_t *codes, const Params *params, const uint32_t *a,
                              unsigned stride_a_words, const int32_t *sums, unsigned stride_sums,
                              const float *sx, unsigned m, unsigned n, unsigned groups, float *out,
@@ -162,7 +102,6 @@ __global__ void small_m_gemm(const uint32_t *codes, const Params *params, const 
     unsigned active_m = (m - tok_base) < TileM ? (m - tok_base) : TileM;
     bool valid_row = row < n;
 
-    __shared__ float lut[4][16];
     __shared__ uint32_t a_lds[UseLds ? TileM : 1][64];
 
     float total[TileM];
@@ -188,71 +127,25 @@ __global__ void small_m_gemm(const uint32_t *codes, const Params *params, const 
         uint32_t w = valid_row ? codes[j * 32 + lane] : 0u;
         unsigned base = g * 64 + lane * 2;
 
-        if constexpr (mode == Lut) {
-            if (lane < 16 && valid_row)
-                lut[slot][lane] = gemm_round_bf16((lane + o) * s);
-            __syncthreads();
-        }
-
-        if constexpr (mode == Grouped) {
 #pragma unroll
-            for (unsigned t = 0; t < TileM; ++t) {
-                int dot = 0;
-                if (t < active_m && valid_row) {
-                    uint32_t a0 = UseLds ? a_lds[t][lane * 2]
-                                         : a[size_t(tok_base + t) * stride_a_words + base];
-                    uint32_t a1 = UseLds ? a_lds[t][lane * 2 + 1]
-                                         : a[size_t(tok_base + t) * stride_a_words + base + 1];
-                    dot = lane_dot(w, a0, a1);
-                }
-                for (int d = 16; d; d /= 2)
-                    dot += __shfl_down(dot, d, 32);
-                if (!lane && t < active_m && valid_row) {
-                    int32_t sum_g = sums[size_t(tok_base + t) * stride_sums + g];
-                    total[t] += (dot + sum_g * o) * s;
-                }
+        for (unsigned t = 0; t < TileM; ++t) {
+            int dot = 0;
+            if (t < active_m && valid_row) {
+                uint32_t a0 = UseLds ? a_lds[t][lane * 2]
+                                     : a[size_t(tok_base + t) * stride_a_words + base];
+                uint32_t a1 = UseLds ? a_lds[t][lane * 2 + 1]
+                                     : a[size_t(tok_base + t) * stride_a_words + base + 1];
+                dot = lane_dot(w, a0, a1);
             }
-        } else {
-            // Pre-decode 8 weights for this lane once, then reuse across TileM tokens!
-            float wt[2][4];
-            if (valid_row) {
-#pragma unroll
-                for (int half = 0; half < 2; ++half) {
-#pragma unroll
-                    for (int b = 0; b < 4; ++b) {
-                        int q = (w >> (b * 8 + half * 4)) & 15;
-                        wt[half][b] = mode == Lut ? lut[slot][q] : gemm_round_bf16((q + o) * s);
-                    }
-                }
-            }
-#pragma unroll
-            for (unsigned t = 0; t < TileM; ++t) {
-                float sum = 0.0f;
-                if (t < active_m && valid_row) {
-                    uint32_t a_pair[2];
-                    if constexpr (UseLds) {
-                        a_pair[0] = a_lds[t][lane * 2];
-                        a_pair[1] = a_lds[t][lane * 2 + 1];
-                    } else {
-                        a_pair[0] = a[size_t(tok_base + t) * stride_a_words + base];
-                        a_pair[1] = a[size_t(tok_base + t) * stride_a_words + base + 1];
-                    }
-#pragma unroll
-                    for (int half = 0; half < 2; ++half) {
-                        unsigned x = a_pair[half];
-#pragma unroll
-                        for (int b = 0; b < 4; ++b)
-                            sum += wt[half][b] * int8_t(x >> (8 * b));
-                    }
-                }
-                for (int d = 16; d; d /= 2)
-                    sum += __shfl_down(sum, d, 32);
-                if (!lane && t < active_m && valid_row)
-                    total[t] += sum;
+            for (int d = 16; d; d /= 2)
+                dot += __shfl_down(dot, d, 32);
+            if (!lane && t < active_m && valid_row) {
+                int32_t sum_g = sums[size_t(tok_base + t) * stride_sums + g];
+                total[t] += (dot + sum_g * o) * s;
             }
         }
 
-        if constexpr (UseLds || mode == Lut)
+        if constexpr (UseLds)
             __syncthreads();
     }
 
@@ -265,7 +158,7 @@ __global__ void small_m_gemm(const uint32_t *codes, const Params *params, const 
 // 2D-tiled double-buffered prefill GEMM for Grouped W4A8 with K-group 256 pipeline.
 // Uses K_STEP = 64 columns (4 sub-steps per 256-group), 128-bit uint4 global loads,
 // transposed 16-byte-aligned LDS with ds_read_b128, and software-pipelined sub-steps.
-// Matches gemm_ref<Grouped> bit-for-bit with zero cross-lane shuffles.
+// Matches gemm_ref bit-for-bit with zero cross-lane shuffles.
 template <unsigned TileM, unsigned TileN, unsigned RegM, unsigned RegN>
 __global__ __launch_bounds__((TileM / RegM) * (TileN / RegN), 2) void gemm_prefill(
     const uint32_t *codes, const Params *params, const uint32_t *a, unsigned stride_a_words,

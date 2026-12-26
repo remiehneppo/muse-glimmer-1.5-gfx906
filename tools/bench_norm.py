@@ -58,9 +58,9 @@ def synthetic():
 def traces(root, fixtures):
     source = Checkpoint(root)
     for task in ("vi", "code", "tool"):
-        with np.load(fixtures / task / "meta" / "blocks.npz") as f:
+        with np.load(fixtures / task / "grouped" / "blocks.npz") as f:
             if f["revision"].item() != REVISION or not f["mode"].item().startswith(
-                "meta-"
+                "grouped-"
             ):
                 raise ValueError("unexpected trace")
             for i in (*TRACE, None):

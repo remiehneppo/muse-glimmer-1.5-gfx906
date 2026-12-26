@@ -1,4 +1,4 @@
-"""Short CPU traces for the projection paths of the pinned text model."""
+"""Short CPU traces for the grouped projection path of the pinned text model."""
 
 import argparse
 import ctypes
@@ -16,8 +16,8 @@ from .score import SHARD_ROWS
 
 BASE = "model.language_model."
 TRACE = (0, 1, 2, 3, 48, 51)
-MODES = ("meta", "grouped")  # Original fixture pair, still accepted by replay.
-KERNEL_MODES = {"meta": 0, "grouped": 1, "bf16_lut": 2}
+MODES = ("grouped",)
+KERNEL_MODES = {"grouped": 1}
 
 
 def bf16(x):
@@ -70,24 +70,9 @@ def load_kernel(path):
     return fn
 
 
-def decode_lut(packed, scale, offset):
-    """Expand only the current tile, using 16 BF16-rounded values per group."""
-    n, groups = scale.shape
-    codes = np.empty((n, groups * 256), dtype="u1")
-    codes[:, ::2] = packed & 15
-    codes[:, 1::2] = packed >> 4
-    levels = np.arange(16, dtype="f4")
-    values = bf16(
-        (levels + offset.astype("f4")[..., None]) * scale.astype("f4")[..., None]
-    )
-    return np.take_along_axis(values, codes.reshape(n, groups, 256), axis=2).reshape(
-        n, groups * 256
-    )
-
-
-def projection(packed, scale, offset, x, mode, kernel=None):
+def projection(packed, scale, offset, x, mode="grouped", kernel=None):
     if mode not in KERNEL_MODES:
-        raise ValueError("unknown arithmetic mode")
+        raise ValueError("only grouped arithmetic mode is supported")
     a, sx = activation(x)
     m, k = a.shape
     n = packed.shape[0]
@@ -105,14 +90,7 @@ def projection(packed, scale, offset, x, mode, kernel=None):
         ):
             raise ValueError("invalid group metadata")
     if kernel is None:
-        if mode == "grouped":
-            return project(interleave(packed), scale, offset, x)
-        dense = (
-            decode_lut(packed, scale, offset)
-            if mode == "bf16_lut"
-            else bf16_bits_to_fp32(decode_bf16(packed, scale, offset))
-        )
-        return (a.astype("f4") @ dense.T) * sx
+        return project(interleave(packed), scale, offset, x)
     out = np.empty((m, n), "f4")
     kernel(
         m,

@@ -6,10 +6,8 @@ from unittest.mock import patch
 import numpy as np
 
 from tools.audit_artifact import Artifact, audit, layout, restore
-from tools.audit_math import isolate
 from tools.container import write
 from tools.convert import convert, plan
-from tools.replay import exact
 
 
 class Audit(unittest.TestCase):
@@ -119,18 +117,3 @@ class Audit(unittest.TestCase):
             self.assertFalse(path.exists())
             convert(Source(), path)
             self.assertTrue(path.is_file())
-
-    def test_isolates_bf16(self):
-        rng = np.random.default_rng(906)
-        x = rng.normal(size=(3, 512)).astype("f4")
-        packed = rng.integers(256, size=(5, 256), dtype="u1")
-        offset = np.full((5, 2), -7.5, "f2")
-        for scale in (1.0, 0.0123):
-            m = isolate((packed, np.full((5, 2), scale, "f2"), offset), x, None)
-            self.assertLess(m["residual_after_bf16"], 1e-5)
-            if scale == 1:
-                self.assertEqual(m["bf16_vs_fp32"], 0)
-            else:
-                self.assertGreater(m["bf16_vs_fp32"], 1e-4)
-        with self.assertRaisesRegex(ValueError, "byte mismatch"):
-            exact("norm", np.array([0.0]), np.array([-0.0]))
