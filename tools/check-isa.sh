@@ -55,3 +55,13 @@ for pat in 'interleaved_gemvILj16E' 'small_m_gemm' 'gemm_prefillILj8E' 'gemm_pre
 done
 grep -q 'w4a16_gemm' "$out/w4a16.metadata"
 grep -q 'tiled_lm_head_greedy_stage1' "$out/muse_run.metadata"
+
+# The runtime shares K/V across two heads without rounding Q. Check the
+# compensated dot2 candidates in the benchmark itself, not just the probe.
+grep -q 'wave_attentionI6__halfLi2ELb0E' "$out/muse_run.metadata"
+for heads in 2 4; do
+    awk -v name="wave_attentionI6__halfLi${heads}ELb1E" '
+        />:/ {active = index($0, name)}
+        active && $1 == "v_dot2_f32_f16" {found = 1}
+        END {exit !found}' "$out/attention.isa"
+done

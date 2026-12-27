@@ -8,6 +8,14 @@ namespace muse {
 // A subgroup reads a whole key. Each FP16 lane owns 8 components, each
 // Q4 lane owns half of one 32-component group. For Q4, factor the common
 // scale and offset out of the dot product and the weighted V accumulation.
+using WaveHalf2 = _Float16 __attribute__((ext_vector_type(2)));
+
+// A single half loses too much precision after Q normalization and RoPE.
+// Keep the rounding residual as a second half for the paired dot.
+struct WaveQueryPair {
+    WaveHalf2 hi, lo;
+};
+
 struct WaveHalf {
     __half2 h[4];
 
@@ -22,6 +30,18 @@ struct WaveHalf {
             float2 f = __half22float2(h[i]);
             s = fmaf(q[2 * i], f.x, s);
             s = fmaf(q[2 * i + 1], f.y, s);
+        }
+        return s;
+    }
+
+    __device__ float dot(const WaveQueryPair *q, float) const {
+        float s = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            WaveHalf2 k;
+            __builtin_memcpy(&k, &h[i], sizeof(k));
+            s = __builtin_amdgcn_fdot2(q[i].hi, k, s, false);
+            s = __builtin_amdgcn_fdot2(q[i].lo, k, s, false);
         }
         return s;
     }
@@ -68,10 +88,18 @@ struct WaveQ4 {
     }
 };
 
-// One Wave64 processes one partition. With enough partitions, two adjacent
-// Q heads share their K/V loads and unpacking. The pair needs more registers
-// per lane. A two-wave minimum lets both Q4 variants avoid scratch spills.
-template <typename KV, int Heads = 1>
+// Within each 16-lane subgroup, XOR 8 is a half-row rotation and
+// XOR 2 and 1 permute lanes inside each quad. XOR 4 uses DS swizzle.
+__device__ inline float sum_half_score(float x) {
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x128, 15, 15, 0));
+    x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 31 | (4 << 10)));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4e, 15, 15, 0));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0xb1, 15, 15, 0));
+    return x;
+}
+
+// A Wave64 processes one partition. Adjacent heads reuse K/V within a KV head.
+template <typename KV, int Heads = 1, bool Paired = false>
 __global__ __launch_bounds__(64, 2) void wave_attention(
     const float *__restrict__ q, const KV *__restrict__ keys, const KV *__restrict__ values,
     float *__restrict__ pm, float *__restrict__ pl, float *__restrict__ po, int pos,
@@ -80,19 +108,29 @@ __global__ __launch_bounds__(64, 2) void wave_attention(
     constexpr bool q4 = std::is_same_v<KV, KvQ4Group>;
     using Vector = std::conditional_t<q4, WaveQ4, WaveHalf>;
     constexpr int lanes = q4 ? 8 : 16, width = kHeadDim / lanes, stride = 64 / lanes;
-    static_assert(Heads == 1 || (q4 && Heads == 2));
+    static_assert(Heads == 1 || Heads == 2 || (!q4 && Heads == 4));
     static_assert((kNumQHeads / kNumKVHeads) % Heads == 0);
     int head_base = blockIdx.x * Heads, seg = blockIdx.z, lane = threadIdx.x % lanes;
     int kv_head = head_base / (kNumQHeads / kNumKVHeads);
     auto ranges = key_ranges(device_pos ? *device_pos : pos, slots, local, seg, splits);
 
-    float query[Heads][width], q_sum[Heads] = {};
+    static_assert(!Paired || (!q4 && Heads > 1));
+    using Query = std::conditional_t<Paired, WaveQueryPair, float>;
+    Query query[Heads][Paired ? width / 2 : width];
+    float q_sum[Heads] = {};
 #pragma unroll
     for (int g = 0; g < Heads; ++g) {
 #pragma unroll
         for (int i = 0; i < width; ++i) {
-            query[g][i] = q[(head_base + g) * kHeadDim + lane * width + i] * (kInvSqrtHeadDim * log2e);
-            q_sum[g] += query[g][i];
+            float x = q[(head_base + g) * kHeadDim + lane * width + i] * (kInvSqrtHeadDim * log2e);
+            if constexpr (Paired) {
+                auto &pair = query[g][i / 2];
+                pair.hi[i % 2] = _Float16(x);
+                pair.lo[i % 2] = _Float16(x - float(pair.hi[i % 2]));
+            } else {
+                query[g][i] = x;
+                q_sum[g] += x;
+            }
         }
     }
     float acc[Heads][width] = {};
@@ -117,12 +155,19 @@ __global__ __launch_bounds__(64, 2) void wave_attention(
                 score[g][u] = k[u].dot(query[g], q_sum[g]);
         }
 #pragma unroll
-        for (int d = lanes / 2; d > 0; d >>= 1)
+        for (int u = 0; u < Tile; ++u) {
 #pragma unroll
-            for (int u = 0; u < Tile; ++u)
+            for (int g = 0; g < Heads; ++g) {
+                float &x = score[g][u];
+                if constexpr (!q4 && Heads > 1) {
+                    x = sum_half_score(x);
+                } else {
 #pragma unroll
-                for (int g = 0; g < Heads; ++g)
-                    score[g][u] += __shfl_xor(score[g][u], d, lanes);
+                    for (int d = lanes / 2; d > 0; d >>= 1)
+                        x += __shfl_xor(x, d, lanes);
+                }
+            }
+        }
 
 #pragma unroll
         for (int g = 0; g < Heads; ++g) {
@@ -130,7 +175,7 @@ __global__ __launch_bounds__(64, 2) void wave_attention(
 #pragma unroll
             for (int u = 0; u < Tile; ++u)
                 next = fmaxf(next, score[g][u]);
-            // With two heads, skip the exact scale-by-one when the max is unchanged.
+            // With multiple heads, skip the exact scale-by-one when the max is unchanged.
             if (Heads == 1 || next > peak[g]) {
                 float scale = exp2f(peak[g] - next);
                 peak[g] = next;
@@ -157,8 +202,9 @@ __global__ __launch_bounds__(64, 2) void wave_attention(
         auto span = part ? ranges.second : ranges.first;
         int t = 0;
         // Full tiles keep the wave active. In the tail, complete subgroups participate.
-        for (; t + 2 * stride <= span.length; t += 2 * stride)
-            update.template operator()<2>(span.first + t + threadIdx.x / lanes);
+        constexpr int tile = Paired && Heads == 2 ? 4 : 2;
+        for (; t + tile * stride <= span.length; t += tile * stride)
+            update.template operator()<tile>(span.first + t + threadIdx.x / lanes);
         for (t += threadIdx.x / lanes; t < span.length; t += stride)
             update.template operator()<1>(span.first + t);
     }
@@ -199,13 +245,13 @@ template <typename KV>
 inline void launch_wave_attention(hipStream_t stream, const float *q, const KV *k, const KV *v,
                                   float *pm, float *pl, float *po, int pos, const int32_t *device_pos,
                                   int slots, bool local, int splits) {
-    if constexpr (std::is_same_v<KV, KvQ4Group>) {
-        if (q4_heads_per_wave(splits) == 2) {
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(wave_attention<KV, 2>), dim3(kNumQHeads / 2, 1, splits),
-                               64, 0, stream, q, k, v, pm, pl, po, pos, device_pos, slots, local,
-                               splits);
-            return;
-        }
+    constexpr bool q4 = std::is_same_v<KV, KvQ4Group>;
+    // At eight SWA splits a pair underfills the MI50. Use the FP32
+    // query pair from 16 splits on, keeping the original two-key tile.
+    if (q4 ? q4_heads_per_wave(splits) == 2 : local && splits >= 16) {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(wave_attention<KV, 2>), dim3(kNumQHeads / 2, 1, splits),
+                           64, 0, stream, q, k, v, pm, pl, po, pos, device_pos, slots, local, splits);
+        return;
     }
     hipLaunchKernelGGL(wave_attention<KV>, dim3(kNumQHeads, 1, splits), 64, 0, stream, q, k, v, pm, pl,
                        po, pos, device_pos, slots, local, splits);
