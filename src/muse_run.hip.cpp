@@ -691,6 +691,23 @@ int main(int argc, char **argv) {
             if (out_p != out_g_off)
                 throw std::runtime_error("HIP Graph prefix append mismatch");
 
+            // A callback stop must consume exactly the same KV and RNG
+            // as a hard token limit, even during graph replay.
+            auto stop_prompt = make_repeated_prompt(ids, 32);
+            engine.reset();
+            auto limited = engine.generate_tokens(stop_prompt, 4, tok_cfg);
+            auto expected = engine.snapshot();
+            engine.reset();
+            std::vector<int> emitted;
+            auto stopped = engine.generate_tokens(stop_prompt, 8, tok_cfg, nullptr, {}, [&](int id) {
+                emitted.push_back(id);
+                return emitted.size() < 4;
+            });
+            auto actual = engine.snapshot();
+            if (stopped != limited || emitted != limited || expected.rng != actual.rng ||
+                expected.prefix.ids() != actual.prefix.ids())
+                throw std::runtime_error("callback stop changed decode state");
+
             std::cout << std::fixed << std::setprecision(2)
                       << "{\"hip_graph_parity\":true,\"mode\":\"" << mode_str << "\""
                       << ",\"greedy_steps\":" << steps
@@ -705,7 +722,7 @@ int main(int argc, char **argv) {
                       << ",\"topk_replays\":" << s_on.graph_replays
                       << ",\"splitk_boundary_exact\":true,\"splitk_captures\":"
                       << b_on.graph_captures << ",\"splitk_replays\":" << b_on.graph_replays
-                      << ",\"prefix_reset_exact\":true}\n";
+                      << ",\"callback_stop_exact\":true,\"prefix_reset_exact\":true}\n";
             return 0;
         }
 

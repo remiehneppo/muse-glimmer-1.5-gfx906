@@ -24,19 +24,20 @@ void measure(const SwiCase &c, hipStream_t stream, std::ostream &log) {
                                                codes.as<int8_t>(), sums.as<int32_t>());
         HIP(hipGetLastError());
     };
-    auto check = [&](bool fused, bool deployed = false) {
+    enum class Path { Split, Fused, Engine };
+    auto check = [&](Path path) {
         Activation out(ffn);
         HIP(hipMemsetAsync(z.ptr, 0xff, ffn * sizeof(float), stream));
         HIP(hipMemsetAsync(peaks.ptr, 0xff, tiles * sizeof(float), stream));
         HIP(hipMemsetAsync(sx.ptr, 0xff, sizeof(float), stream));
         HIP(hipMemsetAsync(codes.ptr, 0x80, ffn, stream));
         HIP(hipMemsetAsync(sums.ptr, 0x80, tiles * sizeof(int32_t), stream));
-        if (deployed) {
+        if (path == Path::Engine) {
             launch_swiglu_a8(stream, pairs.as<float>(), 1, ffn, z.as<float>(), peaks.as<float>(),
                               sx.as<float>(), codes.as<int8_t>(), sums.as<int32_t>());
             HIP(hipGetLastError());
         } else {
-            run(fused);
+            run(path == Path::Fused);
         }
         std::array<float, tiles> maxima;
         HIP(hipMemcpyAsync(maxima.data(), peaks.ptr, sizeof(maxima), hipMemcpyDeviceToHost, stream));
@@ -53,10 +54,13 @@ void measure(const SwiCase &c, hipStream_t stream, std::ostream &log) {
         }
         return out;
     };
-    auto split = check(false);
-    auto fused = check(true);
+    auto split = check(Path::Split);
+    auto fused = check(Path::Fused);
     c.verify(split, fused, log);
-    check(true, true).compare(split);
+    auto deployed = check(Path::Engine);
+    deployed.compare(split);
+    if (std::memcmp(deployed.norm.data(), split.norm.data(), ffn * sizeof(float)))
+        throw std::runtime_error("engine SwiGLU differs from split path");
     Event start, stop;
     std::array<std::vector<double>, 2> times;
     for (int i = 0; i < 12; ++i) run(i % 2);
