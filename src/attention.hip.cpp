@@ -75,12 +75,15 @@ template <class KV> void check_prefill(int pos, int m, int splits, bool local) {
     upload(v, values, stream);
     size_t bytes = size_t(count) * (kHeadDim + 2) * sizeof(float);
     states.allocate(bytes);
+    constexpr int reference_mode = -1, runtime_mode = 0;
     auto run = [&](int tile, bool paired = false) {
+        if (paired && (!std::is_same_v<KV, __half> || (tile != 4 && tile != 8)))
+            throw std::invalid_argument("paired prefill requires FP16 and TileQ 4 or 8");
         float *pm = states.as<float>(), *pl = pm + count, *po = pl + count;
         // With one partition, the gated output replaces the unused partials.
         float *out = splits == 1 ? po : nullptr;
         HIP(hipMemsetAsync(states.ptr, 0, bytes, stream));
-        if (tile > 1) {
+        if (tile == 2 || tile == 4 || tile == 8) {
             auto kernel = tile == 2 ? prefill_attention<KV, 8, 2>
                                     : (tile == 4 ? prefill_attention<KV, 8, 4>
                                                  : prefill_attention<KV, 8, 8>);
@@ -92,9 +95,11 @@ template <class KV> void check_prefill(int pos, int m, int splits, bool local) {
             hipLaunchKernelGGL(kernel, dim3(kNumKVHeads, (m + tile - 1) / tile, splits),
                                kHeadsPerKV * 8 * tile, 0, stream, q.as<float>(), k.as<KV>(),
                                v.as<KV>(), g.as<float>(), out, pm, pl, po, pos, slots, local, splits, m);
-        } else if (tile)
+        } else if (tile == runtime_mode)
             launch_prefill_attention(stream, q.as<float>(), k.as<KV>(), v.as<KV>(), g.as<float>(), out,
                                      pm, pl, po, pos, m, slots, local, splits);
+        else if (tile != reference_mode)
+            throw std::invalid_argument("unknown prefill test configuration");
         else if constexpr (std::is_same_v<KV, __half>)
             hipLaunchKernelGGL(attention_fp16<4>, dim3(kNumQHeads / 4, m, splits), 256, 0, stream,
                                q.as<float>(), k.as<KV>(), v.as<KV>(), g.as<float>(), out, pm, pl, po,
@@ -109,8 +114,8 @@ template <class KV> void check_prefill(int pos, int m, int splits, bool local) {
         HIP(hipStreamSynchronize(stream));
         return data;
     };
-    auto reference = run(0);
-    for (int tile : {1, 2, 4, 8})
+    auto reference = run(reference_mode);
+    for (int tile : {runtime_mode, 2, 4, 8})
         if (std::memcmp(run(tile).data(), reference.data(), bytes) != 0)
             throw std::runtime_error("prefill attention differs at pos " + std::to_string(pos) +
                                      " tile=" + std::to_string(tile) +
