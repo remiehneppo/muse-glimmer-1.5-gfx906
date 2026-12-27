@@ -16,6 +16,7 @@
 #include "session_cache.hpp"
 #include "kv_transfer.hpp"
 #include <functional>
+#include <memory>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -154,6 +155,10 @@ class MuseEngine {
     KvMode kv_mode_;
     const bool adaptive_split_k_;
     Stream stream_;
+    // Graph replay writes one ID before the host observes stream completion.
+    // Keep the mapping stable for the engine lifetime, including graph recapture.
+    std::unique_ptr<int32_t, decltype(&hipHostFree)> host_token_{nullptr, hipHostFree};
+    int32_t *mapped_token_ = nullptr;
     Buffer d_weights_;
     Buffer d_norms_;
     Buffer d_kv_;
@@ -292,6 +297,27 @@ class MuseEngine {
         }
     }
 
+    // The single-CU reduction wins for four splits. LoRA needs the
+    // original gated FP32 vector, and longer contexts need more CUs.
+    bool fuse_decode_attention(int splits) const {
+        return splits == kFusedSplits && !lora_;
+    }
+
+    void finish_decode_attention(int splits, const float *pm, const float *pl, const float *po,
+                                 const float *qkvg, float *out, float *sx, int8_t *a8,
+                                 int32_t *sums) {
+        if (fuse_decode_attention(splits)) {
+            hipLaunchKernelGGL(attention_reduce_a8, 1, kAttentionA8Threads, 0, stream_.handle,
+                               pm, pl, po, qkvg, sx, a8, sums);
+            return;
+        }
+        if (splits > 1)
+            hipLaunchKernelGGL(attention_splitk_reduce, kNumQHeads, kHeadDim, 0, stream_.handle,
+                               pm, pl, po, qkvg, out, 1, splits);
+        hipLaunchKernelGGL(attention_a8, 1, kAttentionA8Threads, 0, stream_.handle,
+                           out, sx, a8, sums);
+    }
+
     AttentionSplits splits_for(int pos, int m = 1) const {
         return attention_splits(pos, m, adaptive_split_k_);
     }
@@ -314,6 +340,11 @@ public:
           prefix_(plan_) {
         auto t0 = std::chrono::steady_clock::now();
         size_t free_vram = require_mi50();
+        void *host = nullptr, *mapped = nullptr;
+        HIP(hipHostMalloc(&host, sizeof(int32_t), hipHostMallocMapped));
+        host_token_.reset(static_cast<int32_t *>(host));
+        HIP(hipHostGetDevicePointer(&mapped, host, 0));
+        mapped_token_ = static_cast<int32_t *>(mapped);
         size_t dev_free = 0, dev_total = 0;
         HIP(hipMemGetInfo(&dev_free, &dev_total));
         total_vram_bytes_ = dev_total;
@@ -756,13 +787,8 @@ public:
                     unsigned(m), WorkspacePlan::kGateUpCols, WorkspacePlan::kHidden, d_gate_up,
                     WorkspacePlan::kGateUpCols);
             if (use_fused && m <= 16) {
-                int groups_ffn = int(WorkspacePlan::kFfnHidden) / 256;
-                hipLaunchKernelGGL(batched_swiglu_stage1, dim3(groups_ffn, m), dim3(256), 0,
-                                   stream_.handle, d_gate_up, int(WorkspacePlan::kFfnHidden),
-                                   d_swiglu, d_swiglu_peaks);
-                hipLaunchKernelGGL(batched_swiglu_a8_stage2, dim3(groups_ffn, m), dim3(256), 0,
-                                   stream_.handle, d_swiglu, d_swiglu_peaks,
-                                   int(WorkspacePlan::kFfnHidden), d_sx, d_a8, d_sums);
+                launch_swiglu_a8(stream_.handle, d_gate_up, m, WorkspacePlan::kFfnHidden,
+                                  d_swiglu, d_swiglu_peaks, d_sx, d_a8, d_sums);
             } else {
                 hipLaunchKernelGGL(batched_swiglu_a8, dim3(m), dim3(256), 0, stream_.handle,
                                    d_gate_up, m, int(WorkspacePlan::kFfnHidden), d_swiglu, d_sx,
@@ -994,7 +1020,6 @@ public:
                            layers_[0].in_norm, 1, int(WorkspacePlan::kHidden), 1e-5f, true, d_norm,
                            d_sx, d_a8, d_sums);
 
-        const int groups_ffn = int(WorkspacePlan::kFfnHidden) / 256;
         for (int i = 0; i < int(WorkspacePlan::kLayers); ++i) {
             const auto &lw = layers_[size_t(i)];
             bool local = (i % 4) != 3;
@@ -1020,14 +1045,8 @@ public:
                 attend(d_q, k_cache, v_cache, d_qkvg, d_attn_out, d_pm, d_pl, d_po, 0, 1, d_decode_pos,
                        slots, local, layer_splits);
             }
-            if (layer_splits > 1) {
-                hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, 1), kHeadDim, 0,
-                                   stream_.handle, d_pm, d_pl, d_po, d_qkvg, d_attn_out, 1,
-                                   layer_splits);
-            }
-
-            hipLaunchKernelGGL(attention_a8, dim3(1), dim3(kAttentionA8Threads), 0, stream_.handle,
-                               d_attn_out, d_sx, d_a8, d_sums);
+            finish_decode_attention(layer_splits, d_pm, d_pl, d_po, d_qkvg, d_attn_out,
+                                    d_sx, d_a8, d_sums);
             project(lw.o_codes, lw.o_meta, reinterpret_cast<const uint32_t *>(d_a8), 4096 / 4,
                     d_sums, 4096 / 256, d_sx, 1, WorkspacePlan::kHidden, 4096, d_o_out,
                     WorkspacePlan::kHidden);
@@ -1050,12 +1069,8 @@ public:
                     WorkspacePlan::kHidden / 4, d_sums, WorkspacePlan::kHidden / 256, d_sx, 1,
                     WorkspacePlan::kGateUpCols, WorkspacePlan::kHidden, d_gate_up,
                     WorkspacePlan::kGateUpCols);
-            hipLaunchKernelGGL(batched_swiglu_stage1, dim3(groups_ffn, 1), dim3(256), 0,
-                               stream_.handle, d_gate_up, int(WorkspacePlan::kFfnHidden), d_swiglu,
-                               d_swiglu_peaks);
-            hipLaunchKernelGGL(batched_swiglu_a8_stage2, dim3(groups_ffn, 1), dim3(256), 0,
-                               stream_.handle, d_swiglu, d_swiglu_peaks,
-                               int(WorkspacePlan::kFfnHidden), d_sx, d_a8, d_sums);
+            launch_swiglu_a8(stream_.handle, d_gate_up, 1, WorkspacePlan::kFfnHidden,
+                              d_swiglu, d_swiglu_peaks, d_sx, d_a8, d_sums);
             project(lw.down_codes, lw.down_meta, reinterpret_cast<const uint32_t *>(d_a8),
                     WorkspacePlan::kFfnHidden / 4, d_sums, WorkspacePlan::kFfnHidden / 256, d_sx, 1,
                     WorkspacePlan::kHidden, WorkspacePlan::kFfnHidden, d_down,
@@ -1119,12 +1134,13 @@ public:
         }
 
         hipLaunchKernelGGL(decode_step_epilogue, dim3(1), dim3(1), 0, stream_.handle, d_decode_pos,
-                           d_decode_tok, d_out_id);
+                           d_decode_tok, d_out_id, mapped_token_);
     }
 
     int decode_step_launch_count(AttentionSplits splits, bool can_use_fused_greedy) const {
-        int extra_splitk = (splits.local > 1 ? int(WorkspacePlan::kLocalLayers) : 0) +
-                           (splits.global > 1 ? int(WorkspacePlan::kGlobalLayers) : 0);
+        auto separate_reduce = [&](int n) { return n > 1 && !fuse_decode_attention(n); };
+        int extra_splitk = (separate_reduce(splits.local) ? int(WorkspacePlan::kLocalLayers) : 0) +
+                           (separate_reduce(splits.global) ? int(WorkspacePlan::kGlobalLayers) : 0);
         int lm_launches = can_use_fused_greedy ? 2 : 4;
         int extra_lora = (lora_ != nullptr) ? (52 * 4) : 0;
         return 2 + 52 * 11 + extra_splitk + lm_launches + extra_lora + 1;
@@ -1275,13 +1291,10 @@ public:
                 prefix_.forward(std::span<const int>(&token, 1), [&](int pos, std::span<const int>) {
                     return run_decode_device_step(pos, sampler);
                 });
-                int32_t next_tok = -1;
-                HIP(hipMemcpyAsync(&next_tok, scratch_ptr<int32_t>(ws_.off_out_id), sizeof(int32_t),
-                                   hipMemcpyDeviceToHost, stream_.handle));
                 HIP(hipStreamSynchronize(stream_.handle));
                 auto s1 = std::chrono::steady_clock::now();
                 step_times_ms.push_back(std::chrono::duration<double, std::milli>(s1 - s0).count());
-                token = next_tok;
+                token = *host_token_;
                 out.push_back(token);
                 if (emit && !emit(token))
                     limit = int(out.size());
@@ -1451,16 +1464,24 @@ public:
                            d_decode_pos, slots, local, splits);
                 }
             });
-            if (splits > 1) {
+            if (fuse_decode_attention(splits)) {
+                // Include quantization in splitk_us when it shares the launch.
                 lp.splitk_us = avg_op([&] {
-                    hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, 1), kHeadDim, 0,
-                                       stream_.handle, d_pm, d_pl, d_po, d_qkvg, d_attn_out, 1, splits);
+                    finish_decode_attention(splits, d_pm, d_pl, d_po, d_qkvg, d_attn_out,
+                                            d_sx, d_a8, d_sums);
+                });
+            } else {
+                if (splits > 1) {
+                    lp.splitk_us = avg_op([&] {
+                        hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, 1), kHeadDim, 0,
+                                           stream_.handle, d_pm, d_pl, d_po, d_qkvg, d_attn_out, 1, splits);
+                    });
+                }
+                lp.a8_us = avg_op([&] {
+                    hipLaunchKernelGGL(attention_a8, dim3(1), dim3(kAttentionA8Threads), 0, stream_.handle,
+                                       d_attn_out, d_sx, d_a8, d_sums);
                 });
             }
-            lp.a8_us = avg_op([&] {
-                hipLaunchKernelGGL(attention_a8, dim3(1), dim3(kAttentionA8Threads), 0, stream_.handle,
-                                   d_attn_out, d_sx, d_a8, d_sums);
-            });
             lp.o_us = avg_op([&] {
                 project(lw.o_codes, lw.o_meta, reinterpret_cast<const uint32_t *>(d_a8), 4096 / 4,
                         d_sums, 4096 / 256, d_sx, 1, WorkspacePlan::kHidden, 4096, d_o_out,
@@ -1478,13 +1499,8 @@ public:
                         WorkspacePlan::kHidden, d_gate_up, WorkspacePlan::kGateUpCols);
             });
             lp.swiglu_us = avg_op([&] {
-                int groups_ffn = int(WorkspacePlan::kFfnHidden) / 256;
-                hipLaunchKernelGGL(batched_swiglu_stage1, dim3(groups_ffn, 1), dim3(256), 0,
-                                   stream_.handle, d_gate_up, int(WorkspacePlan::kFfnHidden),
-                                   d_swiglu, d_swiglu_peaks);
-                hipLaunchKernelGGL(batched_swiglu_a8_stage2, dim3(groups_ffn, 1), dim3(256), 0,
-                                   stream_.handle, d_swiglu, d_swiglu_peaks,
-                                   int(WorkspacePlan::kFfnHidden), d_sx, d_a8, d_sums);
+                launch_swiglu_a8(stream_.handle, d_gate_up, 1, WorkspacePlan::kFfnHidden,
+                                  d_swiglu, d_swiglu_peaks, d_sx, d_a8, d_sums);
             });
             lp.down_us = avg_op([&] {
                 project(lw.down_codes, lw.down_meta, reinterpret_cast<const uint32_t *>(d_a8),
@@ -1542,12 +1558,9 @@ public:
         wall_times.reserve(size_t(steps));
         for (int s = 0; s < steps; ++s) {
             int cur_pos = pos + 1 + s;
-            int32_t next_tok = -1;
             auto w0 = std::chrono::steady_clock::now();
             HIP(hipEventRecord(ev0.handle, stream_.handle));
             run_decode_device_step(cur_pos, greedy_cfg);
-            HIP(hipMemcpyAsync(&next_tok, d_out_id, sizeof(int32_t), hipMemcpyDeviceToHost,
-                               stream_.handle));
             HIP(hipEventRecord(ev1.handle, stream_.handle));
             HIP(hipEventSynchronize(ev1.handle));
             auto w1 = std::chrono::steady_clock::now();

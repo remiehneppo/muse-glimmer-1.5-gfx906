@@ -1,3 +1,4 @@
+#include "attention_kernels.hpp"
 #include "engine_kernels.hpp"
 #include "norm_kernels.hpp"
 
@@ -28,6 +29,59 @@ void check_attention_a8(hipStream_t stream) {
                       hipMemcpyDeviceToHost));
         out.compare(ref);
     }
+}
+
+void check_attention_reduce_a8(hipStream_t stream) {
+    constexpr int splits = kFusedSplits;
+    constexpr int m = 3, k = kNumQHeads * kHeadDim;
+    const int parts = m * kNumQHeads * splits;
+    std::vector<float> pm(parts), pl(parts), po(parts * kHeadDim), gate(m * kQkvgCols);
+    for (int i = 0; i < parts; ++i) {
+        bool empty = i % splits != 0 && i % 3 == 0;
+        pm[i] = empty ? -INFINITY : float(i * 73 % 257 - 128) / 23;
+        pl[i] = empty ? 0.f : float(1 + i % 11);
+        for (int j = 0; j < kHeadDim; ++j)
+            po[i * kHeadDim + j] = empty ? 0.f : float((i * 31 + j * 67) % 193 - 96) / 13;
+    }
+    for (int i = 0; i < int(gate.size()); ++i)
+        gate[i] = float(i * 59 % 97 - 48) / 8;
+    Buffer maxima, lengths, values, qkvg, gated, codes, sums, scales;
+    upload(maxima, pm, stream);
+    upload(lengths, pl, stream);
+    upload(values, po, stream);
+    upload(qkvg, gate, stream);
+    gated.allocate(m * k * sizeof(float));
+    codes.allocate(m * k);
+    sums.allocate(m * k / 256 * sizeof(int32_t));
+    scales.allocate(m * sizeof(float));
+    auto run = [&](bool fused) {
+        HIP(hipMemsetAsync(codes.ptr, 0x80, m * k, stream));
+        HIP(hipMemsetAsync(sums.ptr, 0x80, m * k / 256 * sizeof(int32_t), stream));
+        HIP(hipMemsetAsync(scales.ptr, 0xff, m * sizeof(float), stream));
+        if (fused) {
+            hipLaunchKernelGGL(attention_reduce_a8, m, kAttentionA8Threads, 0, stream,
+                               maxima.as<float>(), lengths.as<float>(), values.as<float>(),
+                               qkvg.as<float>(), scales.as<float>(), codes.as<int8_t>(),
+                               sums.as<int32_t>());
+        } else {
+            hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, m), kHeadDim, 0, stream,
+                               maxima.as<float>(), lengths.as<float>(), values.as<float>(),
+                               qkvg.as<float>(), gated.as<float>(), m, splits);
+            hipLaunchKernelGGL(attention_a8, m, kAttentionA8Threads, 0, stream, gated.as<float>(),
+                               scales.as<float>(), codes.as<int8_t>(), sums.as<int32_t>());
+        }
+        HIP(hipGetLastError());
+        std::vector<uint8_t> bytes(m * (k + k / 256 * sizeof(int32_t) + sizeof(float)));
+        HIP(hipMemcpyAsync(bytes.data(), codes.ptr, m * k, hipMemcpyDeviceToHost, stream));
+        HIP(hipMemcpyAsync(bytes.data() + m * k, sums.ptr, m * k / 256 * sizeof(int32_t),
+                           hipMemcpyDeviceToHost, stream));
+        HIP(hipMemcpyAsync(bytes.data() + bytes.size() - m * sizeof(float), scales.ptr,
+                           m * sizeof(float), hipMemcpyDeviceToHost, stream));
+        HIP(hipStreamSynchronize(stream));
+        return bytes;
+    };
+    if (run(false) != run(true))
+        throw std::runtime_error("split-K A8 mismatch for " + std::to_string(splits) + " splits");
 }
 
 void check_post_norm(hipStream_t stream, bool centered) {
@@ -157,6 +211,7 @@ int main() try {
     require_mi50();
     Stream stream;
     check_attention_a8(stream.handle);
+    check_attention_reduce_a8(stream.handle);
     check_post_norm(stream.handle, true);
     check_post_norm(stream.handle, false);
     cases([&](const NormCase &c, std::ostream &log) { check(c, stream.handle, log); });

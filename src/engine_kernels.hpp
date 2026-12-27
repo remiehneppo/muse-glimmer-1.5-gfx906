@@ -1,5 +1,6 @@
 #pragma once
 #include "a8.hpp"
+#include "attention_kernels.hpp"
 #include "lm_head_kernels.hpp"
 #include <cmath>
 #include <cstdint>
@@ -81,12 +82,11 @@ __global__ void batched_rmsnorm_a8(const float *x, const float *w, int m, int k,
 // Attention output is exactly 16 groups of 256 values. One wave owns
 // each group and each lane keeps four values across the peak reduction.
 constexpr int kAttentionA8Threads = 1024;
-__global__ void attention_a8(const float *x, float *scales, int8_t *codes, int32_t *sums) {
+__device__ inline void store_attention_a8(const float (&v)[4], float *scales, int8_t *codes,
+                                          int32_t *sums) {
     int t = threadIdx.x;
     int lane = t % 64;
     int i = blockIdx.x * kAttentionA8Threads + t;
-    float v[4];
-    __builtin_memcpy(v, __builtin_assume_aligned(x + 4 * i, 16), sizeof(v));
     float peak = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
 #pragma unroll
     for (int d = 32; d; d >>= 1)
@@ -115,6 +115,52 @@ __global__ void attention_a8(const float *x, float *scales, int8_t *codes, int32
         sum += __shfl_down(sum, d, 64);
     if (!lane)
         sums[i / 64] = sum;
+}
+
+__global__ void attention_a8(const float *x, float *scales, int8_t *codes, int32_t *sums) {
+    int t = threadIdx.x;
+    int i = blockIdx.x * kAttentionA8Threads + t;
+    float v[4];
+    __builtin_memcpy(v, __builtin_assume_aligned(x + 4 * i, 16), sizeof(v));
+    store_attention_a8(v, scales, codes, sums);
+}
+
+// Each half-wave owns one head. Accumulate the splits in the same order
+// as attention_splitk_reduce and quantize without a global FP32 round trip.
+constexpr int kFusedSplits = 4;
+__global__ __launch_bounds__(kAttentionA8Threads) void attention_reduce_a8(
+    const float *partial_m, const float *partial_l, const float *partial_o, const float *qkvg,
+    float *scales, int8_t *codes, int32_t *sums) {
+    constexpr int splits = kFusedSplits;
+    static_assert(kHeadDim == 32 * 4 && kNumQHeads == kAttentionA8Threads / 32);
+    int t = threadIdx.x;
+    int tok = blockIdx.x;
+    int base = (tok * kNumQHeads + t / 32) * splits;
+    int j = (t % 32) * 4;
+    float peak = -INFINITY;
+#pragma unroll
+    for (int s = 0; s < splits; ++s)
+        peak = fmaxf(peak, partial_m[base + s]);
+
+    float v[4] = {};
+    float length = 0;
+#pragma unroll
+    for (int s = 0; s < splits; ++s) {
+        float w = expf(partial_m[base + s] - peak);
+        length += partial_l[base + s] * w;
+        const float *src = partial_o + (base + s) * kHeadDim + j;
+        float part[4];
+        __builtin_memcpy(part, __builtin_assume_aligned(src, 16), sizeof(part));
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+            v[c] += part[c] * w;
+    }
+    float inv = length > 0 ? 1.f / length : 0.f;
+    const float *gate = qkvg + tok * kQkvgCols + kQkvgCols - kNumQHeads * kHeadDim + 4 * t;
+#pragma unroll
+    for (int c = 0; c < 4; ++c)
+        v[c] = (v[c] * inv) * (1.f / (1.f + expf(-gate[c])));
+    store_attention_a8(v, scales, codes, sums);
 }
 
 // Batched paired SwiGLU + A8 quantization + INT32 group sums in a single launch.
@@ -280,6 +326,13 @@ __global__ void batched_swiglu_a8_stage2(const float *z_out, const float *peaks,
         sums[size_t(tok) * groups + g] = wave_sum[0] + wave_sum[1] + wave_sum[2] + wave_sum[3];
 }
 
+inline void launch_swiglu_a8(hipStream_t stream, const float *gate_up, int m, int k,
+                             float *z, float *peaks, float *sx, int8_t *codes, int32_t *sums) {
+    dim3 grid(k / 256, m);
+    hipLaunchKernelGGL(batched_swiglu_stage1, grid, 256, 0, stream, gate_up, k, z, peaks);
+    hipLaunchKernelGGL(batched_swiglu_a8_stage2, grid, 256, 0, stream, z, peaks, k, sx, codes, sums);
+}
+
 // Fused post-norm + residual add + next pre-norm + A8 quantization for K = 6656 (26 groups).
 // Preserves exact scalar sum_sq reduction order `for (i = t; i < 6656; i += 256)` for both norms.
 constexpr int kNormThreads = 1024;
@@ -390,10 +443,11 @@ __launch_bounds__(kNormThreads) __global__ void batched_post_norm_res_pre_norm_a
 
 // Device-side decode epilogue: increments device position and sets next token ID without host copy.
 __global__ void decode_step_epilogue(int32_t *d_pos, int32_t *d_decode_tok,
-                                     const int32_t *d_out_id) {
+                                     const int32_t *d_out_id, int32_t *mapped_token) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         *d_pos += 1;
         *d_decode_tok = *d_out_id;
+        *mapped_token = *d_out_id;
     }
 }
 

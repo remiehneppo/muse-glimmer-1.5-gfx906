@@ -1,3 +1,4 @@
+#include "engine_kernels.hpp"
 #include "swiglu_kernels.hpp"
 
 namespace {
@@ -23,14 +24,20 @@ void measure(const SwiCase &c, hipStream_t stream, std::ostream &log) {
                                                codes.as<int8_t>(), sums.as<int32_t>());
         HIP(hipGetLastError());
     };
-    auto check = [&](bool fused) {
+    auto check = [&](bool fused, bool deployed = false) {
         Activation out(ffn);
         HIP(hipMemsetAsync(z.ptr, 0xff, ffn * sizeof(float), stream));
         HIP(hipMemsetAsync(peaks.ptr, 0xff, tiles * sizeof(float), stream));
         HIP(hipMemsetAsync(sx.ptr, 0xff, sizeof(float), stream));
         HIP(hipMemsetAsync(codes.ptr, 0x80, ffn, stream));
         HIP(hipMemsetAsync(sums.ptr, 0x80, tiles * sizeof(int32_t), stream));
-        run(fused);
+        if (deployed) {
+            launch_swiglu_a8(stream, pairs.as<float>(), 1, ffn, z.as<float>(), peaks.as<float>(),
+                              sx.as<float>(), codes.as<int8_t>(), sums.as<int32_t>());
+            HIP(hipGetLastError());
+        } else {
+            run(fused);
+        }
         std::array<float, tiles> maxima;
         HIP(hipMemcpyAsync(maxima.data(), peaks.ptr, sizeof(maxima), hipMemcpyDeviceToHost, stream));
         HIP(hipMemcpyAsync(out.norm.data(), z.ptr, ffn * sizeof(float), hipMemcpyDeviceToHost, stream));
@@ -49,6 +56,7 @@ void measure(const SwiCase &c, hipStream_t stream, std::ostream &log) {
     auto split = check(false);
     auto fused = check(true);
     c.verify(split, fused, log);
+    check(true, true).compare(split);
     Event start, stop;
     std::array<std::vector<double>, 2> times;
     for (int i = 0; i < 12; ++i) run(i % 2);
