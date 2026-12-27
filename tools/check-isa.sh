@@ -69,3 +69,15 @@ for heads in 2 4; do
         active && $1 == "v_dot2_f32_f16" {found = 1}
         END {exit !found}' "$out/attention.isa"
 done
+
+# Only the FP32 prefill schedule may run in the engine.
+if grep -Eq 'prefill_attentionI.*ELb1EE' "$out/muse_run.metadata"; then
+    echo "unexpected paired prefill in muse_run" >&2
+    exit 1
+fi
+for tile in 4 8; do
+    awk -v name="prefill_attentionI6__halfLi8ELi${tile}ELb1E" '
+        />:/ {active = index($0, name)}
+        active && $1 == "v_dot2_f32_f16" {found = 1}
+        END {exit !found}' "$out/attention.isa"
+done

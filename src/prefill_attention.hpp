@@ -1,5 +1,5 @@
 #pragma once
-#include "kv_q4_kernels.hpp"
+#include "wave_attention.hpp"
 #include <type_traits>
 
 #ifdef __HIPCC__
@@ -20,26 +20,46 @@ template <int Lanes> __device__ __forceinline__ float prefill_score(float x) {
 
 constexpr int kHeadsPerKV = kNumQHeads / kNumKVHeads;
 
-// One block per (KV head, query token, partition). Dequantize a tile
+// One block per (KV head, query tile, partition). Dequantize a tile
 // once for all 16 query heads. Keep the original online softmax order.
-template <typename KV, int Lanes>
-__global__ __launch_bounds__(kHeadsPerKV *Lanes) void prefill_attention(
+template <typename KV, int Lanes, int TileQ = 1, bool Paired = false>
+__global__ __launch_bounds__(kHeadsPerKV * Lanes * TileQ) void prefill_attention(
     const float *__restrict__ q, const KV *__restrict__ k_cache, const KV *__restrict__ v_cache,
     const float *__restrict__ gate, float *__restrict__ out, float *__restrict__ pm,
-    float *__restrict__ pl, float *__restrict__ po, int pos, int slots, bool local, int splits) {
+    float *__restrict__ pl, float *__restrict__ po, int pos, int slots, bool local, int splits, int m) {
     constexpr int width = kHeadDim / Lanes, tile = 8;
     constexpr int unroll = Lanes == 16 ? 2 : 1;
-    int kv_head = blockIdx.x, tok = blockIdx.y, seg = blockIdx.z;
-    int head = kv_head * kHeadsPerKV + threadIdx.x / Lanes;
+    int kv_head = blockIdx.x, first = blockIdx.y * TileQ, seg = blockIdx.z;
+    // Every Wave64 belongs to a single query. Keep its bounds in scalar registers.
+    static_assert((Lanes * kHeadsPerKV) % 64 == 0);
+    int tok = first + __builtin_amdgcn_readfirstlane(threadIdx.x / (Lanes * kHeadsPerKV));
+    int head = kv_head * kHeadsPerKV + threadIdx.x / Lanes % kHeadsPerKV;
     int lane = threadIdx.x % Lanes;
-    int idx = tok * kNumQHeads + head;
-    auto ranges = key_ranges(pos + tok, slots, local, seg, splits);
-    float query[width], acc[width] = {}, peak = -INFINITY, sum = 0;
+    // Padded waves must participate in both barriers. Clamp reads and suppress writes.
+    int last = min(first + TileQ - 1, m - 1);
+    int idx = min(tok, last) * kNumQHeads + head;
+    auto visible = key_span(pos + min(tok, last), local, seg, splits);
+    // Both partition endpoints advance monotonically, including at the SWA boundary.
+    int begin = key_span(pos + first, local, seg, splits).first;
+    auto tail = key_span(pos + last, local, seg, splits);
+    int length = tail.first + tail.length - begin;
+    int base = local ? begin % slots : begin;
+    // Paired is benchmark-only. Rounding dequantized Global Q4 again is not valid.
+    static_assert(!Paired || (Lanes == 8 && std::is_same_v<KV, __half>));
+    using Query = std::conditional_t<Paired, WaveQueryPair, float>;
+    Query query[Paired ? width / 2 : width];
+    float acc[width] = {}, peak = -INFINITY, sum = 0;
 #pragma unroll
-    for (int i = 0; i < width; ++i)
-        query[i] = q[idx * kHeadDim + lane + i * Lanes] * kInvSqrtHeadDim;
+    for (int i = 0; i < width; ++i) {
+        float x = q[idx * kHeadDim + lane + i * Lanes] * kInvSqrtHeadDim;
+        if constexpr (Paired)
+            query[i / 2].set(i % 2, x);
+        else
+            query[i] = x;
+    }
 
-    __shared__ float keys[tile][kHeadDim], values[tile][kHeadDim];
+    using Component = std::conditional_t<Paired, _Float16, float>;
+    __shared__ Component keys[tile][kHeadDim], values[tile][kHeadDim];
     // For eight lanes, put each pair of consecutive per-lane components
     // next to one another in LDS. This permits 64-bit reads without changing
     // the physical KV layout or the order of the score reduction.
@@ -55,20 +75,29 @@ __global__ __launch_bounds__(kHeadsPerKV *Lanes) void prefill_attention(
             return kv_q4_dequant_elem(p[row * kKvQ4GroupsPerHead + d / kKvQ4GroupSize],
                                       d % kKvQ4GroupSize);
     };
-#pragma clang loop unroll(disable)
-    for (int part = 0; part < 2; ++part) {
-        auto span = part ? ranges.second : ranges.first;
-        for (int off = 0; off < span.length; off += tile) {
-            int count = min(tile, span.length - off);
-            for (int i = threadIdx.x; i < count * kHeadDim; i += kHeadsPerKV * Lanes) {
-                int t = i / kHeadDim, d = i % kHeadDim;
-                int row = (span.first + off + t) * kNumKVHeads + kv_head;
-                keys[t][slot(d)] = load(k_cache, row, d);
-                values[t][slot(d)] = load(v_cache, row, d);
-            }
-            __syncthreads();
+    for (int off = 0; off < length; off += tile) {
+        int count = min(tile, length - off);
+        for (int i = threadIdx.x; i < count * kHeadDim; i += kHeadsPerKV * Lanes * TileQ) {
+            int t = i / kHeadDim, d = i % kHeadDim;
+            int key = base + off + t;
+            int row = (key >= slots ? key - slots : key) * kNumKVHeads + kv_head;
+            keys[t][slot(d)] = load(k_cache, row, d);
+            values[t][slot(d)] = load(v_cache, row, d);
+        }
+        __syncthreads();
+        int lo = TileQ == 1 ? 0 : visible.first - begin - off;
+        int hi = TileQ == 1 ? count : min(count, lo + visible.length);
 #pragma clang loop unroll_count(unroll)
-            for (int t = 0; t < count; ++t) {
+        for (int t = max(0, lo); t < hi; ++t) {
+            float partial = 0;
+            if constexpr (Paired) {
+#pragma unroll
+                for (int i = 0; i < width / 2; ++i) {
+                    WaveHalf2 k;
+                    __builtin_memcpy(&k, &keys[t][slot(2 * i * Lanes + lane)], sizeof(k));
+                    partial = query[i].dot(k, partial);
+                }
+            } else {
                 float dot[width];
 #pragma unroll
                 for (int i = 0; i < width; ++i)
@@ -80,26 +109,29 @@ __global__ __launch_bounds__(kHeadsPerKV *Lanes) void prefill_attention(
 #pragma unroll
                     for (int i = 0; i < z; ++i)
                         dot[i] += dot[i + z];
-                float score = prefill_score<Lanes>(dot[0]);
-                // One of the two softmax factors is exactly one. Rescale
-                // the accumulated state only when the running max changes.
-                float p = expf(-fabsf(score - peak));
-                if (score > peak) {
-                    peak = score;
-                    sum *= p;
-#pragma unroll
-                    for (int i = 0; i < width; ++i)
-                        acc[i] *= p;
-                    p = 1.0f;
-                }
-                sum += p;
+                partial = dot[0];
+            }
+            float score = prefill_score<Lanes>(partial);
+            // One of the two softmax factors is exactly one. Rescale
+            // the accumulated state only when the running max changes.
+            float p = expf(-fabsf(score - peak));
+            if (score > peak) {
+                peak = score;
+                sum *= p;
 #pragma unroll
                 for (int i = 0; i < width; ++i)
-                    acc[i] += p * values[t][slot(i * Lanes + lane)];
+                    acc[i] *= p;
+                p = 1.0f;
             }
-            __syncthreads();
+            sum += p;
+#pragma unroll
+            for (int i = 0; i < width; ++i)
+                acc[i] += p * float(values[t][slot(i * Lanes + lane)]);
         }
+        __syncthreads();
     }
+    if (tok >= m)
+        return;
 
     if (splits == 1) {
         float inv = sum > 0 ? 1.0f / sum : 0;
@@ -129,9 +161,12 @@ inline void launch_prefill_attention(hipStream_t stream, const float *q, const K
                                      int pos, int m, int slots, bool local, int splits) {
     // More lanes per head hide latency when there are few query blocks.
     bool small = m * splits < 96;
-    auto kernel = small ? prefill_attention<KV, 16> : prefill_attention<KV, 8>;
-    hipLaunchKernelGGL(kernel, dim3(kNumKVHeads, m, splits), kHeadsPerKV * (small ? 16 : 8), 0, stream,
-                       q, k, v, gate, out, pm, pl, po, pos, slots, local, splits);
+    int tile = m >= 512 ? 2 : 1;
+    auto kernel = tile == 2 ? prefill_attention<KV, 8, 2>
+                            : (small ? prefill_attention<KV, 16> : prefill_attention<KV, 8>);
+    hipLaunchKernelGGL(kernel, dim3(kNumKVHeads, (m + tile - 1) / tile, splits),
+                       kHeadsPerKV * (small ? 16 : 8) * tile, 0, stream,
+                       q, k, v, gate, out, pm, pl, po, pos, slots, local, splits, m);
 }
 } // namespace muse
 #endif

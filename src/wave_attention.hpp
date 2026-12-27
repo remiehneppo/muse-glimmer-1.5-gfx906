@@ -14,6 +14,16 @@ using WaveHalf2 = _Float16 __attribute__((ext_vector_type(2)));
 // Keep the rounding residual as a second half for the paired dot.
 struct WaveQueryPair {
     WaveHalf2 hi, lo;
+
+    __device__ void set(int i, float x) {
+        hi[i] = _Float16(x);
+        lo[i] = _Float16(x - float(hi[i]));
+    }
+
+    __device__ float dot(WaveHalf2 k, float s) const {
+        s = __builtin_amdgcn_fdot2(hi, k, s, false);
+        return __builtin_amdgcn_fdot2(lo, k, s, false);
+    }
 };
 
 struct WaveHalf {
@@ -40,8 +50,7 @@ struct WaveHalf {
         for (int i = 0; i < 4; ++i) {
             WaveHalf2 k;
             __builtin_memcpy(&k, &h[i], sizeof(k));
-            s = __builtin_amdgcn_fdot2(q[i].hi, k, s, false);
-            s = __builtin_amdgcn_fdot2(q[i].lo, k, s, false);
+            s = q[i].dot(k, s);
         }
         return s;
     }
@@ -124,9 +133,7 @@ __global__ __launch_bounds__(64, 2) void wave_attention(
         for (int i = 0; i < width; ++i) {
             float x = q[(head_base + g) * kHeadDim + lane * width + i] * (kInvSqrtHeadDim * log2e);
             if constexpr (Paired) {
-                auto &pair = query[g][i / 2];
-                pair.hi[i % 2] = _Float16(x);
-                pair.lo[i % 2] = _Float16(x - float(pair.hi[i % 2]));
+                query[g][i / 2].set(i % 2, x);
             } else {
                 query[g][i] = x;
                 q_sum[g] += x;

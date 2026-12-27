@@ -75,12 +75,24 @@ template <class KV> void check_prefill(int pos, int m, int splits, bool local) {
     upload(v, values, stream);
     size_t bytes = size_t(count) * (kHeadDim + 2) * sizeof(float);
     states.allocate(bytes);
-    auto run = [&](bool fast) {
+    auto run = [&](int tile, bool paired = false) {
         float *pm = states.as<float>(), *pl = pm + count, *po = pl + count;
         // With one partition, the gated output replaces the unused partials.
         float *out = splits == 1 ? po : nullptr;
         HIP(hipMemsetAsync(states.ptr, 0, bytes, stream));
-        if (fast)
+        if (tile > 1) {
+            auto kernel = tile == 2 ? prefill_attention<KV, 8, 2>
+                                    : (tile == 4 ? prefill_attention<KV, 8, 4>
+                                                 : prefill_attention<KV, 8, 8>);
+            if constexpr (std::is_same_v<KV, __half>) {
+                if (paired)
+                    kernel = tile == 4 ? prefill_attention<KV, 8, 4, true>
+                                       : prefill_attention<KV, 8, 8, true>;
+            }
+            hipLaunchKernelGGL(kernel, dim3(kNumKVHeads, (m + tile - 1) / tile, splits),
+                               kHeadsPerKV * 8 * tile, 0, stream, q.as<float>(), k.as<KV>(),
+                               v.as<KV>(), g.as<float>(), out, pm, pl, po, pos, slots, local, splits, m);
+        } else if (tile)
             launch_prefill_attention(stream, q.as<float>(), k.as<KV>(), v.as<KV>(), g.as<float>(), out,
                                      pm, pl, po, pos, m, slots, local, splits);
         else if constexpr (std::is_same_v<KV, __half>)
@@ -92,14 +104,27 @@ template <class KV> void check_prefill(int pos, int m, int splits, bool local) {
                                q.as<float>(), k.as<KV>(), v.as<KV>(), g.as<float>(), out, pm, pl, po,
                                pos, m, slots, splits);
         HIP(hipGetLastError());
-        std::vector<uint8_t> data(bytes);
+        std::vector<float> data(bytes / sizeof(float));
         HIP(hipMemcpyAsync(data.data(), states.ptr, bytes, hipMemcpyDeviceToHost, stream));
         HIP(hipStreamSynchronize(stream));
         return data;
     };
-    if (run(true) != run(false))
-        throw std::runtime_error("prefill attention differs at pos " + std::to_string(pos) +
-                                 " m=" + std::to_string(m));
+    auto reference = run(0);
+    for (int tile : {1, 2, 4, 8})
+        if (std::memcmp(run(tile).data(), reference.data(), bytes) != 0)
+            throw std::runtime_error("prefill attention differs at pos " + std::to_string(pos) +
+                                     " tile=" + std::to_string(tile) +
+                                     " m=" + std::to_string(m));
+    // Compare the final gated output, excluding split states with sentinel infinities.
+    if (local && splits == 1) {
+        for (int tile : {4, 8}) {
+            auto err = error(run(tile, true), reference);
+            if (!(err.rel_l2 < 1e-5))
+                throw std::runtime_error("paired prefill rel_l2=" + std::to_string(err.rel_l2));
+            std::cout << "{\"case\":\"prefill_swa\",\"pos\":" << pos << ",\"m\":" << m
+                      << ",\"tile_q\":" << tile << ",\"fdot2\":1,\"out_rel_l2\":" << err.rel_l2 << "}\n";
+        }
+    }
 }
 
 void cpu_qkv_norm_rope(const std::vector<float> &qkvg, int pos_base, int m, bool local,
@@ -367,6 +392,8 @@ int main() {
     try {
         require_mi50();
         check_prefill<__half>(0, 97, 1, true);
+        check_prefill<__half>(4103, 13, 3, true);
+        check_prefill<KvQ4Group>(0, 9, 4, false);
         check_prefill<__half>(4500, 7, 1, true);
         check_prefill<__half>(4079, 128, 1, true);
         check_prefill<__half>(2047, 49, 2, false);

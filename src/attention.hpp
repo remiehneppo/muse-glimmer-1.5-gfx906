@@ -54,17 +54,23 @@ struct KeyRanges {
 #ifdef __HIPCC__
 __host__ __device__
 #endif
-    inline KeyRanges key_ranges(int pos, int slots, bool local, int segment, int splits) {
+    inline KeySpan key_span(int pos, bool local, int segment, int splits) {
     int start = local && pos >= window ? pos - window + 1 : 0;
     int count = pos - start + 1;
     int begin = start + count * segment / splits;
     int end = start + count * (segment + 1) / splits;
+    return {begin, end - begin};
+}
+#ifdef __HIPCC__
+__host__ __device__
+#endif
+    inline KeyRanges key_ranges(int pos, int slots, bool local, int segment, int splits) {
+    auto [begin, total] = key_span(pos, local, segment, splits);
     int offset = local ? begin % slots : begin;
-    int total = end - begin;
     int n = total < slots - offset ? total : slots - offset;
     return {{offset, n}, {0, total - n}};
 }
-// Bound both products in key_ranges so the device can use 32-bit division.
+// Bound both products in key_span so the device can use 32-bit division.
 static_assert(int64_t(max_context) * prefill_splits(max_context - 1) <= INT32_MAX);
 static_assert(int64_t(window) * adaptive_splits(max_context - 1).local <= INT32_MAX);
 static_assert(int64_t(max_context) * adaptive_splits(max_context - 1).global <= INT32_MAX);
