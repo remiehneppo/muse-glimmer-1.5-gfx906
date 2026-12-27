@@ -15,7 +15,7 @@ struct AttentionSplits {
 
 // M=1 needs independent KV workgroups. Keep each grid stable across many steps
 // for HIP Graph replay. The SWA window stops growing after 2048 keys.
-constexpr AttentionSplits adaptive_splits(int pos) {
+constexpr AttentionSplits adaptive_splits(int pos, bool global_q4 = false) {
     if (pos < 32)
         return {1, 1};
     if (pos < 512)
@@ -28,7 +28,9 @@ constexpr AttentionSplits adaptive_splits(int pos) {
         return {32, 32};
     if (pos < 16384)
         return {32, 64};
-    if (pos < 65536)
+    // Two Q4 heads per wave already fill the MI50 at 128 splits. Delay
+    // the extra partial writes and longer reduction to the 128K boundary.
+    if (pos < (global_q4 ? 131072 : 65536))
         return {32, 128};
     if (pos < 262144)
         return {32, 256};
@@ -37,9 +39,9 @@ constexpr AttentionSplits adaptive_splits(int pos) {
 
 // Split-K changes the FP32 reduction order. Preserve the original schedule by
 // default and for prefill. Speculative verification uses the decode schedule per query.
-constexpr AttentionSplits attention_splits(int pos, int m, bool adaptive) {
+constexpr AttentionSplits attention_splits(int pos, int m, bool adaptive, bool global_q4 = false) {
     if (adaptive && m == 1)
-        return adaptive_splits(pos);
+        return adaptive_splits(pos, global_q4);
     return {1, prefill_splits(pos + m - 1)};
 }
 

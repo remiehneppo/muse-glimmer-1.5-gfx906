@@ -74,6 +74,10 @@ int main() {
     }
 
     {
+        auto w128k_q4 = WorkspacePlan::create(Plan(131072, 1), weights, KvMode::GlobalQ4);
+        assert(w128k_q4.split_states == 32 * 128);
+        auto w128k_fp16 = WorkspacePlan::create(Plan(131072, 1), weights, KvMode::Fp16);
+        assert(w128k_fp16.split_states == 32 * 256);
         auto w1m_c1 = WorkspacePlan::create(Plan(1 << 20, 1), weights, KvMode::GlobalQ4);
         assert(w1m_c1.split_states == 32 * 512);
         assert(w1m_c1.off_splitk_o + w1m_c1.split_states * 128 * 4 <= w1m_c1.off_o_out);

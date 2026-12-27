@@ -319,7 +319,7 @@ class MuseEngine {
     }
 
     AttentionSplits splits_for(int pos, int m = 1) const {
-        return attention_splits(pos, m, adaptive_split_k_);
+        return attention_splits(pos, m, adaptive_split_k_, kv_mode_ == KvMode::GlobalQ4);
     }
 
     void sync_rng(uint64_t seed) {

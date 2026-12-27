@@ -68,10 +68,15 @@ void check_adaptive_splits() {
         int end = i + 1 < std::size(thresholds) ? thresholds[i + 1].pos : max_context;
         for (int pos = start; pos < end; ++pos) {
             auto splits = attention_splits(pos, 1, true);
+            auto q4 = attention_splits(pos, 1, true, true);
+            assert(q4.local == local);
+            assert(q4.global == (pos >= 65536 && pos < 131072 ? 128 : global));
+            assert(attention_splits(pos, 1, false, true) == attention_splits(pos, 1, false));
             auto original = attention_splits(pos, 1, false);
             assert(original.local == 1 && original.global == prefill_splits(pos));
             if (pos + 128 <= max_context) {
                 auto chunk = attention_splits(pos, 128, true);
+                assert(chunk == attention_splits(pos, 128, true, true));
                 assert(chunk == attention_splits(pos, 128, false));
                 assert(chunk.local == 1 && chunk.global == prefill_splits(pos + 127));
             }

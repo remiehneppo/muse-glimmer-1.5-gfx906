@@ -11,11 +11,7 @@ template <int Lanes> __device__ __forceinline__ float prefill_score(float x) {
     static_assert(Lanes == 8 || Lanes == 16);
     if constexpr (Lanes == 16)
         x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), (8 << 10) | 31));
-    x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), (4 << 10) | 31));
-    // Quad permutations for XOR 2 and XOR 1.
-    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4e, 15, 15, 0));
-    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0xb1, 15, 15, 0));
-    return x;
+    return sum_eight_score(x);
 }
 
 constexpr int kHeadsPerKV = kNumQHeads / kNumKVHeads;

@@ -81,3 +81,17 @@ for tile in 4 8; do
         active && $1 == "v_dot2_f32_f16" {found = 1}
         END {exit !found}' "$out/attention.isa"
 done
+
+# Global Q4 approximations must stay in the benchmark until accuracy clears.
+if grep -q 'gqa_tile_attention_q4' "$out/muse_run.metadata"; then
+    echo "unexpected approximate Q4 attention in muse_run" >&2
+    exit 1
+fi
+for variant in 8_0 16_0 16_1; do
+    op=v_dot2_f32_f16
+    if [[ $variant == 16_1 ]]; then op=v_dot4_i32_i8; fi
+    awk -v name="gqa_tile_attention_q4ILi${variant%_*}ELb${variant#*_}E" -v op="$op" '
+        />:/ {active = index($0, name)}
+        active && $1 == op {found = 1}
+        END {exit !found}' "$out/kv_q4.isa"
+done
