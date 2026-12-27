@@ -299,7 +299,10 @@ inline void launch_prefill_attention(hipStream_t stream, const float *q, const K
                                      int pos, int m, int slots, bool local, int splits) {
     // More lanes per head hide latency when there are few query blocks.
     bool small = m * splits < 96;
-    int tile = m >= 512 ? 2 : 1;
+    // Long Q4 prefixes supply enough independent partitions for paired
+    // queries even at the native CLI chunk size of 128.
+    bool deep_q4 = std::is_same_v<KV, KvQ4Group> && m >= 128 && splits >= 16;
+    int tile = (m >= 512 || deep_q4) ? 2 : 1;
     auto kernel = tile == 2 ? prefill_attention<KV, 8, 2>
                             : (small ? prefill_attention<KV, 16> : prefill_attention<KV, 8>);
     hipLaunchKernelGGL(kernel, dim3(kNumKVHeads, (m + tile - 1) / tile, splits),

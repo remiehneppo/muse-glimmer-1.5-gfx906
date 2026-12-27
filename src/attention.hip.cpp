@@ -406,6 +406,8 @@ int main() {
         check_prefill<KvQ4Group>(8191, 1, 4, false);
         check_prefill<KvQ4Group>(131072, 1, 65, false);
         check_prefill<KvQ4Group>(32256, 512, 16, false);
+        check_prefill<KvQ4Group>(32768, 128, 17, false);
+        check_prefill<KvQ4Group>(32768, 129, 17, false);
         check_prefill<__half>(4103, 13, 3, true);
         check_prefill<KvQ4Group>(0, 9, 4, false);
         check_prefill<__half>(4500, 7, 1, true);

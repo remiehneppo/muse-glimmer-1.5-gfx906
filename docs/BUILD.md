@@ -175,7 +175,7 @@ Trên Linux, `--cold` yêu cầu bỏ cache riêng tệp target trước mỗi l
 
 `--probe-prefill` dùng cùng KV tổng hợp trung tính như `--probe-pos`. Mỗi tiến trình làm nóng một lượt rồi đo hai lần forward tại cùng vị trí, đồng bộ stream sau mỗi lần. Thời gian bao gồm tính logits, loại thời gian nạp model, dựng prefix và lấy mẫu. Đo decode bằng lệnh riêng để tránh trộn KV của hai phép đo. Cần đủ capacity cho cả chunk hoặc cho các bước decode.
 
-```sh
+```bash
 unset HSA_OVERRIDE_GFX_VERSION
 for pos in 32768 65536 131072; do
     args=(--model .local/glimmer-target.mi50 --capacity 131584 --chunk 512 --probe-pos "$pos")

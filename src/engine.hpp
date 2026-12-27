@@ -1578,6 +1578,7 @@ public:
     // Synthetic probes use neutral KV for the prefix. Q4 zero codes have
     // unit scale and zero offset. No prompt tokens are cached for reuse.
     void seed_probe_kv() {
+        reset();
         HIP(hipMemsetAsync(d_kv_.ptr, 0, ws_.kv_total_bytes, stream_.handle));
         if (kv_mode_ == KvMode::GlobalQ4) {
             KvQ4Group clean{};
