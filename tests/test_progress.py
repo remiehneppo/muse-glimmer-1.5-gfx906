@@ -70,3 +70,18 @@ Phụ thuộc: P0-01
             run("--check")
             self.assertIn("#p0-02", self.page.read_text())
             self.assertTrue(self.page.read_text().endswith("End"))
+
+    def test_optimization_bucket(self):
+        (self.root / "IMPLEMENTATION_PLAN.md").write_text(
+            "| P0 · Test |\n| P8 · Decode |\n| P10 · DFlash |\n"
+        )
+        (self.root / "tickets" / "P8-decode.md").write_text(
+            "# P8 · Decode\n## P8-01\n**Opt A**\nPhụ thuộc: P0-01\n- [ ] Step\n"
+        )
+        (self.root / "tickets" / "P10-dflash.md").write_text(
+            "# P10 · DFlash\n## P10-01\n**Opt B**\nPhụ thuộc: P8-01\n- [ ] Step\n"
+        )
+        phases, known = progress.load(self.root)
+        table = progress.dashboard(phases, known)
+        self.assertIn("**Tối ưu MI50 P8–P13** | **0/2** | **0/2**", table)
+        self.assertIn("**Target P0–P4** | **0/2** | **1/3**", table)

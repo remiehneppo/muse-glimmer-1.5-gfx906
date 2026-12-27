@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1] / "docs"
 MARKER = "<!-- progress -->"
 OPTIONAL = {"P5", "P6", "P7"}
+OPTIMIZATION = {"P8", "P9", "P10", "P11", "P12", "P13"}
 
 
 @dataclass
@@ -89,15 +90,19 @@ def reason(ticket, known):
 def dashboard(phases, known):
     rows = ["| Giai đoạn | Ticket xong | Bước đã kiểm | Có thể tiếp tục |",
             "|---|---:|---:|---|"]
-    groups = {False: [], True: []}
+    groups = {"target": [], "optional": [], "opt": []}
     for phase, (path, title, items) in phases.items():
-        groups[phase in OPTIONAL].extend(items)
+        bucket = "opt" if phase in OPTIMIZATION else ("optional" if phase in OPTIONAL else "target")
+        groups[bucket].extend(items)
         ready = [f"[{t.key}]({path.name}#{t.key.lower()})" for t in items
                  if not t.done and not reason(t, known)]
         done, steps = totals(items)
         rows.append(f"| [{phase} · {title}]({path.name}) | {done} | {steps} | {', '.join(ready) or '—'} |")
-    for optional, label in [(False, "Target P0–P4"), (True, "Tùy chọn P5–P7")]:
-        done, steps = totals(groups[optional])
+    summary_groups = [("target", "Target P0–P4"), ("optional", "Tùy chọn P5–P7")]
+    if groups["opt"]:
+        summary_groups.append(("opt", "Tối ưu MI50 P8–P13"))
+    for key, label in summary_groups:
+        done, steps = totals(groups[key])
         rows.append(f"| **{label}** | **{done}** | **{steps}** | |")
     for phase, (path, _, items) in phases.items():
         for t in items:

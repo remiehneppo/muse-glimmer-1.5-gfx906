@@ -1,0 +1,165 @@
+# Lộ trình Tối ưu Phần cứng AMD Instinct MI50 (`P8`–`P13`)
+
+Tài liệu đặc tả kỹ thuật cho giai đoạn tối ưu tiếp theo trên cùng phần cứng **AMD Instinct MI50 32 GiB (`gfx906:sramecc+:xnack-`)**, nối tiếp sau Đợt 7 (commit `4554d40`) và giữ nguyên [ADR-0001](adr/ADR-0001-grouped-only-architecture.md). Từng hạng mục được quản lý qua checklist tại [docs/tickets/README.md](tickets/README.md) và đo đối chứng A/B theo [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md).
+
+![Hình: Kiến trúc bộ nhớ 32 GiB HBM2 và 6 trụ cột tối ưu P8–P13](diagrams/H01-mi50-execution-and-memory-hierarchy.drawio)
+
+---
+
+## Cập nhật ngày 27/12/2026 · Ưu tiên theo trace 52 layer & phản biện kế hoạch
+
+[Từng bước đo](MI50_LAYER_TRACE.md) · [Dữ liệu và phản biện](results/mi50-layers.md) · [Checklist P9](tickets/P9-long-context-attention.md#p9-05)
+
+Bảng ở mục 2 mô tả mốc lịch sử `4554d40`. Mốc hiện tại là **`c4fdc38`** (đã gộp: `P8-02` repack `lm_head` trên `v1` đạt `99,54%` VALU, `P8-03` gộp `attention_reduce_a8` ở `4` split + ô host mapped đơn, `P9-01` SWA 2-head FP32 `0,702 ms/tok`, `P9-02` dời mốc 256 split lên `131.072`, `P9-03` `TileQ=2` FP32 và `P9-05` trace 52 layer). Từ 32K đến 128K, Global Attention giải thích hơn 99% phần thời gian GPU tăng thêm của cả hai pha trên KV trung tính.
+
+| Ưu tiên | Hạng mục | Bằng chứng | Hành động kế tiếp |
+|---|---|---|---|
+| **#1 (Gate)** | **`P9-04` · Kiểm định adaptive** | Adaptive tăng `26,3 -> 39,3 tok/s` (32K) và `15,6 -> 32,2 tok/s` (128K) nhưng mới khớp 65 ID trên 1 mẫu | Gỡ phụ thuộc `P9-02/03`, chạy ngay `tools/eval_attention_quality.py` (KL/PPL/top-1 holdout + Needle Recall 8K/32K/128K trên KV thật). |
+| **#2 (T1)** | **`P9-06` · Global prefill** | VALU 92,2% ở probe 128K. Cuối prompt 32K, Global mất `975,06 ms`/chunk 512 so với `312,21 ms` của llama.cpp | Giảm số lệnh mỗi query/key và tái sử dụng K/V giữ thứ tự FP32. Đo lại cả TTFT toàn prompt và 4 chunk cuối. |
+| **#3 (T1)** | **`P9-07` · SWA decode cố định** | 32 block trên 60 CU, `49.664 B` LDS/block, VALU 19,8% tại 32K (`4,75 ms`/39 layer) | Tăng việc độc lập khi tính điểm, tính cả chi phí ghi tạm và ghép kết quả. |
+| **#4 (T1)** | **`P9-08` · Global decode cố định** | 128K đọc ~`42,2 MB`/layer so với `41,94 MB` KV hữu ích (`37,16 ms`/13 layer) | Đo tile V và barrier trước khi đầu tư giảm lưu lượng HBM. |
+| **#5 (T1)** | **`P12-04` · Startup I/O & SHA-256** | **Đã đo thực tế (`bench_load.py --breakdown`)**: `repack_ms` chỉ **`81,74 ms` (2,2%)**; `warm load` tắt SHA mất `3,64 s` với **`read_ms = 2,70 s` (74,2%, `5,31 GB/s`)**; bật `--verify-sha` vọt lên **`84,96 s`** do `sha256_ms = 81,67 s` (`0,18 GB/s` đơn luồng) | Ưu tiên `1 FD + pread đa luồng + SHA-256 song song/vector` trên `v1` trước khi chốt `ADR-0003` v2. |
+
+### Giả thuyết đã bác bỏ trên MI50 (không lặp lại)
+
+| Hạng mục | Giả thuyết ban đầu | Kết quả thực đo | Nguồn |
+|---|---|---|---|
+| `P8-01` | `o_proj` 2-wave + gộp LDS | Chậm hơn (`26,69 -> 33,69 µs`; chẵn/lẻ `614` vs `674 GB/s`) | [p8-mi50.md](results/p8-mi50.md) |
+| `P8-03` | `swiglu_a8_1pass` 1 block 1024 luồng | Chậm 5,4× (`6,46 -> 35,09 µs`, tụt 78 → 1 CU) | [P8_REVIEW.md](P8_REVIEW.md) |
+| `P8-03` | `post_norm` 256 luồng giữ `reg[26]` | Chậm hơn (`10,95 -> 12,92 µs`) | [P8_REVIEW.md](P8_REVIEW.md) |
+| `P8-03` | Gối đầu 2 `hipGraphLaunch` | Không an toàn khi dừng EOS / quay vòng SWA / RNG | [P8_REVIEW.md](P8_REVIEW.md) |
+| `P9-01` | `fdot2` thẳng & bù hi/lo; 4-head | Thẳng lệch `27×`; bù `18,14` vs `18,00 µs` (80 VGPR); 4-head 110 VGPR | [p9-01-mi50.md](results/p9-01-mi50.md) |
+| `P9-02` | `gqa_tile_attention_q4<8,16>` `fdot2`/`sdot4` | Lệch `38×–540×` ngưỡng `1e-5`; `1M` vẫn mất `51,2 ms` (> ngân sách `40 ms`) | [p9-02-mi50.md](results/p9-02-mi50.md) |
+| `P9-03` | `TileQ=4/8` SWA prefill | Chậm hơn `TileQ=2` trên 39 lớp SWA do barrier và giảm số block | [p9-03-mi50.md](results/p9-03-mi50.md) |
+
+Gate/up decode đạt khoảng `725 GB/s` ở 32K. Riêng 5 nhóm GEMV decode (`qkvg + out + gate_up + down + lm_head`) đã tốn `19,662 ms` (trần HBM2 đọc `13,97 GB / 770,5 GB/s = 18,13 ms`), nên mục tiêu cũ `49,5 tok/s` (`20,20 ms/tok`) vượt trần vật lý. Ưu tiên attention, `P9-04`, `P10`, `P11` và chẩn đoán startup `P12-04`. Giữ `--adaptive-split-k` là opt-in đến khi qua cổng `P9-04`. Không dùng kết quả probe thay cho nạp đủ context.
+
+## 1. Hồ sơ Phần cứng Thực tế & Trần Roofline của Hệ thống MI50
+
+Số liệu đo trực tiếp trên máy chủ (`rocminfo`, `sysfs`, [p0-probe-mi50.txt](results/p0-probe-mi50.txt), [mi50-hardware-utilization.json](results/mi50-hardware-utilization.json)):
+
+| Thông số phần cứng | Giá trị thực đo / phần cứng | Ý nghĩa trực tiếp đối với kernel `gfx906` |
+|---|---|---|
+| GPU & Kiến trúc | MI50 32 GiB (`0x66a0`), 60 CU / 240 SIMD, Wave64 | Cần `>= 60` đến `>= 240` workgroup để bão hòa chip; 1 WG chỉ chạy trên 1 CU |
+| Thanh ghi & LDS | `64 KiB` LDS/CU; `256` VGPR/luồng (cấp theo bội 4) | `<= 64 VGPR`: 16 wave/CU; `65..84`: 12 wave/CU (-25%); `85..128`: 8 wave/CU (-50%) |
+| Băng thông HBM2 | Lý thuyết `1.024 GB/s`; probe đọc tuần tự **`770,5 GB/s`**; copy D2D `762–795 GB/s` | Trần tuyệt đối cho mọi kernel memory-bound (`M <= 8`) |
+| Dung lượng HBM2 | `32.732 MiB` khả dụng; `32K GlobalQ4` chỉ dùng `~14,6 GiB` | Còn trống **`~17,5 GiB` HBM2** (>15,5 GiB kể cả khi nạp thêm DFlash-2 + LoRA) |
+| Lệnh tăng tốc dot | `v_dot4_i32_i8`: **`50,00 TOPS`** (`5,42 µs` probe); `v_dot2_f32_f16`: `4,90 µs` (~25+ TFLOPS); `v_dot8_u32_u4` khả dụng ISA | `v_dot2_f32_f16` và `v_dot8_u32_u4` **chưa được sử dụng** trong engine suy luận |
+| Điểm gãy Roofline | `0,515625 B/weight` (`3,88 ops/B` ở `M=1`) | Cân bằng tại $M^* \approx 10\text{--}16$ token (`M <= 8`: memory-bound; `M >= 32`: compute/VALU-bound) |
+| Trần công suất VBIOS | Khóa cứng `178,0 W` (`113-D1640200-043`); `junction = 52–69 °C` | `SCLK` bị ép giảm từ `1800 MHz` xuống `1568–1628 MHz` (decode) và **`1487,8 MHz`** (`pp512`); `FCLK` mới ở DPM6 (`1080` vs max `1278 MHz`); `pp_od_clk_voltage` đã xuất hiện trong sysfs (cần kiểm quyền ghi/ổn định dưới `178 W`) |
+| Host & Liên kết | Xeon E5-2686 v4 (18C/36T), `62 GiB` DDR4, PCIe Gen3 x16 (`8.0 GT/s`, `~12,4 GB/s`) | PCIe là điểm nghẽn chuyển snapshot KV nếu phân mảnh DMA nhỏ hoặc thiếu L1 VRAM pool |
+
+---
+
+## 2. Phân rã Thời gian & Chẩn đoán 7 Điểm nghẽn Vi kiến trúc (Mốc `4554d40`)
+
+Tổng hợp từ [mi50-round3-hardware.json](results/mi50-round3-hardware.json), [p5-dflash-bench-mi50.json](results/p5-dflash-bench-mi50.json), [p7-lora-eval-mi50.json](results/p7-lora-eval-mi50.json) và [SESSION_CACHE.md](SESSION_CACHE.md):
+
+| Chế độ đo | Hiệu năng hiện tại | Tỷ lệ HBM2 / Compute | Điểm nghẽn thực sự trong mã nguồn |
+|---|---:|---:|---|
+| Decode `M=1` ngắn | `43,5–43,7 tok/s` (`22,99 ms`) | `598,4 GB/s` (77,7%) / `2,31 TOPS` (4,6%) | `o_proj` `494 GB/s`, `lm_head` `604 GB/s` (`VALUUtil=79,35%`), `2,07 ms` kernel 1-CU & trung gian HBM |
+| Decode `M=1` tại `64K` | `35,1–35,4 tok/s` (`28,50 ms`) | `497,6 GB/s` (64,6%) / `VALUBusy=31,9%` | `wave_attention<KvQ4Group, 2>` tốn `4,33 ms` với `VALUBusy=73,1%` do giải mã Q4 lặp 8 lần |
+| Decode `M=1` tại `1M` | `12,18 tok/s` (`~82,1 ms`) | `~180 GB/s` (~23%) | Giải mã Q4 lặp + giảm 512 phần split-K |
+| Prefill `M=512` | `523,39 tok/s` (`978 ms`) | `30,36 TOPS` GEMM (60,7%) | `gemm_prefill<64,64>` dùng `82 VGPR` (chỉ 12/16 wave/CU) + `SCLK` tụt còn `1488 MHz` dưới 178 W |
+| Prefill dài `8K` | `384,4 tok/s` (-26,5%) | Tắc L2/LDS attention | [prefill_attention.hpp](../src/prefill_attention.hpp) dùng `TileQ = 1` (`blockIdx.y = tok`), nạp/giải mã lại toàn bộ KV từng token |
+| DFlash-2 (`--assistant`) | `56,5 tok/s` (Py), `19,9–28,0` (VI/EN) | Drafter `< 13%` HBM2 | Drafter W4A16 chưa repack, 0 HIP Graph; `verify` bắn `count=1` (16 launch/lớp); chưa nối `--serve` |
+| Đa phiên (`32 sessions`) | Tuần tự `B=1` (`~40 tok/s` tổng) | Restore `3,84 GB/s` (33% PCIe) | Thiếu L1 VRAM Cache trên `17,5 GiB` trống; `KvTransfer` bắn 728 DMA nhỏ; `queue p50 = 14,1 s` |
+
+### Chi tiết 7 điểm nghẽn đã định vị trong mã nguồn
+
+1. **Lệch coalescing trong `o_proj` ([src/dispatch_gemm.hpp](../src/dispatch_gemm.hpp#L130-L152))**: `interleaved_gemv<16, M>` đặt `step = 2, block = 64` và `part = (threadIdx.x / 8) % 2`. Trong cùng một Wave64, các cụm 8 lane chẵn và lẻ đọc hai nhóm `g` và `g + 1` cách nhau `128 × 128 B = 16 KiB` trong bộ nhớ repacked, xé đôi giao dịch bộ nhớ của wave và tụt băng thông xuống `494 GB/s` (so với `722,5 GB/s` của `gate_up`).
+2. **`lm_head` chưa repack & phân kỳ nhánh ([src/lm_head_kernels.hpp](../src/lm_head_kernels.hpp#L118-L162))**: Do `202.048 = 1578 × 128 + 64` lẻ 64 hàng, `repack_projection` bỏ qua `lm_head`. Kernel `tiled_lm_head_greedy_stage1` đọc nhảy cóc `3.328 B`, giảm bằng `__shfl_down` qua LDS `ds_bpermute` và tải `Params` trong `if (!lane && valid)`, kéo `VALUUtilization` xuống `79,35%`.
+3. **`2,07 ms/tok` ở các kernel phụ trợ 1-CU và trung gian HBM ([src/engine_kernels.hpp](../src/engine_kernels.hpp))**: `batched_post_norm_res_pre_norm_a8` chạy `dim3(1)` (1/60 CU, `26,6 KiB` LDS `s[6656]`, 7 `__syncthreads()`, `1,34 ms/tok`); `batched_swiglu_stage1/stage2` ghi rồi đọc lại `4,05 MB` `d_swiglu` ở VRAM (`0,35 ms/tok`); `attention_a8` đọc lại `d_attn_out` ngay sau `attention_splitk_reduce` với `L2CacheHit = 4,15%` (`0,20 ms/tok`).
+4. **Giải mã lặp `8×–16×` trong attention & bỏ quên `v_dot2_f32_f16` ([src/wave_attention.hpp](../src/wave_attention.hpp))**: Global Q4 mới dùng `Heads = 2` trên 16 Q head/KV head nên mỗi nhóm `KvQ4Group` bị giải mã lặp 8 lần bằng ~64 lệnh FP32 (`VALUBusy = 73,1%` tại `64K`). Local SWA FP16 khóa `Heads = 1` và dùng `half22float2` + `fmaf` thay vì `__builtin_amdgcn_fdot2`.
+5. **Phân mảnh `DFlash-2` verify & drafter chưa repack ([src/engine.hpp](../src/engine.hpp#L628), [src/w4a16_kernels.hpp](../src/w4a16_kernels.hpp), [src/dflash.hpp](../src/dflash.hpp))**: Khi bật `--adaptive-split-k`, `if (verify && adaptive_split_k_ && splits > 1) count = 1;` tạo `16` launch tuần tự/lớp (`1.664` launch phụ); drafter W4A16 đọc row-major chưa repack, `q/k/v` tách rời (`k/v` chỉ dùng 16/60 CU), `dflash_attn_bf16_kernel` thiếu split-K/GQA và không vào được `--serve`.
+6. **GPU LoRA chạy trên `1/60 CU` ([src/lora_kernels.hpp](../src/lora_kernels.hpp#L92-L120))**: `lora_a_proj_kernel` chạy `Grid = dim3(m)` nên tại `M=1` chỉ 1 CU đọc toàn bộ `59,3 MiB` `meepen` FP32 qua 104 launch/token (`-14,5%` tốc độ).
+7. **DMA PCIe phân mảnh & Startup Repack ([src/kv_transfer.hpp](../src/kv_transfer.hpp), [src/engine.hpp](../src/engine.hpp#L470-L483))**: `KvTransfer` đồng bộ `hipStreamSynchronize` theo từng block 512 token với 78/26 lệnh DMA nhỏ (`3,84 GB/s`); startup mở `std::ifstream` 629 lần và thực hiện `~40 GiB` HBM D2D repack trên GPU.
+
+---
+
+## 3. Đặc tả Kỹ thuật 6 Trụ cột Tối ưu (`P8`–`P13`)
+
+### Trụ cột `P8`: Tối ưu `M=1` Decode sát trần HBM2 & GPU LoRA đa-CU (Tier T1)
+
+- **Tệp mục tiêu**: [dispatch_gemm.hpp](../src/dispatch_gemm.hpp), [lm_head_kernels.hpp](../src/lm_head_kernels.hpp), [engine_kernels.hpp](../src/engine_kernels.hpp), [lora.hpp](../src/lora.hpp), [lora_kernels.hpp](../src/lora_kernels.hpp), [engine.hpp](../src/engine.hpp).
+- **Quy tắc số học**: `lm_head` repacked và `post_norm<StrictOrder=true>` giữ nguyên thứ tự cộng FP32 để khớp từng bit với trace chuẩn. Bất kỳ thay đổi thứ tự nhóm hoặc giảm độ chính xác (nếu thử nghiệm sau FP32) đều giữ opt-in dưới `--adaptive-split-k` và phải qua kiểm định KL/PPL/top-1.
+- **Trạng thái & Kỹ thuật chính**:
+  1. **`P8-01` `o_proj` (mở, tìm phương án zero-LDS)**: Giả thuyết 2-wave gộp LDS đã bị bác bỏ (`26,69 -> 33,69 µs`). Chỉ mở lại nếu tìm được cách đọc liền khối không chuyển từng phần tử qua LDS và thắng A/B cùng phiên trên `M=1..4`.
+  2. **`P8-02` `lm_head` repacked + gộp song song (đã xong phần `v1`)**: Đệm `202.112` hàng và repack trong VRAM đạt `99,54%` VALU (`-0,288 ms` stage 1). Chỉ còn kiểm nạp trực tiếp từ `.mi50` v2 khi chốt `P12`.
+  3. **`P8-03` Phụ trợ & D2H (đã gộp 4-split & host mapped đơn)**: Đã gộp `attention_reduce_a8` ở `4` split (khi tắt LoRA) và dùng 1 ô host mapped. Đã loại `swiglu_a8_1pass` (1 CU), `post_norm` 256 luồng và gối đầu 2 graph. Mục tiêu hiệu chỉnh sát trần HBM2 (`19,66 ms` GEMV): cải thiện rõ rệt `p50`/`mean` qua A/B 10 cặp (`~44,5–46,0 tok/s` nếu tìm được hướng giảm `o_proj`/`down`, thay vì `47,5–49,5 tok/s`).
+  4. **`P8-04` Multi-CU Split-K LoRA (phụ thuộc `P7-05`)**: Số `meepen = 25,07 tok/s (-14,5%)` trước đây đo trên mốc cũ `29,32 tok/s` (`+5,72 ms/tok`), nên phải re-baseline trên `c4fdc38+` trước bằng `tools/bench_baselines.py --suite lora`. Ưu tiên mở rộng `lora_a_proj_kernel` lên `Grid = (kSplits, m)` (`16` cho `o_proj`, `32` cho `down_proj`) **giữ FP32 trước** (đúng [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)); chỉ thử `BF16`/`FP16` + `fdot2` sau khi có cổng so KL/top-1 với FP32. Mục tiêu: overhead **`< 2,0%`** so với baseline tắt LoRA đo cùng phiên (bỏ mốc cứng lỗi thời `>= 45 tok/s`).
+
+### Trụ cột `P9`: Attention Ngữ cảnh Dài — Tách riêng Adaptive & Lịch Cố định (Tier T1)
+
+- **Tệp mục tiêu**: [wave_attention.hpp](../src/wave_attention.hpp), [kv_q4_kernels.hpp](../src/kv_q4_kernels.hpp), [prefill_attention.hpp](../src/prefill_attention.hpp), [attention.hpp](../src/attention.hpp).
+- **Trạng thái & Kỹ thuật chính**:
+  1. **`P9-04` Kiểm định chất lượng (ƯU TIÊN #1, gỡ phụ thuộc `P9-02/03`)**: Dùng `tools/eval_attention_quality.py` đo KL, cosine, PPL, top-1/top-5 trên tập holdout độc lập (`vi`/`en`/`py`) và Needle Recall `8K/32K/128K` (10%/50%/90%) với **KV thật do prefill tạo**. Quyết định giữ opt-in hay cân nhắc bật mặc định cho `--adaptive-split-k`.
+  2. **`P9-01` SWA decode adaptive**: Đã đạt `0,702 ms/tok` (2-head FP32 từ 16 split). `fdot2` thẳng trượt sai số, `fdot2` bù hi/lo và 4-head không thắng. Còn mở để đạt `<= 0,55 ms/tok` bằng phương án khác.
+  3. **`P9-02` Global Q4 decode adaptive**: Đã dời mốc 256 split lên `131.072` (`36,79 tok/s` @ `64K`, `12,75 tok/s` @ `1M`). Biến thể `gqa_tile_attention_q4` `fdot2`/`sdot4` lệch `38×–540×` và `1M` vẫn vượt ngân sách `40 ms/tok`. Mục tiêu `1M >= 25 tok/s` đòi hỏi hướng thuật toán mới bảo toàn sai số.
+  4. **`P9-03` Prefill `TileQ` adaptive**: Đã gộp `TileQ=2` FP32 (`404,67 tok/s` @ `8K`). `TileQ=4/8` SWA chậm hơn. Lưu ý `pp8K` bao gồm cả tỷ trọng lớn của GEMM, nên cần kết hợp `P9-06` (Global prefill) để kéo gần `470 tok/s`.
+  5. **`P9-06..P9-08` Tối ưu lịch cố định theo trace 52 layer**: Tập trung lần lượt vào Global prefill cuối prompt (`975,06 ms`/chunk 512), SWA decode cố định (`4,75 ms`/39 layer, 32 block/60 CU) và Global decode cố định (`11,19`/`37,16 ms`, barrier tile V).
+
+### Trụ cột `P10`: Đại tu DFlash-2 v2 & Tích hợp `--serve` (Tier T2)
+
+- **Tệp mục tiêu**: [engine.hpp](../src/engine.hpp), [dispatch_gemm.hpp](../src/dispatch_gemm.hpp), [w4a16_kernels.hpp](../src/w4a16_kernels.hpp), [dflash.hpp](../src/dflash.hpp), [dflash_kernels.hpp](../src/dflash_kernels.hpp), [muse_run.hip.cpp](../src/muse_run.hip.cpp), [server.py](../tools/server.py).
+- **Lưu ý kỹ thuật đã rà soát**:
+  - Mốc [p5-dflash-bench-mi50.json](results/p5-dflash-bench-mi50.json) đo trên **KV FP16** và target `27,8 tok/s` cũ; phải đo lại baseline trên `c4fdc38+` Global Q4 bằng `tools/bench_baselines.py --suite dflash`.
+  - Trong [dispatch_gemm.hpp](../src/dispatch_gemm.hpp), `interleaved_gemv<Groups, M>` chỉ phục vụ **`M <= 4`**, còn `M = 5..16` đi qua `gemm_prefill<8/16, ...>` (không phải `interleaved_gemv` cho `M <= 8`).
+  - `gfx906` **không có `fdot2` gốc cho BF16** (`v_dot2_f32_f16` chỉ hỗ trợ FP16); mọi phép ép BF16 → FP16 trong `dflash_attn_bf16_kernel` phải kiểm biên tràn `65504` và sai số `rel_l2 < 1e-5` so với `dflash_ref.py`.
+  - Khi gộp `q/k/v` của drafter thành `qkv [6144, 6656]`, `commit_context` chỉ cần lát `k/v` (hàng `4096..6143`), không tính thừa `q`.
+- **Kỹ thuật chính**:
+  1. **`P10-01` Xóa nghẽn `target_verify` (gỡ phụ thuộc `P8-02/P9-02`)**: Cấp `ws_.split_states` cho `16 * max_decode_splits`, triển khai `wave_attention_verify` xử lý `M <= 16` trong 1 launch/lớp **giữ đúng lịch `splits_for(pos + t)` cho từng token khi block cắt ngang mốc đổi split**, tối ưu đường `gemm_prefill<8/16>` cho small-M verify và thêm `tiled_lm_head_verify_argmax<16>` không ghi `12,9 MB` logits.
+  2. **`P10-02` Tăng tốc Drafter W4A16**: Upload pinned double-buffer, gộp `qkv` (slice `k/v` khi commit), repack W4 tile 128 hàng đọc `uint4` coalesced, nâng `dflash_attn_bf16_kernel` lên GQA 4 head + split-K (chỉ dùng `fdot2` sau khi qua parity BF16).
+  3. **`P10-03` Device-resident Draft-Verify & HIP Graph**: Nối `d_draft_out_` vào `ws_.off_ids`, capture `draft_block` theo `block_size ∈ {4, 8, 16}`.
+  4. **`P10-04` `AdaptiveDraftPolicy`**: Theo dõi EMA $\hat{\alpha}_{t+1} = 0,7 \hat{\alpha}_t + 0,3 (\text{accepted} / \text{proposed})$ chọn `block ∈ {16, 8, 4}` hoặc tạm nghỉ `8` bước khi $\hat{\alpha} < 0,18$. Mục tiêu VI/EN **`>= 98%`** tốc độ standalone đo cùng phiên; code hướng tới `85–110+ tok/s`.
+  5. **`P10-05` Tích hợp `--serve` & HTTP**: Mở `--assistant` trong `--serve` và `tools/server.py`, lưu/khôi phục 40 MiB SWA ring của drafter trong `SessionCache` (chỉ bật greedy).
+
+### Trụ cột `P11`: Tier-1 HBM2 Session Cache, Coalesced DMA & Batched Decode (Tier T3/T2, `ADR-0002`)
+
+- **Tệp mục tiêu**: [ADR-0002](adr/ADR-0002-tiered-kv-and-batched-decode.md), [kv_transfer.hpp](../src/kv_transfer.hpp), [session_cache.hpp](../src/session_cache.hpp), [workspace.hpp](../src/workspace.hpp), [engine.hpp](../src/engine.hpp), [muse_run.hip.cpp](../src/muse_run.hip.cpp), [server.py](../tools/server.py).
+- **Kỹ thuật chính**:
+  1. **`P11-01`**: Chốt `ADR-0002`; thiết kế `WorkspacePlan` hỗ trợ `--batch-slots S` (`1..8`) và `--kv-cache-vram-mib`. Dự toán chính xác VRAM/slot: **`162,5 MiB/slot`** (`16K, chunk=512`, `ring=2560`), `147,9 MiB/slot` (`16K, chunk=128`), **`227,5 MiB/slot`** (`32K, chunk=512`).
+  2. **`P11-02`**: `KvTransfer::copy_blocks` dùng `2 × 64 MiB` pinned double-buffer + 1 lệnh `hipMemcpyAsync` mỗi batch + `kv_scatter_gather_planes` (mục tiêu: PCIe restore `3,84 -> >= 10,5 GB/s`, 8K RAM `<= 11 ms`).
+  3. **`P11-03`**: `VramSlab` L1 pool HBM2 tràn LRU xuống L2 DDR4 RAM. Lưu ý trần vật lý D2D: `8K` (`115,9 MB`) ở `762–795 GB/s` mất `~0,30 ms`; đạt `< 0,3 ms` cần cơ chế trỏ zero-copy handle, hoặc đặt ngân sách `<= 0,40 ms` cho D2D copy.
+  4. **`P11-04` & `P11-05` (gỡ phụ thuộc `P8-03/P9-02`)**: `enqueue_batched_decode_step(B)` (`B ∈ {1..8}`, HIP Graph `B_pad ∈ {1, 2, 4, 8}`). Bắt buộc chứng minh parity bit-exact giữa `B=1..4` (`interleaved_gemv`), `B=5..8` (`gemm_prefill<8>`) và batched `lm_head` so với chạy đơn `B=1`; kèm kiểm thử fuzzing trộn nhiều `workspace_id`, hủy giữa chừng và tràn L1→L2.
+
+### Trụ cột `P12`: GEMM `<= 64 VGPR` (16 Wave/CU) & Container `.mi50` v2 (Tier T3/T2, `ADR-0003`)
+
+- **Tệp mục tiêu**: [ADR-0003](adr/ADR-0003-prerepacked-container-v2.md), [gemm.hpp](../src/gemm.hpp), [dispatch_gemm.hpp](../src/dispatch_gemm.hpp), [container.hpp](../src/container.hpp), [weight_upload.hpp](../src/weight_upload.hpp), [convert.py](../tools/convert.py), [convert_assistant.py](../tools/convert_assistant.py), [audit_artifact.py](../tools/audit_artifact.py), [tune_prefill.py](../tools/tune_prefill.py).
+- **Kỹ thuật chính**:
+  1. **`P12-01` GEMM `<= 64 VGPR`**: Autotune `gemm_prefill<64, 32, 2, 2>` (`12 KiB` LDS, 0 spill). Vì giảm tile tăng gấp đôi lượt đọc LDS trên mỗi `sdot4` trong khi `pp512` đã chạm trần `178 W`, bắt buộc đo A/B kèm `tools/mi50_telemetry.py` (`SCLK`/Power) để tách lợi ích occupancy khỏi tụt xung.
+  2. **`P12-04` Tách độc lập lên `v1` trước (`1 FD + pread + parallel SHA-256`)**: Số đo thực tế trên `v1` (`bench_load.py --breakdown`, warm) xác nhận GPU `repack_projection` chỉ tốn **`81,74 ms` (2,2%)**; khi tắt `--verify-sha`, **`read_ms = 2.703,91 ms` (74,2%, `5,31 GB/s`)** chi phối; khi bật `--verify-sha`, **SHA-256 đơn luồng mất `81.670,11 ms` (96,1%, `0,18 GB/s`)**. Ưu tiên `1 FD + pread` 4 luồng + song song hóa/tăng tốc SHA-256 trước khi chốt `P12-02`; dùng đọc căn block `4096 B` nếu bật `O_DIRECT` để tránh lỗi `EINVAL`.
+  3. **`P12-02` & `P12-03` Container `.mi50` v2 (gỡ phụ thuộc vòng `P8-02`)**: Định dạng v2 lưu sẵn `weight_group<128>` (target, `lm_head` `202.112` hàng, assistant `qkv` gộp), giữ tương thích 100% với v1 và kiểm đảo bit với Safetensors Meta.
+
+### Trụ cột `P13`: Quản lý Điện năng 178 W & Xung nhịp DPM trên MI50 (Tier T1)
+
+- **Tệp mục tiêu**: [tools/mi50_telemetry.py](../tools/mi50_telemetry.py), `tools/tune_mi50_clocks.py` (mới), [tools/verify_optimization_gates.py](../tools/verify_optimization_gates.py), [BUILD.md](BUILD.md).
+- **Kỹ thuật chính**:
+  1. **`P13-01`**: Sampler sysfs `20 ms` đọc `pp_dpm_sclk/mclk/fclk`, `hwmon/power1_input` (dự phòng `power1_average`), `in0_input` (`vddgfx`), `temp1/2/3`, và toàn bộ `ras/*_err_count`; xuất `J/tok`, `tok/J` và lỗi ngay nếu `ecc_delta > 0`.
+  2. **`P13-02`**: Đo A/B `FCLK` DPM7 (`1278 MHz`) vs DPM6 (`1080 MHz`) kèm telemetry `SCLK`/Power dưới trần `178,0 W` (kiểm tra nguy cơ tăng FCLK làm giảm SCLK ở pha compute-bound `pp512`).
+  3. **`P13-03`**: Vì bộ đếm ECC không phát hiện được Silent Data Corruption (SDC) trong VALU khi hạ điện áp, kiểm định undervolt bắt buộc chạy vòng lặp nhiệt bão hòa `tools/verify_optimization_gates.py --profile undervolt-sdc` (đối chiếu SHA-256 đầu ra khớp 100% qua nhiều vòng + `0` lỗi ECC mới).
+
+---
+
+## 4. Ma trận Nghiệm thu & Cổng Kiểm chứng Bắt buộc
+
+| Giai đoạn | Tier | Mốc tham chiếu (`c4fdc38` trừ ghi chú) | Mục tiêu sau nghiệm thu | Lệnh kiểm chứng chính |
+|---|---|---|---|---|
+| **P8** | T1 | Decode `44,0–44,1 tok/s`; LoRA cần re-baseline (`25,07` là mốc cũ `29,32`) | Decode cải thiện `p50`/`mean` sát trần HBM2 (`~44,5–46,0`); LoRA overhead **`< 2,0%`** cùng phiên | `muse-norm`, `muse-lm-head`, `muse-run --test-graph --test-lora`, `bench_baselines.py --suite lora` |
+| **P9** | T1 | Fixed `32K/128K`: `26,3/15,6`; Adaptive: `39,3/32,2`, `64K`: `36,8`, `1M`: `12,8`, `pp8K`: `404,7` | **`P9-04` trước** (KL/PPL/100% recall); `P9-06..08` thắng trace 52 layer; giữ mốc dài hạn `64K >= 40,5`, `pp8K >= 470` | `eval_attention_quality.py`, `profile-layers.sh`, `muse-attn`, `muse-kv-q4` |
+| **P10** | T2 | `p5-dflash-bench` là FP16 KV cũ — re-baseline Q4 qua `bench_baselines.py` | Py **`85–110+ tok/s`**, VI/EN **`>= 98%`** standalone cùng phiên, hỗ trợ `--serve` | `muse-w4a16`, `muse-run --test-dflash --bench-dflash`, `bench_baselines.py --suite dflash`, `test_server.py` |
+| **P11** | T3/T2 | Restore 8K `30,2 ms`; Decode tuần tự `B=1` (`~40 tok/s`) | L1 `< 0,3 ms` (zero-copy) / `<= 0,4 ms` (D2D), L2 `<= 11 ms`; `B=4..8` **`>= 135 tok/s`**, giảm `>70%` queue p50 | `session-cache-test`, `--verify-cache 32768`, `bench_sessions.py`, `bench_agent.py` |
+| **P12** | T3/T2 | `gemm_prefill<64,64>` `82 VGPR` (12 wave/CU); Load `9,31 s` cold / `3,64 s` warm (`84,96 s` w/ SHA) | `<= 64 VGPR` (nếu thắng có telemetry); Load **`<= 5,2 s`** (cold) / `<= 1,5 s` (warm) | `verify_optimization_gates.py --profile isa`, `mi50_telemetry.py`, `bench_load.py --breakdown`, `audit_artifact.py` |
+| **P13** | T1 | `pp512 SCLK 1488–1545 MHz` @ `178 W`; đã có sysfs `power1_input` | Telemetry `tok/J` + `0 ECC`; A/B `FCLK 1278` & undervolt vượt `undervolt-sdc` | `mi50_telemetry.py`, `tune_mi50_clocks.py --inspect`, `verify_optimization_gates.py --profile undervolt-sdc` |
+
+---
+
+## 5. Bộ công cụ kiểm chứng trước triển khai (Verification Affordances)
+
+| # | Công cụ | Vai trò & Mục tiêu | Vòng đời |
+|---|---|---|---|
+| **A1** | [tools/eval_attention_quality.py](../tools/eval_attention_quality.py) | Cổng `P9-04`: KL, cosine, PPL, top-1/top-5 holdout + Needle Recall `8K/32K/128K` trên KV thật, xuất phán quyết `established`/`limited`/`refuted` | Durable |
+| **A2** | [tools/bench_load.py](../tools/bench_load.py) (`--breakdown`) | Phân rã `open`/`read`/`sha256`/`h2d`/`norms`/`verify_rb`/`repack` và tốc độ GB/s cho `P12-04`/`ADR-0003` | Durable |
+| **A3** | [tools/bench_baselines.py](../tools/bench_baselines.py) | Chụp mốc `c4fdc38+` mới nhất cho `dflash` (Q4), `lora` và `startup` kèm metadata commit + telemetry | Temporary / Snapshot |
+| **A4** | [tools/mi50_telemetry.py](../tools/mi50_telemetry.py) | Lấy mẫu sysfs `20 ms`, `J/tok`, `tok/J`, `SCLK` p50/min và kiểm delta `ras/*_err_count` | Durable |
+| **A5** | [tools/verify_optimization_gates.py](../tools/verify_optimization_gates.py) | Orchestrator cổng `host`, `isa` (phân loại vách đá VGPR), `gpu-smoke` và `undervolt-sdc` | Durable |

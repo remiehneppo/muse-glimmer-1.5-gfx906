@@ -29,8 +29,20 @@ Bảng mô tả mục tiêu nghiệm thu. Các bước độc lập có thể tr
 | P5 · DFlash-2 | Chỉ bật drafter nếu tăng tốc toàn chu kỳ và xác minh đúng token |
 | P6 · Tùy chọn | Thử persistent kernel khi profiler xác nhận chi phí điều phối còn lớn. Đánh giá trên target độc lập, không cần hoàn thành DFlash-2 |
 | P7 · LoRA tùy chọn | Kiểm ba adapter trên CPU, tích hợp vào target và so A/B trên MI50. Có thể bắt đầu kiểm nguồn ngay sau P0-02, độc lập với P5 và P6 |
+| P8 · Tối ưu trần decode M=1 và LoRA đa-CU | Coalescing `o_proj`, repack & DPP `lm_head`, hợp nhất kernel phụ trợ 1-CU, pinned D2H ring và split-K đa-CU cho GPU LoRA |
+| P9 · Attention ngữ cảnh dài fdot2 và TileQ | Đo 52 layer, tối ưu Global prefill và SWA/Global decode, kiểm định riêng các biến thể thay thứ tự FP32 |
+| P10 · Đại tu DFlash-2 v2 và tích hợp serve | Xóa phân mảnh verify `count=1`, repack W4A16 + HIP Graph cho drafter, block động theo EMA và nối vào `--serve`/`tools/server.py` |
+| P11 · Cache KV tầng VRAM và batched decode | Chốt `ADR-0002`, coalesced double-buffered PCIe DMA, L1 HBM2 Session Pool (`--kv-cache-vram-mib`) và batched decode `B=1..8` |
+| P12 · Occupancy GEMM và container v2 | Vượt ngưỡng `<= 64 VGPR` (16 wave/CU) cho prefill GEMM, chốt `ADR-0003` container `.mi50` v2 pre-repacked và nạp `pread` đa luồng |
+| P13 · Quản lý điện năng 178W và xung nhịp MI50 | Thu thập telemetry `tok/J` và ECC, đo A/B `FCLK` DPM7 `1278 MHz` và quy trình kiểm định undervolt an toàn dưới trần `178 W` |
 
-**Ngoài phạm vi hiện tại** gồm tự lượng tử hoặc huấn luyện lại trọng số, W4A4/W3A8/W2A8, multi-GPU, CPU offload, vision, GGUF tổng quát, nhiều kiến trúc model và continuous batching nhiều người dùng. Hoãn HTTP server đến khi engine ổn định. Chỉ xem xét assembly thủ công nếu có bằng chứng hạn chế từ compiler HIP.
+Sau khi chốt [ADR-0001](adr/ADR-0001-grouped-only-architecture.md) (loại bỏ `meta`, `bf16_lut`, `grouped_row`, `row_split_meta`) và hoàn tất HTTP gateway + `SessionCache` RAM ở Đợt 1–7 ([MI50_DECODE_PLAN.md](MI50_DECODE_PLAN.md), [SESSION_CACHE.md](SESSION_CACHE.md)), lộ trình tối ưu phần cứng MI50 tiếp theo (`P8`–`P13`) được đặc tả chi tiết tại [MI50_OPTIMIZATION_ROADMAP.md](MI50_OPTIMIZATION_ROADMAP.md) cùng hai dự thảo [ADR-0002](adr/ADR-0002-tiered-kv-and-batched-decode.md) và [ADR-0003](adr/ADR-0003-prerepacked-container-v2.md). Bộ công cụ kiểm chứng trước triển khai (`eval_attention_quality.py`, `mi50_telemetry.py`, `bench_load.py --breakdown`, `bench_baselines.py`, `verify_optimization_gates.py`) được mô tả tại [BUILD.md](BUILD.md#bộ-công-cụ-kiểm-chứng-tối-ưu-trước-triển-khai). Các phạm vi vẫn giữ ngoài kế hoạch gồm tự lượng tử hoặc huấn luyện lại trọng số, W4A4/W3A8/W2A8, multi-GPU, CPU offload, vision và GGUF tổng quát. Chỉ xem xét assembly thủ công nếu có bằng chứng hạn chế từ compiler HIP.
+
+## Ưu tiên sau khi đo 52 layer
+
+Theo [báo cáo MI50](results/mi50-layers.md), ưu tiên [P9-05 đến P9-08](tickets/P9-long-context-attention.md#p9-05) trong đợt tối ưu context dài. Đo Global prefill ở cuối prompt trước, sau đó tăng số CU có việc cho SWA decode và giảm đồng bộ Global decode. P9-04 đánh giá chất lượng adaptive riêng. Tiếp tục đo down projection sau khi xác nhận mức tăng ở attention.
+
+Mỗi thử nghiệm lưu [trace theo layer](MI50_LAYER_TRACE.md), chênh lệch ms theo bước và tốc độ đầu cuối không profiler. Kiểm cả prompt ngắn, prompt nạp đủ 32K và probe 128K. Giữ nguyên các mục tiêu P9 ở 8K, 64K và 1M.
 
 ## P7 · Thử ba adapter LoRA
 

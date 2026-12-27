@@ -2,6 +2,10 @@
 
 Mốc gốc là `63ca5e8`, engine grouped W4A8, không LoRA hay drafter. Giữ nguyên [ADR-0001](adr/ADR-0001-grouped-only-architecture.md) và trọng số QAT. Đo riêng từng thay đổi trước khi gộp.
 
+## Đợt 8 · Đo 52 layer và tối ưu Attention dài
+
+[Trace từng bước](MI50_LAYER_TRACE.md) và [đối chứng 32K](results/mi50-layers.md) cho thấy chi phí attention chi phối phần tăng theo context. Thử lần lượt prefill Global, decode SWA rồi decode Global theo [P9-06 đến P9-08](tickets/P9-long-context-attention.md#p9-06). Giữ các đợt bên dưới làm mốc lịch sử.
+
 ## Đợt 7 · Prefill trên MI50
 
 Ở 512 token, tốc độ prefill tăng từ **511,03 lên 523,39 tok/s** (+2,42%). [Đo A/B](results/mi50-round7-ab.jsonl) dùng hai tiến trình đã nạp model, luân phiên thứ tự chạy trong 10 cặp ở mỗi độ dài, xóa KV trước mỗi prompt. Hai token greedy trùng nhau ở cả 40 cặp. Tốc độ tính theo trung vị thời gian prefill.

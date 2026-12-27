@@ -79,6 +79,10 @@ python -m tools.audit_artifact .local/target .local/glimmer-target.mi50
 
 `convert` chỉ công bố `.local/glimmer-target.mi50` sau khi kiểm tra đảo ngược từng byte và SHA-256 các section.
 
+## Đo hiệu năng 52 layer trên MI50
+
+Dùng [hướng dẫn trace từng layer](MI50_LAYER_TRACE.md) để chạy `tools/profile-layers.sh`, ghép ba lượt rocprofv3, đọc CSV và phân biệt nghẽn GPU với thời gian chờ phía host. [Mốc đo 2K–128K](results/mi50-layers.md) dùng lịch cố định. Phần dưới kiểm tính đúng của kết quả số học.
+
 ## Kiểm tra thành phần CPU & trace `grouped`
 
 ~~~sh
@@ -185,3 +189,31 @@ done
 ```
 
 Tốc độ của chunk cuối và tốc độ trung bình khi nạp toàn bộ prompt là hai chỉ số khác nhau. Dùng `--serve` với `reset=true` và kiểm `prefill_tokens_run` để đo toàn bộ prompt.
+
+## Bộ công cụ kiểm chứng tối ưu trước triển khai
+
+Các công cụ sau chạy bằng Python 3.10+ (chỉ cần thư viện chuẩn + NumPy đã ghim) để đo nền, kiểm định chất lượng và canh cổng phần cứng trước khi viết kernel mới:
+
+```bash
+# 1. Cổng tự động: host (CTest + unittest + progress), isa (VGPR cliff + zero spill), gpu-smoke, undervolt-sdc
+python3 -m tools.verify_optimization_gates --profile host
+python3 -m tools.verify_optimization_gates --profile isa
+python3 -m tools.verify_optimization_gates --profile gpu-smoke
+python3 -m tools.verify_optimization_gates --profile undervolt-sdc --loops 5
+
+# 2. Telemetry sysfs MI50 (xung nhịp, công suất, J/tok, tok/J, ECC RAS)
+python3 -m tools.mi50_telemetry --inspect
+python3 -m tools.mi50_telemetry --interval-ms 20 --tokens 128 --out .local/telemetry.json -- \
+  build-native-hip/muse-run --model .local/glimmer-target.mi50 --ids 200000,101 --max-tokens 128
+
+# 3. Phân rã khởi động (open/read/sha256/h2d/norms/verify_rb/repack) trước khi chốt ADR-0003 v2
+python3 tools/bench_load.py --breakdown --summary --runs 2
+python3 tools/bench_load.py --breakdown --verify-sha --summary --runs 1
+
+# 4. Cổng P9-04: KL/cosine/PPL/top-1 holdout + Needle Recall 8K/32K/128K trên KV thật
+python3 -m tools.eval_attention_quality --mode dist --out docs/results/p9-04-dist-mi50.json
+python3 -m tools.eval_attention_quality --mode needle --lengths 8192 32768 131072 --out docs/results/p9-04-needle-mi50.json
+
+# 5. Chụp mốc tham chiếu mới nhất trên HEAD cho DFlash-2 (Q4), LoRA và startup
+python3 -m tools.bench_baselines --suite all --out docs/results/baselines-mi50.json
+```

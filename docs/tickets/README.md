@@ -1,6 +1,6 @@
 # Tiến độ triển khai
 
-Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối để tới thẳng việc có thể làm. Các ô trong file giai đoạn là nguồn tiến độ. Bảng đếm số bước đã kiểm, không ước lượng phần trăm công sức. P5–P7 tính riêng.
+Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối để tới thẳng việc có thể làm. Các ô trong file giai đoạn là nguồn tiến độ. Bảng đếm số bước đã kiểm, không ước lượng phần trăm công sức. `P5`–`P7` là phần mở rộng tùy chọn đã kiểm; `P8`–`P13` là 6 trụ cột tối ưu phần cứng MI50 ([lộ trình chi tiết](../MI50_OPTIMIZATION_ROADMAP.md)).
 
 <!-- progress -->
 
@@ -18,8 +18,15 @@ Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối đ
 | [P5 · DFlash-2 tùy chọn](P5-dflash.md) | 8/8 | 24/24 | — |
 | [P6 · Persistent kernel có điều kiện](P6-persistent.md) | 1/2 | 3/6 | — |
 | [P7 · LoRA tùy chọn cho target](P7-adapters.md) | 5/5 | 15/15 | — |
+| [P8 · Tối ưu trần decode M=1 và LoRA đa-CU](P8-decode-and-lora.md) | 0/4 | 2/12 | [P8-01](P8-decode-and-lora.md#p8-01), [P8-02](P8-decode-and-lora.md#p8-02), [P8-04](P8-decode-and-lora.md#p8-04) |
+| [P9 · Attention ngữ cảnh dài fdot2 và TileQ](P9-long-context-attention.md) | 1/8 | 6/24 | [P9-01](P9-long-context-attention.md#p9-01), [P9-03](P9-long-context-attention.md#p9-03), [P9-04](P9-long-context-attention.md#p9-04), [P9-06](P9-long-context-attention.md#p9-06), [P9-07](P9-long-context-attention.md#p9-07), [P9-08](P9-long-context-attention.md#p9-08) |
+| [P10 · Đại tu DFlash-2 v2 và tích hợp serve](P10-dflash-v2.md) | 0/5 | 0/15 | [P10-01](P10-dflash-v2.md#p10-01), [P10-02](P10-dflash-v2.md#p10-02) |
+| [P11 · Cache KV tầng VRAM và batched decode](P11-vram-cache-and-batching.md) | 0/5 | 0/15 | [P11-01](P11-vram-cache-and-batching.md#p11-01) |
+| [P12 · Occupancy GEMM và container v2](P12-gemm-occupancy-and-container-v2.md) | 0/4 | 0/12 | [P12-01](P12-gemm-occupancy-and-container-v2.md#p12-01), [P12-02](P12-gemm-occupancy-and-container-v2.md#p12-02), [P12-04](P12-gemm-occupancy-and-container-v2.md#p12-04) |
+| [P13 · Quản lý điện năng 178W và xung nhịp MI50](P13-mi50-power-and-clocks.md) | 0/3 | 0/9 | [P13-01](P13-mi50-power-and-clocks.md#p13-01) |
 | **Target P0–P4** | **55/55** | **165/165** | |
 | **Tùy chọn P5–P7** | **14/15** | **42/45** | |
+| **Tối ưu MI50 P8–P13** | **1/29** | **8/87** | |
 
 - [P6-02](P6-persistent.md#p6-02) · Dừng theo kết quả P6-01 (chi phí điều phối < 9% / ~2,8 ms; ưu tiên P5 DFlash-2).
 
