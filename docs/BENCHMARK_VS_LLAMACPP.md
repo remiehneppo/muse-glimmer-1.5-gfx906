@@ -1,5 +1,7 @@
 # Đối chiếu hiệu năng MI-Kernel với `llama.cpp` trên MI50 (`gfx906`)
 
+> **Cập nhật 27/12/2026** · [Đo lại trên cùng MI50 với kernel giữ thứ tự FP32](results/mi50-vs-llama.md). Decode 8K đạt 32,45 token/s ở lịch cố định so với 31,67 của llama.cpp. Các bảng ngày 26/12 bên dưới là số liệu lịch sử.
+
 Tài liệu ghi nhận kết quả đo thực tế ngày **26/12/2026** trên cùng GPU **AMD Instinct MI50 32 GiB (`gfx906`, Wave64, ROCm 7.14)** giữa nhánh `llama.cpp` tối ưu cho `gfx906` và engine **MI-Kernel** (`grouped` W4A8 + Global Q4 KV). Đây là mốc tham chiếu để định hướng các bước tối ưu kernel tiếp theo.
 
 ---

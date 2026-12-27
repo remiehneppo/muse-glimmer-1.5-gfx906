@@ -9,15 +9,32 @@ from pathlib import Path
 
 
 def native(binary, model, runs, adaptive):
-    cmd = [binary, "--model", model, "--capacity", "16384", "--serve", "--warmup"]
+    cmd = [
+        binary,
+        "--model",
+        model,
+        "--capacity",
+        "16384",
+        "--chunk",
+        "512",
+        "--serve",
+        "--warmup",
+    ]
     if adaptive:
         cmd.append("--adaptive-split-k")
     samples = {}
     with subprocess.Popen(
         cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     ) as p:
+        warmup = {
+            "ids": [200000] + [200 + j % 193 for j in range(511)],
+            "max_tokens": 2,
+            "reset": True,
+        }
+        print(json.dumps(warmup), file=p.stdin, flush=True)
+        if json.loads(p.stdout.readline())["prefill_tokens_run"] != 512:
+            raise RuntimeError("warmup failed")
         for length, repeats in [
-            (512, 1),
             (1, runs),
             (128, runs),
             (512, runs),
@@ -34,8 +51,6 @@ def native(binary, model, runs, adaptive):
                     or row["generated_tokens"] != tokens
                 ):
                     raise RuntimeError(f"cache hit or early stop at {length} tokens")
-                if repeats == 1:  # warmup
-                    continue
                 if length > 1:
                     samples.setdefault(f"pp{length}", []).append(row["prefill_tok_s"])
                 if tokens == 129:

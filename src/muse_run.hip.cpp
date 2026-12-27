@@ -203,7 +203,7 @@ int main(int argc, char **argv) {
         int draft_block = 16;
         int max_tokens = 32;
         int capacity = 8192;
-        int chunk = 512;
+        int chunk = 128;
         int probe_pos = -1;
         float temp = 0.0f;
         int top_k = 0;
