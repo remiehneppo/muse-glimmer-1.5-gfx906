@@ -27,14 +27,16 @@ __device__ inline float read_attention_kv(const KV *p, int row, int d) {
 
 // Fixed schedule: parallelize scores and running maxima, never the FP32
 // recurrence over keys. A decode partition holds at most 2048 keys.
-constexpr int kOrderedThreads = 512;
 template <typename KV>
-__global__ __launch_bounds__(kOrderedThreads) void ordered_attention(
+constexpr int kOrderedThreads = std::is_same_v<KV, KvQ4Group> ? 256 : 512;
+template <typename KV>
+__global__ __launch_bounds__(kOrderedThreads<KV>) void ordered_attention(
     const float *q, const KV *keys, const KV *values, const float *gate, float *out, float *pm,
     float *pl, float *po, int pos, const int32_t *device_pos, int slots, bool local, int splits) {
     constexpr int lanes = 8, tile = kHeadDim / lanes;
-    constexpr int limit = kPartitionKeys, waves = kOrderedThreads / 64;
-    static_assert(limit == kOrderedThreads * 4 && window <= limit);
+    constexpr int threads = kOrderedThreads<KV>, waves = threads / 64;
+    constexpr int limit = kPartitionKeys, per_lane = limit / threads;
+    static_assert(limit == threads * per_lane && window <= limit);
     int head = blockIdx.x, tok = blockIdx.y, seg = blockIdx.z;
     int kv = head / kHeadsPerKV, d = threadIdx.x, lane = d % lanes;
     int idx = tok * kNumQHeads + head;
@@ -64,13 +66,13 @@ __global__ __launch_bounds__(kOrderedThreads) void ordered_attention(
             scores[t] = score;
     }
     __syncthreads();
-    // Each lane owns four consecutive scores. Scan inside each Wave64,
+    // Each lane owns consecutive scores. Scan inside each Wave64,
     // then fold in all earlier waves to get the previous maximum.
     __shared__ float scales[limit], maxima[waves];
-    float x[4], top = -INFINITY;
+    float x[per_lane], top = -INFINITY;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        x[i] = 4 * d + i < span.length ? scores[4 * d + i] : -INFINITY;
+    for (int i = 0; i < per_lane; ++i) {
+        x[i] = per_lane * d + i < span.length ? scores[per_lane * d + i] : -INFINITY;
         top = fmaxf(top, x[i]);
     }
 #pragma unroll
@@ -90,30 +92,37 @@ __global__ __launch_bounds__(kOrderedThreads) void ordered_attention(
         if (i < d / 64)
             peak = fmaxf(peak, maxima[i]);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < per_lane; ++i) {
         float next = fmaxf(peak, x[i]);
         float weight = expf(-fabsf(peak - x[i]));
-        scales[4 * d + i] = x[i] > peak ? weight : 1;
-        scores[4 * d + i] = x[i] > peak ? 1 : weight;
+        scales[per_lane * d + i] = x[i] > peak ? weight : 1;
+        scores[per_lane * d + i] = x[i] > peak ? 1 : weight;
         peak = next;
     }
     __syncthreads();
-    // All eight waves stage V. Only the first two update the 128
-    // components, preserving the sequential softmax recurrence.
-    constexpr int size = std::is_same_v<KV, __half> ? 64 : 16;
-    constexpr int rows = kOrderedThreads / kHeadDim;
+    // Stage four adjacent Q4 values per lane from a single word. Keep
+    // FP16 scalar loads. Only the first two waves update the recurrence.
+    constexpr bool q4 = std::is_same_v<KV, KvQ4Group>;
+    constexpr int size = q4 ? 8 : 64, pack = q4 ? 4 : 1;
+    constexpr int cols = kHeadDim / pack, rows = threads / cols;
+    static_assert(size % rows == 0);
     __shared__ float vs[size][kHeadDim];
     float sum = 0, acc = 0;
     int t = 0;
     for (; t + size <= span.length; t += size) {
-        float batch[size / rows];
+        float batch[size / rows][pack];
+        int col = d % cols * pack;
 #pragma unroll
         for (int j = 0; j < size / rows; ++j)
-            batch[j] = read_attention_kv(values, row(t + rows * j + d / kHeadDim), d % kHeadDim);
+#pragma unroll
+            for (int i = 0; i < pack; ++i)
+                batch[j][i] = read_attention_kv(values, row(t + rows * j + d / cols), col + i);
         __syncthreads();
 #pragma unroll
         for (int j = 0; j < size / rows; ++j)
-            vs[rows * j + d / kHeadDim][d % kHeadDim] = batch[j];
+#pragma unroll
+            for (int i = 0; i < pack; ++i)
+                vs[rows * j + d / cols][col + i] = batch[j][i];
         __syncthreads();
         if (d < kHeadDim) {
 #pragma unroll
@@ -199,12 +208,19 @@ __global__ __launch_bounds__(kHeadsPerKV * Lanes * TileQ) void prefill_attention
     };
     for (int off = 0; off < length; off += tile) {
         int count = min(tile, length - off);
-        for (int i = threadIdx.x; i < count * kHeadDim; i += kHeadsPerKV * Lanes * TileQ) {
-            int t = i / kHeadDim, d = i % kHeadDim;
+        // Adjacent Q4 components share one packed word and both metadata
+        // fields. Decode pairs only for the two-query Global Q4 grid.
+        constexpr int pack = TileQ == 2 && std::is_same_v<KV, KvQ4Group> ? 2 : 1;
+        constexpr int cols = kHeadDim / pack;
+        for (int i = threadIdx.x; i < count * cols; i += kHeadsPerKV * Lanes * TileQ) {
+            int t = i / cols, d = i % cols * pack;
             int key = base + off + t;
             int row = (key >= slots ? key - slots : key) * kNumKVHeads + kv_head;
-            keys[t][slot(d)] = read_attention_kv(k_cache, row, d);
-            values[t][slot(d)] = read_attention_kv(v_cache, row, d);
+#pragma unroll
+            for (int j = 0; j < pack; ++j) {
+                keys[t][slot(d + j)] = read_attention_kv(k_cache, row, d + j);
+                values[t][slot(d + j)] = read_attention_kv(v_cache, row, d + j);
+            }
         }
         __syncthreads();
         int lo = TileQ == 1 ? 0 : visible.first - begin - off;

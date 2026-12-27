@@ -275,7 +275,7 @@ class MuseEngine {
                                   splits);
             return;
         }
-        hipLaunchKernelGGL(ordered_attention<KV>, dim3(kNumQHeads, 1, splits), kOrderedThreads,
+        hipLaunchKernelGGL(ordered_attention<KV>, dim3(kNumQHeads, 1, splits), kOrderedThreads<KV>,
                            0, stream_.handle, q, k, v, splits == 1 ? qkvg : nullptr, out, pm, pl, po,
                            pos, device_pos, slots, local, splits);
     }
@@ -1575,16 +1575,9 @@ public:
         return prof;
     }
 
-    // Seed valid neutral KV patterns across [0, target_pos) so M=1 decode steps at large
-    // context offsets (up to 1M) exercise real HBM KV reads + split-K without multi-hour serial
-    // prefill. Returns decode stats over `steps` tokens starting at `target_pos`.
-    DecodeProfile bench_decode_at(int target_pos, int token_id, int steps = 8) {
-        if (target_pos < 0 || steps <= 0 || target_pos >= plan_.capacity - steps)
-            throw std::invalid_argument("invalid bench_decode_at position or step count");
-        // Seed KV buffer once with safe non-zero/non-NaN bit pattern:
-        // For FP16: 0x3C00 (1.0f) across KV; for Q4: scale=1.0 (0x3C00), offset=0, codes=0 -> 0.0f.
-        // Zeroing d_kv_ is valid for FP16 (0.0f) and valid for Q4 (wait: Q4 scale=0 gives 0*0=0,
-        // or fill Q4 headers with scale=0x3C00). Zeroing FP16 and filling valid Q4 takes milliseconds.
+    // Synthetic probes use neutral KV for the prefix. Q4 zero codes have
+    // unit scale and zero offset. No prompt tokens are cached for reuse.
+    void seed_probe_kv() {
         HIP(hipMemsetAsync(d_kv_.ptr, 0, ws_.kv_total_bytes, stream_.handle));
         if (kv_mode_ == KvMode::GlobalQ4) {
             KvQ4Group clean{};
@@ -1605,6 +1598,12 @@ public:
             }
         }
         HIP(hipStreamSynchronize(stream_.handle));
+    }
+
+    DecodeProfile bench_decode_at(int target_pos, int token_id, int steps = 8) {
+        if (target_pos < 0 || steps <= 0 || target_pos >= plan_.capacity - steps)
+            throw std::invalid_argument("invalid bench_decode_at position or step count");
+        seed_probe_kv();
         return profile_decode(target_pos, token_id, steps, hip_graph_enabled_);
     }
 

@@ -205,6 +205,7 @@ int main(int argc, char **argv) {
         int capacity = 8192;
         int chunk = 128;
         int probe_pos = -1;
+        bool probe_prefill = false;
         float temp = 0.0f;
         int top_k = 0;
         float top_p = 1.0f;
@@ -279,6 +280,8 @@ int main(int argc, char **argv) {
                 capacity = std::stoi(need("--capacity"));
             else if (arg == "--chunk")
                 chunk = std::stoi(need("--chunk"));
+            else if (arg == "--probe-prefill")
+                probe_prefill = true;
             else if (arg == "--probe-pos")
                 probe_pos = std::stoi(need("--probe-pos"));
             else if (arg == "--temp")
@@ -372,6 +375,9 @@ int main(int argc, char **argv) {
             throw std::invalid_argument("--ids is required");
 
         chunk = std::min(chunk, capacity);
+        if (probe_prefill && (probe_pos < 0 || chunk < 2 || capacity < chunk ||
+                              probe_pos > capacity - chunk))
+            throw std::invalid_argument("--probe-prefill requires --probe-pos and room for one chunk");
         if (mode_str != "grouped")
             throw std::invalid_argument("only --mode grouped is supported (ADR-0001)");
         KvMode kv_mode = parse_kv_mode(kv_mode_str);
@@ -401,6 +407,26 @@ int main(int argc, char **argv) {
             std::cout << "{\"cache_exact\":true,\"tokens\":" << verify_cache_tokens
                       << ",\"synthetic_prefix\":" << (synthetic_cache ? "true" : "false") << "}"
                       << std::endl;
+            return 0;
+        }
+        if (probe_prefill) {
+            auto tokens = make_repeated_prompt(ids, chunk);
+            engine.seed_probe_kv();
+            auto stream = engine.stream_handle();
+            engine.forward_chunk(probe_pos, tokens);
+            HIP(hipStreamSynchronize(stream));
+            // Rewriting the same chunk is safe: the SWA ring includes chunk
+            // spare slots, so the prefix read on each repeat is unchanged.
+            for (int trial = 0; trial < 2; ++trial) {
+                auto start = std::chrono::steady_clock::now();
+                engine.forward_chunk(probe_pos, tokens);
+                HIP(hipStreamSynchronize(stream));
+                double ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - start).count();
+                std::cout << "{\"synthetic_prefix\":true,\"pos\":" << probe_pos
+                          << ",\"chunk\":" << chunk << ",\"trial\":" << trial
+                          << ",\"forward_ms\":" << ms << ",\"tok_s\":" << chunk * 1000.0 / ms << "}\n";
+            }
             return 0;
         }
         if (probe_pos >= 0) {

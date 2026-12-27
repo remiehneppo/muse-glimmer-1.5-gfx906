@@ -170,3 +170,18 @@ python3 tools/bench_prefill_ab.py --baseline /path/to/previous/muse-run --runs 1
 ```
 
 Trên Linux, `--cold` yêu cầu bỏ cache riêng tệp target trước mỗi lượt. Đợi các tác vụ sao chép kết thúc để tránh tranh băng thông. Phép đo prefill giữ cả hai model trên GPU, cần đủ VRAM cho hai tiến trình. Xem [kết quả MI50](MI50_DECODE_PLAN.md) và [cách chạy gateway nhiều phiên](SESSION_CACHE.md).
+
+## Đo riêng chi phí nối thêm một chunk vào ngữ cảnh dài
+
+`--probe-prefill` dùng cùng KV tổng hợp trung tính như `--probe-pos`. Mỗi tiến trình làm nóng một lượt rồi đo hai lần forward tại cùng vị trí, đồng bộ stream sau mỗi lần. Thời gian bao gồm tính logits, loại thời gian nạp model, dựng prefix và lấy mẫu. Đo decode bằng lệnh riêng để tránh trộn KV của hai phép đo. Cần đủ capacity cho cả chunk hoặc cho các bước decode.
+
+```sh
+unset HSA_OVERRIDE_GFX_VERSION
+for pos in 32768 65536 131072; do
+    args=(--model .local/glimmer-target.mi50 --capacity 131584 --chunk 512 --probe-pos "$pos")
+    build-native-hip/muse-run "${args[@]}" --probe-prefill
+    build-native-hip/muse-run "${args[@]}" --max-tokens 32
+done
+```
+
+Tốc độ của chunk cuối và tốc độ trung bình khi nạp toàn bộ prompt là hai chỉ số khác nhau. Dùng `--serve` với `reset=true` và kiểm `prefill_tokens_run` để đo toàn bộ prompt.

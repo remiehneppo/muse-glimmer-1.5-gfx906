@@ -85,7 +85,7 @@ template <class KV> void check_prefill(int pos, int m, int splits, bool local) {
         HIP(hipMemsetAsync(states.ptr, 0, bytes, stream));
         if (tile == ordered_mode) {
             hipLaunchKernelGGL(ordered_attention<KV>, dim3(kNumQHeads, m, splits),
-                               kOrderedThreads, 0, stream,
+                               kOrderedThreads<KV>, 0, stream,
                                q.as<float>(), k.as<KV>(), v.as<KV>(), g.as<float>(), out, pm, pl, po,
                                pos, nullptr, slots, local, splits);
         } else if (tile == 2 || tile == 4 || tile == 8) {
@@ -404,6 +404,8 @@ int main() {
         check_prefill<__half>(0, 97, 1, true);
         check_prefill<__half>(4096, 1, 1, true);
         check_prefill<KvQ4Group>(8191, 1, 4, false);
+        check_prefill<KvQ4Group>(131072, 1, 65, false);
+        check_prefill<KvQ4Group>(32256, 512, 16, false);
         check_prefill<__half>(4103, 13, 3, true);
         check_prefill<KvQ4Group>(0, 9, 4, false);
         check_prefill<__half>(4500, 7, 1, true);
