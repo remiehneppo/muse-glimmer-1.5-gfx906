@@ -56,6 +56,8 @@ build-native-hip/muse-probe
 build-native-hip/muse-unpack > .local/unpack.jsonl
 build-native-hip/muse-gemm > .local/gemm-hip.jsonl
 build-native-hip/muse-attn > .local/attn-hip.jsonl
+.venv/bin/python -m tools.bench_norm build-native-hip/muse-norm
+.venv/bin/python -m tools.bench_swiglu build-native-hip/muse-swiglu
 build-native-hip/muse-kv-q4 > .local/kv-q4-hip.jsonl
 build-native-hip/muse-lm-head > .local/lm-head-hip.jsonl
 ~~~

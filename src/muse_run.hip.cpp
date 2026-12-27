@@ -691,22 +691,34 @@ int main(int argc, char **argv) {
             if (out_p != out_g_off)
                 throw std::runtime_error("HIP Graph prefix append mismatch");
 
-            // A callback stop must consume exactly the same KV and RNG
-            // as a hard token limit, even during graph replay.
-            auto stop_prompt = make_repeated_prompt(ids, 32);
+            // Compare a callback stop during graph replay to a hard limit.
+            // A fixed prompt and seed keep this check independent of an
+            // early EOS in the caller's prompt.
+            auto stop_prompt = make_repeated_prompt({200000, 40, 104, 324, 10733, 159276, 1556, 198}, 32);
+            SamplerConfig stop_cfg{0.7f, 40, 0.95f, 906};
             engine.reset();
-            auto limited = engine.generate_tokens(stop_prompt, 4, tok_cfg);
+            auto limited = engine.generate_tokens(stop_prompt, 4, stop_cfg);
+            if (limited.size() != 4 || limited.back() == eos || limited.back() == eot)
+                throw std::runtime_error("callback test prompt ended before the stop");
             auto expected = engine.snapshot();
+            auto resume_prompt = stop_prompt;
+            resume_prompt.insert(resume_prompt.end(), limited.begin(), limited.end());
+            auto continued = engine.generate_tokens(resume_prompt, 4, stop_cfg);
+
             engine.reset();
+            RunStats stop_stats{}, resume_stats{};
             std::vector<int> emitted;
-            auto stopped = engine.generate_tokens(stop_prompt, 8, tok_cfg, nullptr, {}, [&](int id) {
+            auto stopped = engine.generate_tokens(stop_prompt, 8, stop_cfg, &stop_stats, {}, [&](int id) {
                 emitted.push_back(id);
                 return emitted.size() < 4;
             });
             auto actual = engine.snapshot();
-            if (stopped != limited || emitted != limited || expected.rng != actual.rng ||
-                expected.prefix.ids() != actual.prefix.ids())
+            if (stopped != limited || emitted != limited || stop_stats.graph_replays != 3 ||
+                expected.rng != actual.rng || expected.prefix.ids() != actual.prefix.ids())
                 throw std::runtime_error("callback stop changed decode state");
+            auto resumed = engine.generate_tokens(resume_prompt, 4, stop_cfg, &resume_stats);
+            if (resumed != continued || resume_stats.prefill_tokens_run != 1)
+                throw std::runtime_error("callback stop changed prefix continuation");
 
             std::cout << std::fixed << std::setprecision(2)
                       << "{\"hip_graph_parity\":true,\"mode\":\"" << mode_str << "\""
