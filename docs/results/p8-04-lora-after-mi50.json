@@ -1,0 +1,543 @@
+{
+  "commit": "f31f23fc6d51c266c08a9f36f610682997ff22b9",
+  "kv_mode": "q4",
+  "telemetry": {
+    "device_path": "/sys/class/drm/card0/device",
+    "vendor": "0x1002",
+    "device": "0x66a0",
+    "vbios_version": "113-D1640200-043",
+    "power_cap_w": 178.0,
+    "power_source": "power1_input",
+    "power_w": 26.0,
+    "vddgfx_mv": 737.0,
+    "temps_c": {
+      "edge": 36.0,
+      "junction": 38.0,
+      "mem": 39.0
+    },
+    "gpu_busy_pct": 0,
+    "mem_busy_pct": 0,
+    "active_mhz": {
+      "sclk": 925,
+      "mclk": 1000,
+      "fclk": 1080
+    },
+    "dpm_tables": {
+      "sclk": [
+        {
+          "level": 0,
+          "mhz": 925,
+          "active": true
+        },
+        {
+          "level": 1,
+          "mhz": 938,
+          "active": false
+        },
+        {
+          "level": 2,
+          "mhz": 1076,
+          "active": false
+        },
+        {
+          "level": 3,
+          "mhz": 1179,
+          "active": false
+        },
+        {
+          "level": 4,
+          "mhz": 1264,
+          "active": false
+        },
+        {
+          "level": 5,
+          "mhz": 1339,
+          "active": false
+        },
+        {
+          "level": 6,
+          "mhz": 1556,
+          "active": false
+        },
+        {
+          "level": 7,
+          "mhz": 1711,
+          "active": false
+        },
+        {
+          "level": 8,
+          "mhz": 1800,
+          "active": false
+        }
+      ],
+      "mclk": [
+        {
+          "level": 0,
+          "mhz": 350,
+          "active": false
+        },
+        {
+          "level": 1,
+          "mhz": 800,
+          "active": false
+        },
+        {
+          "level": 2,
+          "mhz": 1000,
+          "active": true
+        }
+      ],
+      "fclk": [
+        {
+          "level": 0,
+          "mhz": 550,
+          "active": false
+        },
+        {
+          "level": 1,
+          "mhz": 610,
+          "active": false
+        },
+        {
+          "level": 2,
+          "mhz": 690,
+          "active": false
+        },
+        {
+          "level": 3,
+          "mhz": 760,
+          "active": false
+        },
+        {
+          "level": 4,
+          "mhz": 870,
+          "active": false
+        },
+        {
+          "level": 5,
+          "mhz": 960,
+          "active": false
+        },
+        {
+          "level": 6,
+          "mhz": 1080,
+          "active": true
+        },
+        {
+          "level": 7,
+          "mhz": 1278,
+          "active": false
+        }
+      ]
+    },
+    "pp_od_clk_voltage_present": true,
+    "ecc": {
+      "gfx_err_count": {
+        "ue": 0,
+        "ce": 0
+      },
+      "hdp_err_count": {
+        "ue": 0,
+        "ce": 0
+      },
+      "mmhub_err_count": {
+        "ue": 0,
+        "ce": 0
+      },
+      "pcie_bif_err_count": {
+        "ue": 0,
+        "ce": 0
+      },
+      "sdma_err_count": {
+        "ue": 0,
+        "ce": 0
+      },
+      "umc_err_count": {
+        "ue": 0,
+        "ce": 0
+      }
+    },
+    "ecc_clean": true
+  },
+  "suites": {
+    "lora": {
+      "raw": {
+        "mode": "grouped",
+        "strength": 0.75,
+        "runs": [
+          {
+            "adapter": "off",
+            "rank": 0,
+            "load_ms": 0.0,
+            "adapter_vram_mib": 0.0,
+            "switch_ms": 0.0,
+            "ttft_ms": 92.62,
+            "prefill_tok_s": 118.77,
+            "decode_tok_s": 44.12,
+            "decode_p50_ms": 22.63,
+            "decode_p95_ms": 22.77,
+            "peak_vram_mib": 14112,
+            "total_vram_mib": 32752,
+            "out_ids": [
+              368,
+              1251,
+              23967,
+              2595,
+              1960,
+              277,
+              677,
+              831,
+              3721,
+              220,
+              31,
+              368,
+              1251,
+              3081,
+              9437,
+              277,
+              2413,
+              623,
+              28021,
+              20,
+              30,
+              21,
+              126635,
+              5357,
+              20,
+              30,
+              2222,
+              277,
+              2413,
+              623,
+              85672,
+              20,
+              30,
+              21,
+              126635,
+              23967,
+              20,
+              30,
+              9357,
+              364,
+              3251,
+              946,
+              766,
+              1062,
+              33975,
+              7861,
+              55032,
+              277,
+              3081,
+              1286,
+              200001
+            ]
+          },
+          {
+            "adapter": "AtomicChat",
+            "rank": 1,
+            "load_ms": 69.95,
+            "adapter_vram_mib": 8.21,
+            "switch_ms": 0.49,
+            "ttft_ms": 71.53,
+            "prefill_tok_s": 153.78,
+            "decode_tok_s": 42.9,
+            "decode_p50_ms": 23.16,
+            "decode_p95_ms": 23.31,
+            "peak_vram_mib": 14122,
+            "total_vram_mib": 32752,
+            "out_ids": [
+              368,
+              1251,
+              23967,
+              2595,
+              1960,
+              277,
+              677,
+              831,
+              3721,
+              220,
+              31,
+              368,
+              1251,
+              3081,
+              9437,
+              277,
+              2413,
+              139723,
+              20,
+              30,
+              2222,
+              277,
+              2413,
+              2652,
+              4942,
+              20,
+              30,
+              9357,
+              364,
+              3251,
+              946,
+              766,
+              1062,
+              33975,
+              7861,
+              55032,
+              277,
+              3081,
+              1286,
+              200001
+            ]
+          },
+          {
+            "adapter": "mrfakename",
+            "rank": 2,
+            "load_ms": 113.65,
+            "adapter_vram_mib": 14.83,
+            "switch_ms": 0.0,
+            "ttft_ms": 72.15,
+            "prefill_tok_s": 152.46,
+            "decode_tok_s": 42.71,
+            "decode_p50_ms": 23.31,
+            "decode_p95_ms": 23.47,
+            "peak_vram_mib": 14128,
+            "total_vram_mib": 32752,
+            "out_ids": [
+              368,
+              1251,
+              23967,
+              2595,
+              1960,
+              277,
+              677,
+              831,
+              3721,
+              220,
+              31,
+              368,
+              1251,
+              3081,
+              9437,
+              277,
+              2413,
+              623,
+              28021,
+              20,
+              30,
+              21,
+              126635,
+              5357,
+              20,
+              30,
+              2222,
+              277,
+              2413,
+              623,
+              85672,
+              20,
+              30,
+              21,
+              126635,
+              23967,
+              20,
+              30,
+              9357,
+              364,
+              3251,
+              946,
+              766,
+              1062,
+              33975,
+              7861,
+              55032,
+              277,
+              3081,
+              1286,
+              200001
+            ]
+          },
+          {
+            "adapter": "meepen",
+            "rank": 8,
+            "load_ms": 504.39,
+            "adapter_vram_mib": 59.31,
+            "switch_ms": 0.0,
+            "ttft_ms": 75.97,
+            "prefill_tok_s": 144.79,
+            "decode_tok_s": 41.57,
+            "decode_p50_ms": 24.01,
+            "decode_p95_ms": 24.3,
+            "peak_vram_mib": 14172,
+            "total_vram_mib": 32752,
+            "out_ids": [
+              368,
+              1251,
+              23967,
+              2595,
+              1960,
+              277,
+              677,
+              831,
+              3721,
+              220,
+              31,
+              368,
+              1251,
+              1208,
+              2595,
+              24,
+              386,
+              1960,
+              277,
+              677,
+              831,
+              584,
+              386,
+              368,
+              1251,
+              21005,
+              2595,
+              24,
+              386,
+              1960,
+              277,
+              677,
+              831,
+              430,
+              386,
+              368,
+              1251,
+              9237,
+              2595,
+              24,
+              386,
+              1960,
+              277,
+              677,
+              831,
+              492,
+              386,
+              368,
+              1251,
+              13876,
+              2595,
+              24,
+              386,
+              1960,
+              277,
+              677,
+              831,
+              756,
+              386,
+              368,
+              1251,
+              3081,
+              9437,
+              277,
+              2413,
+              623,
+              28021,
+              20,
+              30,
+              21,
+              126635,
+              5357,
+              20,
+              30,
+              2222,
+              277,
+              2413,
+              623,
+              85672,
+              20,
+              31,
+              21,
+              126635,
+              23967,
+              20,
+              31,
+              2222,
+              277,
+              2413,
+              623,
+              1047,
+              20,
+              30,
+              24,
+              220,
+              31,
+              21,
+              126635,
+              1208,
+              20,
+              30,
+              24,
+              220,
+              31,
+              2222,
+              277,
+              2413,
+              623,
+              126230,
+              20,
+              33,
+              24,
+              220,
+              30,
+              21,
+              126635,
+              21005,
+              20,
+              33,
+              24,
+              220,
+              30,
+              2222,
+              277,
+              2413,
+              623,
+              114670,
+              20
+            ]
+          }
+        ]
+      },
+      "summary": {
+        "off_tok_s": 44.12,
+        "adapters": {
+          "off": {
+            "rank": 0,
+            "decode_tok_s": 44.12,
+            "decode_ms_est": 22.665,
+            "overhead_ms": 0.0,
+            "overhead_pct": 0.0,
+            "adapter_vram_mib": 0.0
+          },
+          "AtomicChat": {
+            "rank": 1,
+            "decode_tok_s": 42.9,
+            "decode_ms_est": 23.31,
+            "overhead_ms": 0.645,
+            "overhead_pct": 2.84,
+            "adapter_vram_mib": 8.21
+          },
+          "mrfakename": {
+            "rank": 2,
+            "decode_tok_s": 42.71,
+            "decode_ms_est": 23.414,
+            "overhead_ms": 0.748,
+            "overhead_pct": 3.3,
+            "adapter_vram_mib": 14.83
+          },
+          "meepen": {
+            "rank": 8,
+            "decode_tok_s": 41.57,
+            "decode_ms_est": 24.056,
+            "overhead_ms": 1.39,
+            "overhead_pct": 6.13,
+            "adapter_vram_mib": 59.31
+          }
+        }
+      }
+    }
+  }
+}

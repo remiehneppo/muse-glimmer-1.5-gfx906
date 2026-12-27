@@ -96,6 +96,11 @@ def main(argv: list[str] | None = None) -> int:
         help="pass --verify-sha to muse-run to measure SHA-256 cost",
     )
     parser.add_argument(
+        "--direct-io",
+        action="store_true",
+        help="pass --direct-io (O_DIRECT) to muse-run to bypass page cache",
+    )
+    parser.add_argument(
         "--summary",
         action="store_true",
         help="emit a final JSON summary line with medians, GB/s rates, and top bottleneck",
@@ -120,6 +125,8 @@ def main(argv: list[str] | None = None) -> int:
                 cmd.append("--startup-breakdown")
             if args.verify_sha:
                 cmd.append("--verify-sha")
+            if args.direct_io:
+                cmd.append("--direct-io")
             result = subprocess.run(
                 cmd,
                 env=env,
@@ -137,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
                 "trial": trial,
                 "build": label,
                 "cold": args.cold,
+                "direct_io": args.direct_io,
                 "cold_start_ms": row["cold_start_ms"],
                 "out_ids": ids,
             }

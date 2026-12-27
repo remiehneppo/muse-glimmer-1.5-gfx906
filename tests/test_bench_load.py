@@ -68,6 +68,13 @@ class BenchLoadTests(unittest.TestCase):
         self.assertAlmostEqual(summary["median_ms"]["repack_ms"], 60.0)
         self.assertEqual(summary["top_bottleneck"], "sha256_ms")
 
+    def test_direct_io_flag_accepted(self):
+        import io
+        from contextlib import redirect_stderr
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                bench_load.main(["--direct-io", "--runs", "0"])
+
 
 if __name__ == "__main__":
     unittest.main()

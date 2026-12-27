@@ -148,6 +148,82 @@ __global__ void lora_b_add_kernel(const float *low, const float *b_t, float *out
     out[size_t(tok) * n + col] = fmaf(delta, scale, out[size_t(tok) * n + col]);
 }
 
+// Multi-CU Split-K FP32 LoRA A projection for small M (<= 4).
+// Grid = (splits, rank, M), Block = 64 (1 Wave64), zero LDS, zero runtime rank loop.
+// Requires K divisible by 256 (o_proj: 4096, down_proj: 19968).
+__launch_bounds__(64)
+__global__ void lora_a_proj_splitk_kernel(const float *__restrict__ x,
+                                          const float *__restrict__ a,
+                                          float *__restrict__ partials, unsigned m, unsigned k,
+                                          unsigned rank, unsigned splits) {
+    unsigned split = blockIdx.x;
+    unsigned r = blockIdx.y;
+    unsigned tok = blockIdx.z;
+    unsigned lane = threadIdx.x;
+    if (tok >= m || r >= rank || split >= splits)
+        return;
+
+    unsigned k4 = k >> 2;
+    unsigned chunks64 = k4 >> 6;
+    unsigned c_begin = (chunks64 * split / splits) << 6;
+    unsigned c_end = (chunks64 * (split + 1) / splits) << 6;
+
+    const float4 *xv4 = reinterpret_cast<const float4 *>(x + size_t(tok) * k);
+    const float4 *av4 = reinterpret_cast<const float4 *>(a + size_t(r) * k);
+    float acc = 0.0f;
+    for (unsigned c = c_begin + lane; c < c_end; c += 64u) {
+        float4 xv = xv4[c];
+        float4 av = av4[c];
+        acc = fmaf(xv.x, av.x, acc);
+        acc = fmaf(xv.y, av.y, acc);
+        acc = fmaf(xv.z, av.z, acc);
+        acc = fmaf(xv.w, av.w, acc);
+    }
+
+#pragma unroll
+    for (int d = 32; d; d >>= 1)
+        acc += __shfl_down(acc, d, 64);
+    if (lane == 0)
+        partials[(size_t(tok) * rank + r) * splits + split] = acc;
+}
+
+// Folded Split-K reduction + vectorized float2 LoRA B projection add for small M.
+// One Wave64 per block, zero LDS, zero barriers; requires even N and splits <= 64.
+__launch_bounds__(64)
+__global__ void lora_b_add_splitk_kernel(const float *__restrict__ partials,
+                                         const float *__restrict__ b_t,
+                                         float *__restrict__ out, unsigned m, unsigned n, int rank,
+                                         unsigned splits, float scale) {
+    unsigned lane = threadIdx.x;
+    unsigned col2 = blockIdx.x * 64u + lane;
+    unsigned tok = blockIdx.y;
+    unsigned n2 = n >> 1;
+    if (tok >= m)
+        return;
+
+    float2 delta{0.0f, 0.0f};
+    for (int r = 0; r < rank; ++r) {
+        float v = (lane < splits)
+                      ? partials[(size_t(tok) * unsigned(rank) + unsigned(r)) * splits + lane]
+                      : 0.0f;
+#pragma unroll
+        for (int d = 32; d; d >>= 1)
+            v += __shfl_xor(v, d, 64);
+        if (col2 < n2) {
+            float2 bv = reinterpret_cast<const float2 *>(b_t + size_t(r) * n)[col2];
+            delta.x = fmaf(v, bv.x, delta.x);
+            delta.y = fmaf(v, bv.y, delta.y);
+        }
+    }
+    if (col2 < n2) {
+        float2 *out2 = reinterpret_cast<float2 *>(out + size_t(tok) * n);
+        float2 ov = out2[col2];
+        ov.x = fmaf(delta.x, scale, ov.x);
+        ov.y = fmaf(delta.y, scale, ov.y);
+        out2[col2] = ov;
+    }
+}
+
 #endif // __HIPCC__
 
 } // namespace muse

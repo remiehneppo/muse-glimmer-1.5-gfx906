@@ -25,6 +25,11 @@ Khi khởi động `MuseEngine` trên định dạng `.mi50` v1 hiện tại:
 
 ## Hệ quả
 
-- **Tích cực**: Tách rõ và giải quyết đúng nút thắt thật sự (`open`/`read`/SHA-256) qua `P12-04` ngay trên `v1`; khi áp dụng v2 sẽ bỏ hẳn bước repack GPU (`~52 ms` ở target) và giữ sẵn layout tối ưu cho drafter W4A16. Mục tiêu khởi động nguội từ NVMe giảm từ `9,31 s` xuống `<= 5,2 s` (ấm `<= 1,5 s`).
+- **Cập nhật sau `P12-04` (27/12/2026)**: Sau khi triển khai `1 FD + pread` song song + OpenSSL `EVP_sha256()` + `--direct-io` ngay trên `v1` ([p12-04-load-mi50.json](../results/p12-04-load-mi50.json)):
+  - `warm_sha`: **`84,96 s -> 6,76 s` (12,6×)**, `sha256_ms: 81,67 -> 5,24 s` (`2,74 GB/s`, **15,6×**).
+  - `warm_no_sha`: **`3,64 s -> 2,72 s`** (`open_ms: 6,64 -> 0,02 ms`, `read_ms: 2,70 -> 1,25 s` @ `11,52 GB/s`, `repack_ms = 82,26 ms`).
+  - `cold_direct_io`: **`9,93 s`** (`read_ms = 8,69 s` @ **`1,65 GB/s`** — đạt **92%** trần `dd iflag=direct` đo trực tiếp trên `/mnt/skhynix` là `1,80 GB/s`), nhanh hơn `cold_buffered` (`10,76 s`).
+  - Do `repack_ms` chỉ chiếm `~82 ms` (`~0,8%` cold / `3,0%` warm) và mục tiêu cũ `cold <= 5,2 s` / `warm <= 1,5 s` vượt trần vật lý NVMe + PCIe Gen3, **ADR-0003 v2 tiếp tục giữ trạng thái `Đề xuất` (tạm hoãn)** cho tới khi `P10-02` repack W4A16 của assistant cần lưu sẵn layout mới trên đĩa.
+- **Tích cực**: Tách rõ và giải quyết đúng nút thắt thật sự (`open`/`read`/SHA-256) qua `P12-04` ngay trên `v1`; khi áp dụng v2 sẽ bỏ hẳn bước repack GPU (`~82 ms` ở target) và giữ sẵn layout tối ưu cho drafter W4A16.
 - **Tiêu cực / Đánh đổi**: Công cụ convert (`tools/convert.py`, `tools/convert_assistant.py`) và `tests/container.cpp` phải duy trì kiểm thử cho cả hai nhánh v1 và v2.
 - **Rủi ro & Giảm thiểu**: Rủi ro sai hoán vị khi đóng gói ngoại tuyến được chặn tuyệt đối bằng bước tự kiểm đảo ngược và so SHA-256 trong `convert.py` + `audit_artifact.py` trước khi công bố file `.mi50` v2.

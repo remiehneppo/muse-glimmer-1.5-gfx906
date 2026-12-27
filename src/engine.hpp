@@ -319,7 +319,7 @@ class MuseEngine {
 public:
     MuseEngine(const std::string &mi50_path, int capacity, int chunk,
                bool verify_tensor_sha = false, KvMode kv_mode = KvMode::GlobalQ4,
-               bool adaptive_split_k = false)
+               bool adaptive_split_k = false, bool direct_io = false)
         : plan_(capacity, chunk), kv_mode_(kv_mode), adaptive_split_k_(adaptive_split_k),
           prefix_(plan_) {
         auto t0 = std::chrono::steady_clock::now();
@@ -440,7 +440,7 @@ public:
         }
 
         upload_weights(cnt, weight_items, d_weights_.ptr, stream_.handle, verify_tensor_sha,
-                       &startup_timing_);
+                       &startup_timing_, direct_io);
 
         // Read and expand BF16 norms to FP32, then upload.
         auto t_norms = std::chrono::steady_clock::now();
@@ -526,8 +526,10 @@ public:
             if (next_scale != 0.0f) {
                 next_lora = adapter;
                 next_strength = strength;
-                if (!d_lora_low_.ptr)
-                    d_lora_low_.allocate(size_t(plan_.chunk) * 8u * sizeof(float));
+                if (!d_lora_low_.ptr) {
+                    size_t elems = std::max<size_t>(size_t(plan_.chunk) * 8u, 4u * 64u * 8u);
+                    d_lora_low_.allocate(elems * sizeof(float));
+                }
             }
         }
         if (lora_ != next_lora || lora_scale_ != next_scale)
@@ -535,6 +537,26 @@ public:
         lora_ = next_lora;
         lora_strength_ = next_strength;
         lora_scale_ = next_scale;
+    }
+
+    void launch_lora_proj(const float *x, const float *a, const float *b_t, float *out,
+                          unsigned m, unsigned n, unsigned k) {
+        float *d_low = d_lora_low_.as<float>();
+        if (m <= 4u && (k % 256u) == 0u && (n % 2u) == 0u) {
+            unsigned chunks64 = k / 256u;
+            unsigned splits = (k == 4096u) ? 16u : ((k == 19968u) ? 39u : std::min(chunks64, 32u));
+            unsigned rank = unsigned(lora_->rank());
+            hipLaunchKernelGGL(lora_a_proj_splitk_kernel, dim3(splits, rank, m), dim3(64), 0,
+                               stream_.handle, x, a, d_low, m, k, rank, splits);
+            hipLaunchKernelGGL(lora_b_add_splitk_kernel, dim3(((n >> 1) + 63u) / 64u, m), dim3(64),
+                               0, stream_.handle, d_low, b_t, out, m, n, lora_->rank(), splits,
+                               lora_scale_);
+            return;
+        }
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(lora_a_proj_kernel<8>), dim3(m), dim3(256), 0,
+                           stream_.handle, x, a, d_low, m, k, lora_->rank());
+        hipLaunchKernelGGL(lora_b_add_kernel, dim3((n + 255u) / 256u, m), dim3(256), 0,
+                           stream_.handle, d_low, b_t, out, m, n, lora_->rank(), lora_scale_);
     }
 
     const LoraAdapter *lora() const { return lora_; }
@@ -750,15 +772,8 @@ public:
                     d_sums, 4096 / 256, d_sx, unsigned(m), WorkspacePlan::kHidden, 4096, d_o_out,
                     WorkspacePlan::kHidden);
             if (lora_ != nullptr) {
-                float *d_low = d_lora_low_.as<float>();
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(lora_a_proj_kernel<8>), dim3(unsigned(m)),
-                                   dim3(256), 0, stream_.handle, d_attn_out, lora_->o_a(i), d_low,
-                                   unsigned(m), 4096u, lora_->rank());
-                hipLaunchKernelGGL(lora_b_add_kernel,
-                                   dim3(unsigned((WorkspacePlan::kHidden + 255) / 256), unsigned(m)),
-                                   dim3(256), 0, stream_.handle, d_low, lora_->o_b_t(i), d_o_out,
-                                   unsigned(m), unsigned(WorkspacePlan::kHidden), lora_->rank(),
-                                   lora_scale_);
+                launch_lora_proj(d_attn_out, lora_->o_a(i), lora_->o_b_t(i), d_o_out, unsigned(m),
+                                 unsigned(WorkspacePlan::kHidden), 4096u);
             }
             if (use_fused) {
                 hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(m), dim3(kNormThreads), 0,
@@ -795,15 +810,9 @@ public:
                     unsigned(m), WorkspacePlan::kHidden, WorkspacePlan::kFfnHidden, d_down,
                     WorkspacePlan::kHidden);
             if (lora_ != nullptr) {
-                float *d_low = d_lora_low_.as<float>();
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(lora_a_proj_kernel<8>), dim3(unsigned(m)),
-                                   dim3(256), 0, stream_.handle, d_swiglu, lora_->down_a(i), d_low,
-                                   unsigned(m), unsigned(WorkspacePlan::kFfnHidden), lora_->rank());
-                hipLaunchKernelGGL(lora_b_add_kernel,
-                                   dim3(unsigned((WorkspacePlan::kHidden + 255) / 256), unsigned(m)),
-                                   dim3(256), 0, stream_.handle, d_low, lora_->down_b_t(i), d_down,
-                                   unsigned(m), unsigned(WorkspacePlan::kHidden), lora_->rank(),
-                                   lora_scale_);
+                launch_lora_proj(d_swiglu, lora_->down_a(i), lora_->down_b_t(i), d_down,
+                                 unsigned(m), unsigned(WorkspacePlan::kHidden),
+                                 unsigned(WorkspacePlan::kFfnHidden));
             }
             if (do_trace) {
                 std::string prefix = "blk." + std::to_string(i) + ".";
@@ -1082,15 +1091,8 @@ public:
                     d_sums, 4096 / 256, d_sx, 1, WorkspacePlan::kHidden, 4096, d_o_out,
                     WorkspacePlan::kHidden);
             if (lora_ != nullptr) {
-                float *d_low = d_lora_low_.as<float>();
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(lora_a_proj_kernel<8>), dim3(1), dim3(256), 0,
-                                   stream_.handle, d_attn_out, lora_->o_a(i), d_low, 1u, 4096u,
-                                   lora_->rank());
-                hipLaunchKernelGGL(lora_b_add_kernel,
-                                   dim3(unsigned((WorkspacePlan::kHidden + 255) / 256), 1),
-                                   dim3(256), 0, stream_.handle, d_low, lora_->o_b_t(i), d_o_out,
-                                   1u, unsigned(WorkspacePlan::kHidden), lora_->rank(),
-                                   lora_scale_);
+                launch_lora_proj(d_attn_out, lora_->o_a(i), lora_->o_b_t(i), d_o_out, 1u,
+                                 unsigned(WorkspacePlan::kHidden), 4096u);
             }
             hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(1), dim3(kNormThreads), 0,
                                stream_.handle, d_o_out, lw.post_attn_norm, d_x, lw.pre_ffn_norm, 1,
@@ -1107,15 +1109,9 @@ public:
                     WorkspacePlan::kHidden, WorkspacePlan::kFfnHidden, d_down,
                     WorkspacePlan::kHidden);
             if (lora_ != nullptr) {
-                float *d_low = d_lora_low_.as<float>();
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(lora_a_proj_kernel<8>), dim3(1), dim3(256), 0,
-                                   stream_.handle, d_swiglu, lora_->down_a(i), d_low, 1u,
-                                   unsigned(WorkspacePlan::kFfnHidden), lora_->rank());
-                hipLaunchKernelGGL(lora_b_add_kernel,
-                                   dim3(unsigned((WorkspacePlan::kHidden + 255) / 256), 1),
-                                   dim3(256), 0, stream_.handle, d_low, lora_->down_b_t(i), d_down,
-                                   1u, unsigned(WorkspacePlan::kHidden), lora_->rank(),
-                                   lora_scale_);
+                launch_lora_proj(d_swiglu, lora_->down_a(i), lora_->down_b_t(i), d_down, 1u,
+                                 unsigned(WorkspacePlan::kHidden),
+                                 unsigned(WorkspacePlan::kFfnHidden));
             }
 
             const float *next_w = (i + 1 < int(WorkspacePlan::kLayers))

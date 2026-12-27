@@ -10,9 +10,11 @@
 
 Phụ thuộc: P0-05
 
-- [ ] Tạo `tools/mi50_telemetry.py` lấy mẫu `20 ms` từ sysfs (`pp_dpm_sclk`, `pp_dpm_mclk`, `pp_dpm_fclk`, `power1_input` dự phòng `power1_average`, `in0_input`, `temp1/2/3` và toàn bộ `ras/*_err_count`).
-- [ ] Hỗ trợ bọc lệnh chạy `muse-run` để tính công suất trung bình, `SCLK` trung vị, `J/tok`, `tok/J` và báo lỗi ngay nếu phát sinh bất kỳ lỗi ECC nào.
-- [ ] Kiểm thử unit test cho bộ phân tích sysfs giả lập và chạy thử trên MI50 ghi nhận baseline `pp512` và decode `8K`.
+- [x] Tạo `tools/mi50_telemetry.py` lấy mẫu `20 ms` từ sysfs (`pp_dpm_sclk`, `pp_dpm_mclk`, `pp_dpm_fclk`, `power1_input` dự phòng `power1_average`, `in0_input`, `temp1/2/3` và toàn bộ `ras/*_err_count`).
+- [x] Hỗ trợ bọc lệnh chạy `muse-run` để tính công suất trung bình, `SCLK` trung vị, `J/tok`, `tok/J` và báo lỗi ngay nếu phát sinh bất kỳ lỗi ECC nào.
+- [x] Kiểm thử unit test cho bộ phân tích sysfs giả lập và chạy thử trên MI50 ghi nhận baseline `pp512` và decode `8K`.
+
+Bằng chứng: 27/12/2026 · `f31f23f` · `tests/test_mi50_telemetry.py` đạt; chạy thật trên MI50 (`ecc_ok=true`, 0 delta mọi bộ đếm RAS): [pp512](../results/p13-01-pp512-mi50.json) (`97,37 W` tb gồm cả pha nạp model, max `201 W`, `SCLK p50=1531 MHz`, `FCLK=1080 MHz`, `junction max=60 °C`, `1,265 J/tok`, `0,790 tok/J`) và [decode 8K](../results/p13-01-decode8k-mi50.json) (`102,58 W` tb gồm nạp model, max `209 W`, `SCLK p50=1588,5 MHz`, `FCLK=1179 MHz`, `junction max=58 °C`, `6,550 J/tok`, `0,153 tok/J`). Lưu ý: năng lượng toàn tiến trình gồm cả pha nạp `.mi50` nên dùng so sánh A/B cùng điều kiện hoặc đo lặp nhiều token.
 
 ## P13-02
 

@@ -52,9 +52,11 @@ Bằng chứng: 27/12/2026 · [Đo TileQ, kiểm chunk và phản biện P9-03](
 
 Phụ thuộc: P4-05
 
-- [ ] Chạy `tools/eval_attention_quality.py --mode dist` đo KL, cosine, top-1/top-5 và PPL giữa lịch cố định và `--adaptive-split-k` trên tập holdout độc lập (`vi`, `en`, `py`) với KV thật.
-- [ ] Chạy `tools/eval_attention_quality.py --mode needle` kiểm tra truy hồi kim đầu/giữa/cuối tại `8K`, `32K` và `128K` trên MI50 đạt `100%` recall với Global Q4 KV thật.
-- [ ] Lưu báo cáo benchmark tổng hợp vào `docs/results/` và ghi rõ điều kiện khuyến nghị bật mặc định hay giữ opt-in.
+- [x] Chạy `tools/eval_attention_quality.py --mode dist` đo KL, cosine, top-1/top-5 và PPL giữa lịch cố định và `--adaptive-split-k` trên tập holdout độc lập (`vi`, `en`, `py`) với KV thật.
+- [x] Chạy `tools/eval_attention_quality.py --mode needle` kiểm tra truy hồi kim đầu/giữa/cuối tại `8K`, `32K` và `128K` trên MI50 đạt `100%` recall với Global Q4 KV thật.
+- [x] Lưu báo cáo benchmark tổng hợp vào `docs/results/` và ghi rõ điều kiện khuyến nghị bật mặc định hay giữ opt-in.
+
+Bằng chứng: 27/12/2026 · **Phán quyết: `established`**. Đã sửa phương pháp đo trong `tools/eval_attention_quality.py` (văn bản thực tokenized tại `prefix_len=4200` để kích hoạt cả `WaveHalf<2>` và `WaveQ4<2>` `splits=64`; filler tự nhiên + so khớp văn bản decode + sanity check lịch cố định; sửa lỗi lệch 1 bước tính `ref_ppl`/`cand_ppl`). [Dist](../results/p9-04-dist-mi50.json) (`192` bước, `vi`/`en`/`py`, KV thật): `mean_kl=0,000333` (ngưỡng `<= 0,05`), `ref_ppl=1,242618`, `cand_ppl=1,242617`, `ppl_delta_pct=-0,000066%` (`vi: -0,218%`, `en: +0,219%`, `py: -0,0007%`, ngưỡng `<= ±2,0%`), `top1=100%` (`192/192`), `top5=100%` (`192/192`), lệch greedy rollout đầu tiên: `vi@28`, `en@35`, `py@none`. [Needle](../results/p9-04-needle-mi50.json) (`8K/32K/128K` × `0,1/0,5/0,9`, KV Global Q4 thật): **`9/9` (`100%` recall)**, `fixed_sanity_found=true` tại `8K/0,5`; tốc độ E2E adaptive: `8K` pp `403,8–405,8` / tg `41,0–41,1`, `32K` pp `307,3–307,6` / tg `38,35–38,37`, `128K` pp `161,1–161,2` / tg `30,69–30,76 tok/s`. **Khuyến nghị**: giữ lịch cố định làm mặc định cho đối chiếu bit-exact với trace 52 layer (`ADR-0001`), và khuyến nghị bật `--adaptive-split-k` cho suy luận ngữ cảnh dài (`--serve`).
 
 ## P9-05
 

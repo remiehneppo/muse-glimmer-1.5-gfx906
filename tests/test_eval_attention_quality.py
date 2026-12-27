@@ -47,6 +47,37 @@ class EvalAttentionQualityTests(unittest.TestCase):
             self.assertEqual(prompt[pos : pos + len(needle)], needle)
             self.assertEqual(prompt[-len(query) :], query)
 
+    def test_build_needle_prompt_custom_filler_and_passkey_match(self):
+        needle = [90, 91]
+        query = [92, 93]
+        filler = [10, 11, 12]
+        prompt, pos = eaq.build_needle_prompt(25, 0.5, needle, query, filler_ids=filler)
+        self.assertEqual(len(prompt), 25)
+        self.assertEqual(prompt[pos : pos + 2], needle)
+        self.assertEqual(prompt[1:4], filler)
+        self.assertEqual(prompt[-2:], query)
+
+        class FakeTok:
+            def decode(self, ids):
+                return " 739154." if ids == [1, 2] else " 000000."
+
+        ok, dec = eaq.match_passkey_output([1, 2], [99], passkey_text="739154", tokenizer=FakeTok())
+        self.assertTrue(ok)
+        self.assertEqual(dec, " 739154.")
+        bad, _ = eaq.match_passkey_output([3, 4], [99], passkey_text="739154", tokenizer=FakeTok())
+        self.assertFalse(bad)
+        syn_ok, syn_dec = eaq.match_passkey_output([5, 6, 7, 8], [6, 7])
+        self.assertTrue(syn_ok)
+        self.assertIsNone(syn_dec)
+
+    def test_make_holdout_suite_lengths(self):
+        suite = eaq._make_holdout_suite(tokenizer_path=None, prefix_len=4200, decode_steps=64)
+        self.assertEqual(set(suite.keys()), {"vi_holdout", "en_holdout", "py_holdout"})
+        for spec in suite.values():
+            self.assertEqual(spec["prefix_len"], 4200)
+            self.assertEqual(len(spec["ids"]), 4265)
+            self.assertEqual(spec["ids"][0], 200000)
+
     def test_evaluate_verdict(self):
         est = eaq.evaluate_verdict(
             {"mean_kl": 0.01, "ppl_delta_pct": 0.5},

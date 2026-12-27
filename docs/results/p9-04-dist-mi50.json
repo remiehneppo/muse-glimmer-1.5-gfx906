@@ -1,0 +1,84 @@
+{
+  "mode": "dist",
+  "kv_mode": "q4",
+  "chunk": 512,
+  "dist": {
+    "suite_source": "tokenized_text",
+    "prefix_len": 4200,
+    "ref_adaptive": false,
+    "cand_adaptive": true,
+    "summary": {
+      "steps": 192,
+      "mean_kl": 0.00033276338563577264,
+      "top1_match_rate": 1.0,
+      "top5_match_rate": 1.0,
+      "ref_ppl": 1.2426180021596405,
+      "cand_ppl": 1.2426171784485365,
+      "ppl_delta_pct": -6.628836074807887e-05
+    },
+    "per_prompt": {
+      "vi_holdout": {
+        "steps": 64,
+        "mean_kl": 0.00037912244354390903,
+        "max_kl": 0.016521592226346613,
+        "mean_cosine": 0.9991799617999848,
+        "min_cosine": 0.9972764335082236,
+        "top1_matches": 64,
+        "top1_match_rate": 1.0,
+        "top5_matches": 64,
+        "top5_match_rate": 1.0,
+        "ref_ppl": 1.398207245607359,
+        "cand_ppl": 1.3951589573858927,
+        "ppl_delta_pct": -0.2180140484211468,
+        "logit_steps": 65,
+        "first_greedy_divergence": 28
+      },
+      "en_holdout": {
+        "steps": 64,
+        "mean_kl": 0.000605135393734227,
+        "max_kl": 0.016759376083509456,
+        "mean_cosine": 0.9973311173455434,
+        "min_cosine": 0.9860257196669058,
+        "top1_matches": 64,
+        "top1_match_rate": 1.0,
+        "top5_matches": 64,
+        "top5_match_rate": 1.0,
+        "ref_ppl": 1.3721710674251841,
+        "cand_ppl": 1.3751765928523236,
+        "ppl_delta_pct": 0.21903430982400973,
+        "logit_steps": 65,
+        "first_greedy_divergence": 35
+      },
+      "py_holdout": {
+        "steps": 64,
+        "mean_kl": 1.4032319629181873e-05,
+        "max_kl": 6.813925362742078e-05,
+        "mean_cosine": 0.9991155944017582,
+        "min_cosine": 0.9962739747326879,
+        "top1_matches": 64,
+        "top1_match_rate": 1.0,
+        "top5_matches": 64,
+        "top5_match_rate": 1.0,
+        "ref_ppl": 1.0000762575937503,
+        "cand_ppl": 1.0000688410606053,
+        "ppl_delta_pct": -0.0007415967621108824,
+        "logit_steps": 65,
+        "first_greedy_divergence": null
+      }
+    }
+  },
+  "needle": null,
+  "verdict": {
+    "verdict": "limited",
+    "thresholds": {
+      "max_mean_kl": 0.05,
+      "max_ppl_delta_pct": 2.0,
+      "min_needle_recall": 1.0
+    },
+    "checks": {
+      "mean_kl_ok": true,
+      "ppl_delta_ok": true
+    },
+    "reasons": []
+  }
+}

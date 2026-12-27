@@ -19,9 +19,96 @@ import numpy as np
 
 VOCAB_SIZE = 202048
 
-# Independent holdout token-ID suite distinct from Round 2/P7 prompts.
-# Each prompt has at least 96 tokens so prefix_len=32 yields >= 64 decode steps.
-def _make_holdout_suite() -> dict[str, dict[str, Any]]:
+# Independent holdout real-text corpus distinct from Round 2 / P7 prompts.
+_HOLDOUT_TEXTS: dict[str, str] = {
+    "vi_holdout": (
+        "Trong lịch sử phát triển kỹ thuật tính toán, việc tối ưu hóa băng thông bộ nhớ "
+        "luôn đóng vai trò then chốt đối với hiệu năng suy luận của các mô hình ngôn ngữ lớn. "
+        "Các kiến trúc đồ họa hiện đại sử dụng bộ nhớ xếp tầng tốc độ cao nhằm giảm độ trễ "
+        "truy cập dữ liệu giữa các đơn vị xử lý song song và bộ đệm dùng chung trên từng cụm tính toán. "
+        "Khi xử lý văn bản dài hàng chục nghìn token, chi phí đọc khóa và giá trị tăng tuyến tính "
+        "theo chiều dài ngữ cảnh, đòi hỏi thuật toán chia khối hợp lý và kiểm soát sai số số học chặt chẽ. "
+        "Việc đánh giá chất lượng cần thực hiện trên tập dữ liệu độc lập bao gồm tiếng Việt, "
+        "tiếng Anh và mã nguồn để đảm bảo tính ổn định lâu dài.\n"
+    ),
+    "en_holdout": (
+        "Distributed systems engineering balances latency, throughput, and fault tolerance across "
+        "heterogeneous compute nodes and interconnects. When evaluating numerical kernels on wide SIMD "
+        "processors, small changes in floating-point reduction order can accumulate across dozens of "
+        "transformer layers. A disciplined validation protocol separates synthetic microbenchmarks from "
+        "realistic multi-domain workloads, checks perplexity drift and top-k token agreement against a "
+        "fixed reference schedule, and verifies long-range retrieval across beginning, middle, and end "
+        "positions of the context window. Memory residency limits and register pressure further shape "
+        "which tiling strategies translate theoretical bandwidth into measured wall-clock speedups.\n"
+    ),
+    "py_holdout": (
+        "from dataclasses import dataclass\n"
+        "from typing import Sequence\n\n"
+        "@dataclass(frozen=True)\n"
+        "class WindowStats:\n"
+        "    count: int\n"
+        "    mean: float\n"
+        "    peak: float\n\n"
+        "def summarize_windows(values: Sequence[float], width: int) -> list[WindowStats]:\n"
+        "    if width <= 0:\n"
+        "        raise ValueError('width must be positive')\n"
+        "    out: list[WindowStats] = []\n"
+        "    for start in range(0, len(values), width):\n"
+        "        chunk = values[start : start + width]\n"
+        "        if not chunk:\n"
+        "            continue\n"
+        "        total = sum(chunk)\n"
+        "        out.append(WindowStats(len(chunk), total / len(chunk), max(chunk)))\n"
+        "    return out\n\n"
+    ),
+}
+
+_NEEDLE_FILLER_TEXT = (
+    "System telemetry record: routine inspection completed without anomalies across storage, "
+    "networking, and cooling subsystems. Ambient airflow stayed steady while background batch "
+    "jobs processed archived logs and generated summary tables for weekly capacity planning. "
+    "No operator intervention was required during the reporting interval.\n"
+)
+
+
+def _try_load_tokenizer(tokenizer_path: Path | None) -> Any | None:
+    if tokenizer_path is None or not tokenizer_path.exists():
+        return None
+    try:
+        from tokenizers import Tokenizer
+    except ImportError:
+        return None
+    return Tokenizer.from_file(str(tokenizer_path))
+
+
+def _tile_ids(seed_ids: list[int], total_len: int) -> list[int]:
+    if not seed_ids:
+        raise ValueError("seed_ids must not be empty")
+    out: list[int] = [200000]
+    while len(out) < total_len:
+        need = total_len - len(out)
+        out.extend(seed_ids[:need])
+    return out
+
+
+def _make_holdout_suite(
+    tokenizer_path: Path | None = None,
+    prefix_len: int = 4200,
+    decode_steps: int = 64,
+) -> dict[str, dict[str, Any]]:
+    total_len = prefix_len + decode_steps + 1
+    tok = _try_load_tokenizer(tokenizer_path)
+    if tok is not None:
+        suite: dict[str, dict[str, Any]] = {}
+        for name, text in _HOLDOUT_TEXTS.items():
+            encoded = [int(x) for x in tok.encode(text).ids]
+            suite[name] = {
+                "prefix_len": prefix_len,
+                "source": "tokenized_text",
+                "ids": _tile_ids(encoded, total_len),
+            }
+        return suite
+
     def seq(seed_ids: list[int], length: int, stride: int) -> list[int]:
         out = [200000] + list(seed_ids)
         idx = 0
@@ -32,26 +119,29 @@ def _make_holdout_suite() -> dict[str, dict[str, Any]]:
 
     return {
         "vi_holdout": {
-            "prefix_len": 32,
+            "prefix_len": prefix_len,
+            "source": "fallback_ids",
             "ids": seq(
                 [45404, 2830, 12077, 7399, 2469, 25794, 30309, 26, 4376, 4029, 6365, 8727],
-                96,
+                total_len,
                 37,
             ),
         },
         "en_holdout": {
-            "prefix_len": 32,
+            "prefix_len": prefix_len,
+            "source": "fallback_ids",
             "ids": seq(
                 [40, 104, 324, 10733, 159276, 1556, 198, 460, 695, 1327, 508, 1153],
-                96,
+                total_len,
                 53,
             ),
         },
         "py_holdout": {
-            "prefix_len": 32,
+            "prefix_len": prefix_len,
+            "source": "fallback_ids",
             "ids": seq(
                 [1251, 5357, 2595, 1960, 277, 677, 831, 3721, 220, 30, 368, 3081],
-                96,
+                total_len,
                 71,
             ),
         },
@@ -131,6 +221,7 @@ def build_needle_prompt(
     query_ids: list[int],
     filler_base: int = 300,
     filler_period: int = 193,
+    filler_ids: list[int] | None = None,
 ) -> tuple[list[int], int]:
     """Construct a haystack prompt of exact `length` with needle inserted at `depth`."""
     if not (0.0 <= depth <= 1.0):
@@ -140,15 +231,37 @@ def build_needle_prompt(
         raise ValueError(f"length {length} smaller than needle+query overhead {overhead}")
     filler_total = length - overhead
     insert_at = int(round(filler_total * depth))
-    before = [filler_base + (i % filler_period) for i in range(insert_at)]
-    after = [
-        filler_base + ((insert_at + i) % filler_period)
-        for i in range(filler_total - insert_at)
-    ]
+    if filler_ids:
+        n_fill = len(filler_ids)
+        before = [filler_ids[i % n_fill] for i in range(insert_at)]
+        after = [filler_ids[(insert_at + i) % n_fill] for i in range(filler_total - insert_at)]
+    else:
+        before = [filler_base + (i % filler_period) for i in range(insert_at)]
+        after = [
+            filler_base + ((insert_at + i) % filler_period)
+            for i in range(filler_total - insert_at)
+        ]
     prompt = [200000] + before + list(needle_ids) + after + list(query_ids)
     if len(prompt) != length:
         raise AssertionError("needle prompt length drift")
     return prompt, 1 + insert_at
+
+
+def match_passkey_output(
+    out_ids: list[int],
+    expected_ids: list[int],
+    passkey_text: str | None = None,
+    tokenizer: Any | None = None,
+) -> tuple[bool, str | None]:
+    """Match passkey by decoded text when tokenizer is available, else exact ID slice."""
+    if tokenizer is not None and passkey_text is not None:
+        decoded = tokenizer.decode(out_ids)
+        return (passkey_text in decoded), decoded
+    found = any(
+        out_ids[i : i + len(expected_ids)] == expected_ids
+        for i in range(max(0, len(out_ids) - len(expected_ids) + 1))
+    )
+    return found, None
 
 
 def evaluate_verdict(
@@ -205,7 +318,12 @@ def evaluate_verdict(
 def _load_suite(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
     if args.suite is not None:
         return json.loads(args.suite.read_text(encoding="utf-8"))
-    return _make_holdout_suite()
+    tok_path = args.tokenizer if args.tokenizer else Path(".local/target/tokenizer.json")
+    return _make_holdout_suite(
+        tokenizer_path=tok_path,
+        prefix_len=args.prefix_len,
+        decode_steps=args.gen_tokens,
+    )
 
 
 def _write_prompts_file(path: Path, suite: dict[str, dict[str, Any]]) -> None:
@@ -277,21 +395,27 @@ def _run_dist_eval(args: argparse.Namespace, suite: dict[str, dict[str, Any]]) -
             )
             prefix_len = int(spec["prefix_len"])
             next_ids = np.asarray(spec["ids"][prefix_len + 1 : prefix_len + steps + 1], dtype=np.int64)
-            target_ok = len(next_ids) == steps
+            eval_steps = min(steps, len(next_ids))
+            target_ok = eval_steps > 0
             metrics = compute_distribution_metrics(
-                ref_logits, cand_logits, next_ids if target_ok else None
+                ref_logits[:eval_steps] if target_ok else ref_logits,
+                cand_logits[:eval_steps] if target_ok else cand_logits,
+                next_ids[:eval_steps] if target_ok else None,
             )
+            if target_ok and eval_steps != steps:
+                metrics["logit_steps"] = steps
             metrics["first_greedy_divergence"] = first_divergence(
                 rm["greedy_ids"], cm["greedy_ids"]
             )
             per_prompt[name] = metrics
-            all_kl.append(metrics["mean_kl"] * steps)
+            used = metrics["steps"]
+            all_kl.append(metrics["mean_kl"] * used)
             all_top1 += metrics["top1_matches"]
             all_top5 += metrics["top5_matches"]
-            all_steps += steps
+            all_steps += used
             if target_ok:
-                ref_nll_sum += math.log(metrics["ref_ppl"]) * steps
-                cand_nll_sum += math.log(metrics["cand_ppl"]) * steps
+                ref_nll_sum += math.log(metrics["ref_ppl"]) * used
+                cand_nll_sum += math.log(metrics["cand_ppl"]) * used
 
         summary: dict[str, Any] = {
             "steps": all_steps,
@@ -305,8 +429,10 @@ def _run_dist_eval(args: argparse.Namespace, suite: dict[str, dict[str, Any]]) -
             summary["ref_ppl"] = ref_ppl
             summary["cand_ppl"] = cand_ppl
             summary["ppl_delta_pct"] = (cand_ppl - ref_ppl) / ref_ppl * 100.0
+        sources = sorted({str(spec.get("source", "external")) for spec in suite.values()})
         return {
-            "suite_source": str(args.suite) if args.suite else "builtin_holdout_ids",
+            "suite_source": str(args.suite) if args.suite else ",".join(sources),
+            "prefix_len": args.prefix_len,
             "ref_adaptive": bool(ref_meta["adaptive_split_k"]),
             "cand_adaptive": bool(cand_meta["adaptive_split_k"]),
             "summary": summary,
@@ -315,13 +441,9 @@ def _run_dist_eval(args: argparse.Namespace, suite: dict[str, dict[str, Any]]) -
 
 
 def _try_tokenize(tokenizer_path: Path | None, text: str) -> list[int] | None:
-    if tokenizer_path is None or not tokenizer_path.exists():
+    tok = _try_load_tokenizer(tokenizer_path)
+    if tok is None:
         return None
-    try:
-        from tokenizers import Tokenizer
-    except ImportError:
-        return None
-    tok = Tokenizer.from_file(str(tokenizer_path))
     return [int(x) for x in tok.encode(text).ids]
 
 
@@ -333,65 +455,72 @@ def _run_needle_eval(args: argparse.Namespace) -> dict[str, Any]:
     cand_extra = list(args.cand_arg) if args.cand_arg else ["--adaptive-split-k"]
 
     tok_path = args.tokenizer if args.tokenizer else Path(".local/target/tokenizer.json")
-    passkey_text = " 739154 "
-    needle_text = f"The secret verification passkey is{passkey_text}."
-    query_text = "Repeat the secret verification passkey digits:"
-    tok_needle = _try_tokenize(tok_path, needle_text)
-    tok_query = _try_tokenize(tok_path, query_text)
-    tok_key = _try_tokenize(tok_path, passkey_text.strip())
-    using_text = tok_needle is not None and tok_query is not None and tok_key is not None
-    if using_text:
-        needle_ids, query_ids, expected_ids = tok_needle, tok_query, tok_key
+    tok = _try_load_tokenizer(tok_path)
+    passkey_text = "739154"
+    needle_text = f"\nImportant note: The secret verification passkey is {passkey_text}.\n"
+    query_text = (
+        "\nQuestion: What is the secret verification passkey mentioned above?\n"
+        "Answer: The secret verification passkey is"
+    )
+    if tok is not None:
+        needle_ids = [int(x) for x in tok.encode(needle_text).ids]
+        query_ids = [int(x) for x in tok.encode(query_text).ids]
+        expected_ids = [int(x) for x in tok.encode(" " + passkey_text).ids]
+        filler_ids: list[int] | None = [int(x) for x in tok.encode(_NEEDLE_FILLER_TEXT).ids]
+        using_text = True
     else:
         needle_ids = [15000, 15001, 15002, 15003, 15004]
         query_ids = [15000, 15001]
         expected_ids = [15002, 15003, 15004]
+        filler_ids = None
+        using_text = False
 
-    cases: list[dict[str, Any]] = []
-    cmd = [
-        str(args.cand_binary),
-        "--model",
-        str(args.model),
-        "--kv-mode",
-        args.kv_mode,
-        "--capacity",
-        str(capacity),
-        "--chunk",
-        str(args.chunk),
-        "--serve",
-        "--warmup",
-        *cand_extra,
-    ]
-    payloads = []
-    meta_cases = []
-    for length in args.lengths:
-        for depth in args.depths:
-            prompt, pos = build_needle_prompt(length, depth, needle_ids, query_ids)
+    def run_batch(binary: Path, extra_args: list[str], cases_spec: list[tuple[int, float]]) -> list[dict[str, Any]]:
+        cap = max(length for length, _ in cases_spec) + args.needle_max_tokens + 256
+        cmd = [
+            str(binary),
+            "--model",
+            str(args.model),
+            "--kv-mode",
+            args.kv_mode,
+            "--capacity",
+            str(cap),
+            "--chunk",
+            str(args.chunk),
+            "--serve",
+            "--warmup",
+            *extra_args,
+        ]
+        payloads = []
+        meta_cases = []
+        for length, depth in cases_spec:
+            prompt, pos = build_needle_prompt(
+                length, depth, needle_ids, query_ids, filler_ids=filler_ids
+            )
             payloads.append(
                 json.dumps({"reset": True, "ids": prompt, "max_tokens": args.needle_max_tokens})
             )
             meta_cases.append({"length": length, "depth": depth, "needle_pos": pos})
 
-    res = subprocess.run(
-        cmd,
-        env=env,
-        input="\n".join(payloads) + "\n",
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    rows = [json.loads(line) for line in res.stdout.strip().splitlines() if line.strip()]
-    hits = 0
-    for meta, row in zip(meta_cases, rows):
-        out_ids = row.get("out_ids", [])
-        # Exact contiguous match of expected passkey tokens in generated output.
-        found = any(
-            out_ids[i : i + len(expected_ids)] == expected_ids
-            for i in range(max(0, len(out_ids) - len(expected_ids) + 1))
+        res = subprocess.run(
+            cmd,
+            env=env,
+            input="\n".join(payloads) + "\n",
+            text=True,
+            capture_output=True,
+            check=True,
         )
-        hits += int(found)
-        cases.append(
-            {
+        rows = [json.loads(line) for line in res.stdout.strip().splitlines() if line.strip()]
+        out: list[dict[str, Any]] = []
+        for meta, row in zip(meta_cases, rows):
+            out_ids = row.get("out_ids", [])
+            found, decoded = match_passkey_output(
+                out_ids,
+                expected_ids,
+                passkey_text=passkey_text if using_text else None,
+                tokenizer=tok if using_text else None,
+            )
+            entry: dict[str, Any] = {
                 **meta,
                 "found": found,
                 "prefill_tok_s": row.get("prefill_tok_s"),
@@ -399,11 +528,27 @@ def _run_needle_eval(args: argparse.Namespace) -> dict[str, Any]:
                 "ttft_ms": row.get("ttft_ms"),
                 "out_ids": out_ids,
             }
-        )
+            if decoded is not None:
+                entry["decoded_text"] = decoded
+            out.append(entry)
+        return out
+
+    all_specs = [(length, depth) for length in args.lengths for depth in args.depths]
+    cases = run_batch(args.cand_binary, cand_extra, all_specs)
+    hits = sum(int(c["found"]) for c in cases)
     recall = float(hits / len(cases)) if cases else 0.0
+
+    sanity_len = 8192 if 8192 in args.lengths else min(args.lengths)
+    sanity_cases = run_batch(args.ref_binary, list(args.ref_arg), [(sanity_len, 0.5)])
+    sanity_row = sanity_cases[0] if sanity_cases else None
     return {
         "mode": "tokenized_text" if using_text else "synthetic_token_ids",
+        "passkey_text": passkey_text if using_text else None,
         "expected_ids": expected_ids,
+        "fixed_sanity_length": sanity_len,
+        "fixed_sanity_depth": 0.5,
+        "fixed_sanity_found": bool(sanity_row["found"]) if sanity_row else False,
+        "fixed_sanity_decoded": sanity_row.get("decoded_text") if sanity_row else None,
         "cases": cases,
         "hits": hits,
         "total": len(cases),
@@ -422,6 +567,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--kv-mode", choices=("q4", "fp16"), default="q4")
     parser.add_argument("--chunk", type=int, default=512)
     parser.add_argument("--capacity", type=int, default=8192)
+    parser.add_argument("--prefix-len", type=int, default=4200)
     parser.add_argument("--gen-tokens", type=int, default=64)
     parser.add_argument("--suite", type=Path, default=None)
     parser.add_argument("--tokenizer", type=Path, default=None)

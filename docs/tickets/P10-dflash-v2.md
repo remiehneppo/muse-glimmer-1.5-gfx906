@@ -14,6 +14,8 @@ Phụ thuộc: P5-08
 - [ ] Tối ưu small-M verify trên đường thực tế `gemm_prefill<8/16>` (ghi chú: `interleaved_gemv` chỉ dùng cho `M <= 4`) và thêm `tiled_lm_head_verify_argmax<16>` xuất thẳng 16 ID không qua buffer logits VRAM.
 - [ ] Chạy `muse-run --test-dflash` xác nhận 100% greedy parity qua biên SWA 2048 và mốc đổi split, đồng thời đo `target_verify_ms` giảm `>= 35%`.
 
+Bằng chứng: 27/12/2026 · Đã chụp baseline Global Q4 mới trên `f31f23f` ([p10-01-dflash-baseline-mi50.json](../results/p10-01-dflash-baseline-mi50.json)): fixed `vi=30,93/38,38`, `en=28,53/36,52`, `py=64,69/61,09 tok/s` (`standalone=43,67–43,84`); adaptive `vi=25,63/31,60`, `en=28,95/38,89`, `py=62,99/60,33 tok/s` (`standalone=43,95–44,09`), toàn bộ `greedy_exact_match=true`. Chưa triển khai `wave_attention_verify` hay `tiled_lm_head_verify_argmax<16>`.
+
 ## P10-02
 
 **Repack W4A16, gộp QKV và GQA split-K fdot2 cho drafter**

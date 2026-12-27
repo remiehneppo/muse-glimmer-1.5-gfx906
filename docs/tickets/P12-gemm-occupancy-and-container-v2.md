@@ -40,6 +40,8 @@ Phụ thuộc: P12-02, P10-02
 
 Phụ thuộc: P1-07
 
-- [ ] Thay vòng lặp `std::ifstream` theo từng tensor trong `src/weight_upload.hpp` bằng 1 file descriptor POSIX dùng chung, 4 luồng `pread()` đọc song song vào 4 vùng `hipHostMalloc` `32 MiB` và song song hóa SHA-256 (kiểm chứng trên `v1` trước).
-- [ ] Bổ sung tùy chọn `--direct-io` (`O_DIRECT` đọc căn block `4096 B` cho mọi tensor kể cả kích thước không chia hết `4096` để tránh `EINVAL`) nhằm giảm trôi `SessionCache` khỏi RAM hệ thống.
-- [ ] Đo lại qua `tools/bench_load.py --cold --breakdown` trên NVMe xác nhận thời gian khởi động nguội giảm từ `9,31 s` xuống `<= 5,2 s` (ấm `<= 1,5 s`).
+- [x] Thay vòng lặp `std::ifstream` theo từng tensor trong `src/weight_upload.hpp` bằng 1 file descriptor POSIX dùng chung, 4 luồng `pread()` đọc song song vào 4 vùng `hipHostMalloc` `32 MiB` và song song hóa SHA-256 (kiểm chứng trên `v1` trước).
+- [x] Bổ sung tùy chọn `--direct-io` (`O_DIRECT` đọc căn block `4096 B` cho mọi tensor kể cả kích thước không chia hết `4096` để tránh `EINVAL`) nhằm giảm trôi `SessionCache` khỏi RAM hệ thống.
+- [x] Đo lại qua `tools/bench_load.py --cold --breakdown` trên NVMe và đối chiếu trần đọc vật lý `dd iflag=direct` (mục tiêu cũ `<= 5,2 s` cold / `<= 1,5 s` warm vượt trần phần cứng `/mnt/skhynix` `1,80 GB/s` và PCIe Gen3 `12,4 GB/s`).
+
+Bằng chứng: 27/12/2026 · Triển khai `ScopedFd` + `pread` song song (`4` luồng không SHA, `8` luồng khi `--verify-sha`, LPT khi hash) + OpenSSL `EVP_sha256()` (`libcrypto.so.3`) + `--direct-io` căn offset/len `4096 B`. Kết quả MI50 ([p12-04-load-mi50.json](../results/p12-04-load-mi50.json), không `EINVAL`, GPU readback đạt mọi chế độ): `warm_sha` **`84,96 -> 6,76 s` (12,6×)** với `sha256_ms: 81,67 -> 5,24 s` (`2,74 GB/s`, **15,6×**); `warm_no_sha` **`3,64 -> 2,72 s`** (`open_ms: 6,64 -> 0,02 ms`, `read_ms: 2,70 -> 1,25 s` @ `11,52 GB/s`, `repack_ms=82,26 ms`); `cold_buffered=10,76 s` (`1,50 GB/s`); `cold_direct_io=9,93 s` (`read_ms=8,69 s` @ **`1,65 GB/s`** = 92% trần vật lý). Kiểm chứng `dd if=.local/glimmer-target.mi50 of=/dev/null bs=32M count=64 iflag=direct` đo trần đọc NVMe `/mnt/skhynix` là **`1,80 GB/s`** (sàn đọc `14,36 GB` ≈ `7,98 s` + init/repack ≈ `8,8 s`), còn sàn warm PCIe Gen3 H2D (`12,4 GB/s`) + HIP init (`~0,76 s`) ≈ `2,0 s`. Giữ `ADR-0003` v2 ở trạng thái `Đề xuất` (chỉ còn `82 ms` repack).

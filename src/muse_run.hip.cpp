@@ -141,7 +141,8 @@ std::string format_startup_json(const StartupTiming &st) {
        << ",\"verify_rb_ms\":" << st.verify_rb_ms << ",\"repack_ms\":" << st.repack_ms
        << ",\"total_ms\":" << st.total_ms << ",\"weight_bytes\":" << st.weight_bytes
        << ",\"tensor_count\":" << st.tensor_count
-       << ",\"verify_sha\":" << (st.verify_sha ? "true" : "false") << "}";
+       << ",\"verify_sha\":" << (st.verify_sha ? "true" : "false")
+       << ",\"direct_io\":" << (st.direct_io ? "true" : "false") << "}";
     return os.str();
 }
 
@@ -245,6 +246,7 @@ int main(int argc, char **argv) {
         std::string eval_decode_logits_dir;
         std::string eval_prompts_file;
         bool startup_breakdown = false;
+        bool direct_io = false;
         int draft_block = 16;
         int max_tokens = 32;
         int capacity = 8192;
@@ -351,6 +353,8 @@ int main(int argc, char **argv) {
                 eval_prompts_file = need("--eval-prompts-file");
             else if (arg == "--startup-breakdown")
                 startup_breakdown = true;
+            else if (arg == "--direct-io")
+                direct_io = true;
             else if (arg == "--verify-chunking")
                 verify_chunking = true;
             else if (arg == "--verify-sha")
@@ -437,7 +441,8 @@ int main(int argc, char **argv) {
 
         if (serve)
             std::signal(SIGUSR1, [](int) { cancelled = 1; });
-        MuseEngine engine(model_path, capacity, chunk, verify_sha, kv_mode, adaptive_split_k);
+        MuseEngine engine(model_path, capacity, chunk, verify_sha, kv_mode, adaptive_split_k,
+                          direct_io);
         std::unique_ptr<LoraAdapter> active_lora;
         if (!adapter_name.empty()) {
             active_lora =
