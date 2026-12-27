@@ -114,7 +114,7 @@ __global__ void f32_to_bf16_kernel(const float *src, uint16_t *dst, size_t count
 // `uint2` loads (16 lanes/row) + VALU BF16 dequant (avoids ds_bpermute LDS-pipe bottleneck)
 // + packed-BF16 LDS with bank-conflict-free ds_read_b64 across tokens.
 // Preserves exact Meta BF16 dequant `bf16((q + o) * s)` * BF16(x) with FP32 accumulation.
-template <int TileM, int MSub, int RowTile, bool OutBf16>
+template <int TileM, int MSub, int RowTile, bool OutBf16, unsigned Rows = 1>
 __launch_bounds__(256, 2)
 __global__ void w4a16_gemm_small_m(const uint32_t *codes, const Params *params,
                                    const uint16_t *x_bf16, unsigned stride_x, unsigned m,
@@ -181,7 +181,7 @@ __global__ void w4a16_gemm_small_m(const uint32_t *codes, const Params *params,
         for (int r = 0; r < RowTile; ++r) {
             unsigned row = row_base + unsigned(r);
             if (row < n) {
-                size_t j = size_t(row) * groups + g;
+                size_t j = weight_group<Rows>(row, groups, g);
                 Params p = params[j];
                 s_arr[r] = float(p.scale);
                 o_arr[r] = float(p.offset);
@@ -263,7 +263,7 @@ __global__ void w4a16_gemm_small_m(const uint32_t *codes, const Params *params,
     }
 }
 
-template <bool OutBf16>
+template <bool OutBf16, unsigned Rows = 1>
 inline void launch_w4a16_projection(hipStream_t stream, const uint32_t *codes, const Params *params,
                                     const uint16_t *x_bf16, unsigned stride_x, unsigned m,
                                     unsigned n, unsigned k, void *out, unsigned stride_out) {
@@ -271,22 +271,22 @@ inline void launch_w4a16_projection(hipStream_t stream, const uint32_t *codes, c
     dim3 block(256);
     if (m <= 1) {
         constexpr unsigned rows_per_blk = 64;
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(w4a16_gemm_small_m<1, 1, 4, OutBf16>),
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(w4a16_gemm_small_m<1, 1, 4, OutBf16, Rows>),
                            dim3((n + rows_per_blk - 1) / rows_per_blk, m), block, 0, stream, codes,
                            params, x_bf16, stride_x, m, n, groups, out, stride_out);
     } else if (m <= 4) {
         constexpr unsigned rows_per_blk = 64;
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(w4a16_gemm_small_m<4, 4, 4, OutBf16>),
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(w4a16_gemm_small_m<4, 4, 4, OutBf16, Rows>),
                            dim3((n + rows_per_blk - 1) / rows_per_blk, (m + 3) / 4), block, 0,
                            stream, codes, params, x_bf16, stride_x, m, n, groups, out, stride_out);
     } else if (m <= 8) {
         constexpr unsigned rows_per_blk = 64;
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(w4a16_gemm_small_m<8, 8, 4, OutBf16>),
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(w4a16_gemm_small_m<8, 8, 4, OutBf16, Rows>),
                            dim3((n + rows_per_blk - 1) / rows_per_blk, (m + 7) / 8), block, 0,
                            stream, codes, params, x_bf16, stride_x, m, n, groups, out, stride_out);
     } else {
         constexpr unsigned rows_per_blk = 32;
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(w4a16_gemm_small_m<16, 16, 2, OutBf16>),
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(w4a16_gemm_small_m<16, 16, 2, OutBf16, Rows>),
                            dim3((n + rows_per_blk - 1) / rows_per_blk, (m + 15) / 16), block, 0,
                            stream, codes, params, x_bf16, stride_x, m, n, groups, out, stride_out);
     }

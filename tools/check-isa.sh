@@ -7,13 +7,13 @@ rm -rf "$out"
 mkdir -p "$out"
 revision=$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("tools/target.json").read_text())["revision"])')
 
-for unit in probe unpack norm swiglu gemm w4a16; do
+for unit in probe unpack norm swiglu gemm w4a16 lm_head attention kv_q4 muse_run; do
     stem="$out/$unit"
     flags=()
-    if [[ $unit == norm || $unit == swiglu ]]; then
+    if [[ $unit != probe && $unit != unpack ]]; then
         flags=(-ffp-contract=off)
     fi
-    if [[ $unit == gemm || $unit == w4a16 ]]; then
+    if [[ $unit == gemm || $unit == w4a16 || $unit == lm_head || $unit == muse_run ]]; then
         flags=(-ffp-contract=off "-DMUSE_REVISION=\"$revision\"")
     fi
     "$R/lib/llvm/bin/clang++" --rocm-path="$R" --offload-arch=gfx906 -O3 -std=gnu++20 \
@@ -21,8 +21,14 @@ for unit in probe unpack norm swiglu gemm w4a16; do
     "$R/lib/llvm/bin/llvm-readelf" -hn "$stem.hsaco" > "$stem.metadata"
     "$R/lib/llvm/bin/llvm-objdump" -d "$stem.hsaco" > "$stem.isa"
     grep -q 'gfx906' "$stem.metadata"
-    awk '/\.wavefront_size:/ {if ($2 != 64) exit 1; ++waves}
-         END {if (!waves) exit 1; print FILENAME, waves, "Wave64 kernels"}' "$stem.metadata"
+    awk '/\.name:/ {kernel = $2}
+         /\.wavefront_size:/ {if ($2 != 64) exit 1; ++waves}
+         /\.private_segment_fixed_size:/ {
+             ++sizes
+             if ($2 != 0) {print FILENAME, kernel, "private segment bytes:", $2; exit 1}
+         }
+         END {if (!waves || sizes != waves) exit 1;
+              print FILENAME, waves, "Wave64 kernels, zero spill"}' "$stem.metadata"
 done
 
 grep -q 'v_dot2_f32_f16' "$out/probe.isa"
@@ -43,12 +49,9 @@ grep -q 'v_cvt_f16_f32' "$out/norm.isa"
 grep -q 'v_rndne_f32' "$out/swiglu.isa"
 grep -q 'v_cvt_f16_f32' "$out/swiglu.isa"
 
-# Verify zero register spill (private_segment_fixed_size == 0) on all dispatched gemm and w4a16 kernels.
-for pat in 'small_m_gemm' 'gemm_prefillILj8E' 'gemm_prefillILj16E' 'gemm_prefillILj32ELj64E' 'gemm_prefillILj64ELj64E'; do
-    awk -v pat="$pat" '
-        /\.name:/ {active = ($0 ~ pat)}
-        active && /\.private_segment_fixed_size:/ {++seen; if ($2 != 0) {print "unexpected private segment spill in", pat, $0; exit 1}}
-        END {if (!seen) {print "missing kernel pattern", pat; exit 1}}' "$out/gemm.metadata"
+# Guard against accidentally dropping coverage of the deployed kernels.
+for pat in 'interleaved_gemvILj16E' 'small_m_gemm' 'gemm_prefillILj8E' 'gemm_prefillILj16E' 'gemm_prefillILj32ELj64E' 'gemm_prefillILj64ELj64E'; do
+    grep -q "$pat" "$out/gemm.metadata"
 done
-awk '/\.private_segment_fixed_size:/ {if ($2 != 0) {print "unexpected private segment spill in", FILENAME; exit 1}}' "$out/w4a16.metadata"
 grep -q 'w4a16_gemm' "$out/w4a16.metadata"
+grep -q 'tiled_lm_head_greedy_stage1' "$out/muse_run.metadata"

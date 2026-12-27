@@ -138,16 +138,14 @@ __global__ void tiled_lm_head_greedy_stage1(const uint32_t *codes, const Params 
     float total = 0.0f;
 #pragma clang loop unroll(disable)
     for (unsigned g = 0; g < kGroups; ++g) {
-        unsigned word = g * 32 + lane * kWidth;
-        int32_t dot =
-            valid ? packed_dot<kLanes>(codes + size_t(row) * kGroups * 32 + word, a + 2 * word)
-                  : 0;
-        for (unsigned d = kLanes / 2; d; d /= 2)
-            dot += __shfl_down(dot, d, kLanes);
-        if (!lane && valid) {
-            Params p = params[size_t(row) * kGroups + g];
-            total += (dot + sums[g] * float(p.offset)) * float(p.scale);
-        }
+        unsigned i = weight_group<kProjectionRows>(row, kGroups, g);
+        Params p = params[i];
+        int32_t dot = packed_dot<kLanes>(codes + i * 32 + lane * kWidth,
+                                         a + g * 64 + lane * 2 * kWidth);
+        dot += __builtin_amdgcn_mov_dpp(dot, 0x104, 15, 15, 0);
+        dot += __builtin_amdgcn_mov_dpp(dot, 0x102, 15, 15, 0);
+        dot += __builtin_amdgcn_mov_dpp(dot, 0x101, 15, 15, 0);
+        total += (dot + sums[g] * float(p.offset)) * float(p.scale);
     }
 
     __shared__ float sv[16];

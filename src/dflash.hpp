@@ -308,7 +308,7 @@ public:
 
         int slots = block_size - 1;
         const uint16_t *pred_h = d_h_norm_ + kHidden;
-        launch_w4a16_projection<false>(stream, lm_head_codes_, lm_head_meta_, pred_h, kHidden,
+        launch_w4a16_projection<false, kProjectionRows>(stream, lm_head_codes_, lm_head_meta_, pred_h, kHidden,
                                        unsigned(slots), kVocab, kHidden, d_logits_, kVocab);
         if (timing)
             HIP(hipEventRecord(ev_head.handle, stream));

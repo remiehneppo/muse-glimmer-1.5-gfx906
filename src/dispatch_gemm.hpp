@@ -1,6 +1,7 @@
 #pragma once
 #include "catalog.hpp"
 #include "gemm.hpp"
+#include "plan.hpp"
 
 #ifdef __HIPCC__
 #include "device.hpp"
@@ -85,8 +86,10 @@ __global__ void tiled_gemv_dev(const uint32_t *codes, const Params *params, cons
         out[row] = total * (*sx);
 }
 
-// Repack the four layer projections after upload verification. The scratch
-// holds a few complete 128-row tiles and is freed before inference.
+constexpr unsigned kPaddedVocab = (vocab + kProjectionRows - 1) / kProjectionRows * kProjectionRows;
+static_assert(vocab % 64 == 0); // All output tiles divide 64, even for the last half-panel.
+
+// Repack after upload verification. Scratch holds complete 128-row tiles.
 constexpr size_t kRepackBytes = 16u << 20;
 __global__ void repack_tiles(const uint4 *codes, const Params *params, uint4 *packed_codes,
                              Params *packed_params, unsigned groups) {
@@ -101,7 +104,7 @@ __global__ void repack_tiles(const uint4 *codes, const Params *params, uint4 *pa
 
 inline void repack_projection(hipStream_t stream, void *codes, void *params, unsigned n, unsigned k,
                               void *scratch) {
-    if (n % kProjectionRows || !find_shape(1, n, k))
+    if (n % kProjectionRows || !find_shape(1, n == kPaddedVocab ? vocab : n, k))
         throw std::invalid_argument("unsupported projection layout");
     const unsigned groups = k / 256;
     const unsigned per_tile = kProjectionRows * groups;
@@ -176,15 +179,15 @@ inline void launch_projection(hipStream_t stream, const uint32_t *codes, const P
     GemmKernel sel = select_gemm_kernel(m, n, k);
     static_assert(Rows == 1 || Rows == kProjectionRows);
     if constexpr (Rows == kProjectionRows) {
-        if (n % Rows || sel == GemmKernel::Ref)
+        if ((n % Rows && n != vocab) || sel == GemmKernel::Ref)
             throw std::invalid_argument("unsupported interleaved projection");
-        // Repacked widths are multiples of 128. Only A can be misaligned.
+        // All real widths are multiples of 64. Only A can be misaligned.
         const bool aligned =
             stride_a_words % 4 == 0 && reinterpret_cast<uintptr_t>(a) % alignof(uint4) == 0;
         if (aligned) {
             auto tile = [&]<unsigned M, unsigned N, unsigned RM, unsigned RN, bool Full = false>(
                             unsigned rows) {
-                static_assert(kProjectionRows % N == 0);
+                static_assert(64 % N == 0);
                 constexpr bool reuse = M == 64 && N == 64;
                 dim3 grid = reuse ? dim3((rows + M - 1) / M, n / N) : dim3(n / N, (rows + M - 1) / M);
                 hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_prefill<M, N, RM, RN, Rows, true, Full, reuse>),

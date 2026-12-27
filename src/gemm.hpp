@@ -13,17 +13,6 @@
 
 namespace muse {
 
-// On disk, each row owns consecutive 256-element groups. In VRAM a wave
-// reading the same group of eight adjacent rows should fetch adjacent bytes.
-constexpr unsigned kProjectionRows = 128;
-template <unsigned Rows>
-#ifdef __HIPCC__
-__host__ __device__
-#endif
-    constexpr unsigned weight_group(unsigned row, unsigned groups, unsigned g) {
-    return row / Rows * (Rows * groups) + g * Rows + row % Rows;
-}
-
 // CPU reference for multi-token Grouped W4A8 projection with arbitrary M and strides.
 // A8 is [M, stride_a] (first K columns valid per row), sums is [M, stride_sums]
 // (first K/256 valid), sx is [M], and out is [M, stride_out] (first N written).
@@ -208,7 +197,8 @@ __global__ __launch_bounds__((TileM / RegM) * (TileN / RegN),
     // the inner loops stay uniform. Only real rows may read sx and store.
     static_assert(!FullM || Aligned);
     auto input_row = [=](unsigned row) { return Aligned && !FullM ? min(row, m - 1) : row; };
-    constexpr int kUnroll = !Aligned ? 2 : TileM == 64 ? 16 : 4;
+    // The 128x64 benchmark tile spills with two K steps in flight on gfx906.
+    constexpr int kUnroll = TileM == 128 ? 1 : !Aligned ? 2 : TileM == 64 ? 16 : 4;
     const bool a_vec_aligned =
         (stride_a_words % 4) == 0 && reinterpret_cast<uintptr_t>(a) % alignof(uint4) == 0;
 

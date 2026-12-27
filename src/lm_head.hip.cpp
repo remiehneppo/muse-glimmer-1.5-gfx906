@@ -1,10 +1,12 @@
 #include "bench_stats.hpp"
+#include "dispatch_gemm.hpp"
 #include "gemv.hpp"
 #include "hip_bench.hpp"
 #include "lm_head_kernels.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <vector>
@@ -100,14 +102,14 @@ int main() {
         Stream stream;
         test_greedy_edge_cases(stream.handle);
 
-        const int n = 202048, k = 6656, groups = k / 256;
+        const int n = vocab, k = 6656, groups = k / 256;
         uint32_t rng = 906u;
         std::vector<uint32_t> codes(size_t(n) * (k / 8));
         for (auto &w : codes)
             w = next_u32(rng);
         std::vector<Params> params(size_t(n) * groups);
         for (size_t i = 0; i < params.size(); ++i)
-            params[i] = Params{_Float16((i % 2 == 0) ? 0.015625f : 0.03125f), _Float16(-7.5f)};
+            params[i] = Params{_Float16((i % 2 == 0) ? 0.01583f : 0.03167f), _Float16(-7.5f)};
         std::vector<int8_t> a(k);
         for (int i = 0; i < k; ++i)
             a[i] = int8_t(int(next_u32(rng) % 255u) - 127);
@@ -118,6 +120,8 @@ int main() {
         float sx = 0.05f;
 
         Buffer d_codes, d_params, d_a, d_sums, d_logits, d_bvals, d_bids, d_out_id, d_out_val;
+        codes.resize(size_t(kPaddedVocab) * (k / 8));
+        params.resize(size_t(kPaddedVocab) * groups);
         upload(d_codes, codes, stream.handle);
         upload(d_params, params, stream.handle);
         upload(d_a, a, stream.handle);
@@ -175,7 +179,45 @@ int main() {
         double full_p95 = 0, fused_p95 = 0;
         double full_p50 = measure_us(run_full, stream.handle, full_p95);
         double fused_p50 = measure_us(run_fused, stream.handle, fused_p95);
+        // Check every real logit and each 16-row greedy winner, including
+        // the last half-tile. Padding must never enter the vocabulary.
+        Buffer scratch, d_sx;
+        scratch.allocate(kRepackBytes);
+        const std::vector<float> scale{sx};
+        upload(d_sx, scale, stream.handle);
+        repack_projection(stream.handle, d_codes.ptr, d_params.ptr, kPaddedVocab, k, scratch.ptr);
+        launch_projection<kProjectionRows>(
+            stream.handle, d_codes.as<uint32_t>(), d_params.as<Params>(), d_a.as<uint32_t>(),
+            k / 4, d_sums.as<int32_t>(), groups, d_sx.as<float>(), 1, n, k, d_logits.as<float>(), n);
+        hipLaunchKernelGGL(apply_softcap, dim3((n + 255) / 256), dim3(256), 0, stream.handle,
+                           d_logits.as<float>(), size_t(n));
+        auto run_tiled = [&]() {
+            hipLaunchKernelGGL(tiled_lm_head_greedy_stage1, dim3(n / 16), dim3(128), 0,
+                               stream.handle, d_codes.as<uint32_t>(), d_params.as<Params>(),
+                               d_a.as<uint32_t>(), d_sums.as<int32_t>(), d_sx.as<float>(), n,
+                               d_bvals.as<float>(), d_bids.as<int32_t>());
+        };
+        run_tiled();
+        std::vector<float> packed(n), vals(n / 16);
+        std::vector<int32_t> ids(n / 16);
+        HIP(hipMemcpyAsync(packed.data(), d_logits.ptr, n * sizeof(float), hipMemcpyDeviceToHost,
+                           stream.handle));
+        HIP(hipMemcpyAsync(vals.data(), d_bvals.ptr, vals.size() * sizeof(float),
+                           hipMemcpyDeviceToHost, stream.handle));
+        HIP(hipMemcpyAsync(ids.data(), d_bids.ptr, ids.size() * sizeof(int32_t),
+                           hipMemcpyDeviceToHost, stream.handle));
+        HIP(hipStreamSynchronize(stream.handle));
+        if (std::memcmp(packed.data(), h_logits.data(), n * sizeof(float)))
+            throw std::runtime_error("packed logits mismatch");
+        for (int b = 0; b < n / 16; ++b) {
+            auto first = h_logits.begin() + 16 * b;
+            auto best = std::max_element(first, first + 16);
+            if (ids[b] != best - h_logits.begin() || std::memcmp(&vals[b], &*best, sizeof(float)))
+                throw std::runtime_error("packed greedy mismatch at block " + std::to_string(b));
+        }
 
+        double tiled_p95 = 0;
+        double tiled_p50 = measure_us(run_tiled, stream.handle, tiled_p95);
         std::cout << std::fixed << std::setprecision(3)
                   << "{\"op\":\"lm_head_greedy\",\"mode\":\"grouped\",\"vocab\":" << n
                   << ",\"k\":" << k << ",\"ref_id\":" << ref_id << ",\"fused_id\":" << fused_id
@@ -183,6 +225,9 @@ int main() {
                   << ",\"fused_d2h_bytes\":4"
                   << ",\"full_p50_us\":" << full_p50 << ",\"full_p95_us\":" << full_p95
                   << ",\"fused_p50_us\":" << fused_p50 << ",\"fused_p95_us\":" << fused_p95
+                  << ",\"packed_stage1_p50_us\":" << tiled_p50
+                  << ",\"packed_stage1_p95_us\":" << tiled_p95
+                  << ",\"packed_logits_exact\":true"
                   << ",\"edge_cases\":\"PASS\"}\n";
         return 0;
     } catch (const std::exception &e) {

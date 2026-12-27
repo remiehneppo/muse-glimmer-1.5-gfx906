@@ -507,13 +507,15 @@ __global__ void topk_topp_sample_stage2(const float *cand_vals, const int32_t *c
                                         int total_cands, int top_k, float temp, float top_p,
                                         uint64_t *rng_state, int32_t *out_id) {
     int tid = threadIdx.x;
-    constexpr int kMaxPerThread = 32; // supports up to 64 blocks * 64 top_k = 4096 <= 256*32
-    float t_vals[kMaxPerThread];
-    int32_t t_ids[kMaxPerThread];
+    // Stage 1 emits <= 64 blocks x 64 candidates. Keep dynamically
+    // indexed slots in LDS, coalesced across the 256 threads.
+    constexpr int kMaxPerThread = 64 * 64 / 256;
+    __shared__ float t_vals[kMaxPerThread][256];
+    __shared__ int32_t t_ids[kMaxPerThread][256];
     int count = 0;
     for (int idx = tid; idx < total_cands && count < kMaxPerThread; idx += 256) {
-        t_vals[count] = cand_vals[idx];
-        t_ids[count] = cand_ids[idx];
+        t_vals[count][tid] = cand_vals[idx];
+        t_ids[count][tid] = cand_ids[idx];
         ++count;
     }
 
@@ -527,9 +529,9 @@ __global__ void topk_topp_sample_stage2(const float *cand_vals, const int32_t *c
         float bv = -INFINITY;
         int32_t bi = INT32_MAX;
         for (int c = 0; c < count; ++c) {
-            if (t_vals[c] > bv || (t_vals[c] == bv && t_ids[c] < bi)) {
-                bv = t_vals[c];
-                bi = t_ids[c];
+            if (t_vals[c][tid] > bv || (t_vals[c][tid] == bv && t_ids[c][tid] < bi)) {
+                bv = t_vals[c][tid];
+                bi = t_ids[c][tid];
                 best_loc = c;
             }
         }
@@ -553,8 +555,8 @@ __global__ void topk_topp_sample_stage2(const float *cand_vals, const int32_t *c
             top_vals[r] = win_v;
             top_ids[r] = win_i;
         }
-        if (best_loc >= 0 && t_ids[best_loc] == win_i)
-            t_vals[best_loc] = -INFINITY;
+        if (best_loc >= 0 && t_ids[best_loc][tid] == win_i)
+            t_vals[best_loc][tid] = -INFINITY;
         __syncthreads();
     }
 

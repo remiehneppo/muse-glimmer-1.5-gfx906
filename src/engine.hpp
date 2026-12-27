@@ -351,8 +351,14 @@ public:
 
         size_t off_emb_c = plan_weight(base + "embed_tokens.codes", DtypeU8, {vocab, 3328});
         size_t off_emb_m = plan_weight(base + "embed_tokens.meta", DtypeF16, {vocab, 26, 2});
+        // Pad only the physical layout. Upload verification and all output
+        // strides still use the original vocabulary.
+        constexpr size_t pad_codes = (kPaddedVocab - vocab) * 3328;
+        constexpr size_t pad_meta = (kPaddedVocab - vocab) * 26 * sizeof(Params);
         size_t off_head_c = plan_weight("lm_head.codes", DtypeU8, {vocab, 3328});
+        w_cursor = checked_add(w_cursor, pad_codes);
         size_t off_head_m = plan_weight("lm_head.meta", DtypeF16, {vocab, 26, 2});
+        w_cursor = checked_add(w_cursor, pad_meta);
         size_t off_fnorm = plan_norm(base + "norm.weight");
 
         struct LayerOffsets {
@@ -434,6 +440,11 @@ public:
         {
             Buffer temp;
             temp.allocate(kRepackBytes);
+            HIP(hipMemsetAsync(w_ptr(off_head_c + vocab * 3328), 0, pad_codes, stream_.handle));
+            HIP(hipMemsetAsync(w_ptr(off_head_m + vocab * 26 * sizeof(Params)), 0, pad_meta,
+                               stream_.handle));
+            repack_projection(stream_.handle, w_ptr(off_head_c), w_ptr(off_head_m), kPaddedVocab,
+                              WorkspacePlan::kHidden, temp.ptr);
             for (const auto &layer : lo) {
                 auto pack = [&](size_t codes, size_t meta, unsigned n, unsigned k) {
                     repack_projection(stream_.handle, w_ptr(codes), w_ptr(meta), n, k, temp.ptr);
@@ -818,7 +829,7 @@ public:
             trace->m = m;
             trace->final_norm = copy_vec(d_norm, size_t(lm_m) * WorkspacePlan::kHidden);
         }
-        launch_projection(stream_.handle, lm_head_codes_, lm_head_meta_,
+        launch_projection<kProjectionRows>(stream_.handle, lm_head_codes_, lm_head_meta_,
                           reinterpret_cast<const uint32_t *>(d_a8), WorkspacePlan::kHidden / 4, d_sums,
                           WorkspacePlan::kHidden / 256, d_sx, unsigned(lm_m), vocab,
                           WorkspacePlan::kHidden, d_logits, vocab);
@@ -1078,7 +1089,7 @@ public:
                                d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>(), num_blocks,
                                d_out_id, nullptr);
         } else {
-            launch_projection(stream_.handle, lm_head_codes_, lm_head_meta_,
+            launch_projection<kProjectionRows>(stream_.handle, lm_head_codes_, lm_head_meta_,
                               reinterpret_cast<const uint32_t *>(d_a8), WorkspacePlan::kHidden / 4,
                               d_sums, WorkspacePlan::kHidden / 256, d_sx, 1, vocab,
                               WorkspacePlan::kHidden, d_logits, vocab);
