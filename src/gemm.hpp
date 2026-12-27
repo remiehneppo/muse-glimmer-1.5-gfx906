@@ -162,11 +162,15 @@ __global__ void small_m_gemm(const uint32_t *codes, const Params *params, const 
 template <unsigned TileM, unsigned TileN, unsigned RegM, unsigned RegN, unsigned Rows = 1,
           bool Aligned = false, bool FullM = false, bool WeightFirst = false>
 __global__ __launch_bounds__((TileM / RegM) * (TileN / RegN),
-                             2) void gemm_prefill(const uint32_t *codes, const Params *params,
-                                                  const uint32_t *a, unsigned stride_a_words,
-                                                  const int32_t *sums, unsigned stride_sums,
-                                                  const float *sx, unsigned m, unsigned n,
-                                                  unsigned groups, float *out, unsigned stride_out) {
+                             (Aligned && FullM && WeightFirst && TileM == 64 && TileN == 64 &&
+                              RegM == 4 && RegN == 4 && Rows == kProjectionRows)
+                                 ? 3
+                                 : 2)
+void gemm_prefill(const uint32_t *__restrict__ codes, const Params *__restrict__ params,
+                  const uint32_t *__restrict__ a, unsigned stride_a_words,
+                  const int32_t *__restrict__ sums, unsigned stride_sums,
+                  const float *__restrict__ sx, unsigned m, unsigned n, unsigned groups,
+                  float *__restrict__ out, unsigned stride_out) {
     constexpr unsigned ThreadsM = TileM / RegM;
     constexpr unsigned ThreadsN = TileN / RegN;
     constexpr unsigned BlockThreads = ThreadsM * ThreadsN;
@@ -174,6 +178,138 @@ __global__ __launch_bounds__((TileM / RegM) * (TileN / RegN),
     static_assert(RegM == 1 || RegM == 2 || RegM == 4 || RegM == 8);
     static_assert(RegN == 2 || RegN == 4 || RegN == 8);
     static_assert(BlockThreads == 64 || BlockThreads == 128 || BlockThreads == 256);
+
+    constexpr bool kFastSwiz64 = Aligned && FullM && WeightFirst && TileM == 64 && TileN == 64 &&
+                                 RegM == 4 && RegN == 4 && Rows == kProjectionRows;
+    if constexpr (kFastSwiz64) {
+        // Bank-conflict-free XOR-swizzled 64x64 W4A8 kernel (16 KiB LDS, 84 VGPR, 12 waves/CU).
+        // Grouping K into 4x4 (c_grp, j) enables ds_write2st64_b32 (half the LDS stores),
+        // uint2 W4 keeps all 256 threads active, hoisted pointers eliminate per-substep 64-bit
+        // address math, and split A/W prefetch (after cg=0 / cg=1) hides global latency.
+        static_assert(Rows % RegN == 0);
+        constexpr unsigned kWGroupStep = 32u * Rows;
+        constexpr unsigned kAGroupStep = 64u;
+
+        unsigned tid = threadIdx.x;
+        unsigned tm = tid / ThreadsN;
+        unsigned tn = tid % ThreadsN;
+        unsigned m_base = blockIdx.x * TileM;
+        unsigned n_base = blockIdx.y * TileN;
+        if (m_base >= m || n_base >= n)
+            return;
+
+        __shared__ uint32_t a_lds[2][4][4][64];
+        __shared__ uint32_t w_lds[2][4][4][64];
+
+        unsigned lm = tid / 4u;
+        unsigned c = tid % 4u;
+        const uint32_t *a_ptr = a + size_t(m_base + lm) * stride_a_words + c * 4u;
+        const uint32_t *w_ptr =
+            codes + size_t(weight_group<Rows>(n_base + lm, groups, 0)) * 32u + c * 2u;
+        const Params *p_ptr = params + weight_group<Rows>(n_base + tn * 4u, groups, 0);
+        const int32_t *s_ptr = sums + size_t(m_base + tm * 4u) * stride_sums;
+        unsigned r_w_swiz = lm ^ (c << 3);
+
+        auto load_a = [&](unsigned buf, unsigned sub_a_off) {
+            uint4 av = *reinterpret_cast<const uint4 *>(a_ptr + sub_a_off);
+            a_lds[buf][c][0][r_w_swiz] = av.x;
+            a_lds[buf][c][1][r_w_swiz] = av.y;
+            a_lds[buf][c][2][r_w_swiz] = av.z;
+            a_lds[buf][c][3][r_w_swiz] = av.w;
+        };
+        auto load_w = [&](unsigned buf, unsigned sub_w_off) {
+            uint2 wv = *reinterpret_cast<const uint2 *>(w_ptr + sub_w_off);
+            w_lds[buf][c][0][r_w_swiz] = wv.x & 0x0f0f0f0fu;
+            w_lds[buf][c][1][r_w_swiz] = (wv.x >> 4) & 0x0f0f0f0fu;
+            w_lds[buf][c][2][r_w_swiz] = wv.y & 0x0f0f0f0fu;
+            w_lds[buf][c][3][r_w_swiz] = (wv.y >> 4) & 0x0f0f0f0fu;
+        };
+        auto compute_buf = [&](unsigned buf, int32_t dot[4][4], bool do_load, unsigned sub_a,
+                               unsigned sub_w) {
+#pragma unroll
+            for (unsigned cg = 0; cg < 4; ++cg) {
+                unsigned ra = (tm * 4u) ^ (cg << 3);
+                unsigned rw = (tn * 4u) ^ (cg << 3);
+#pragma unroll
+                for (unsigned j = 0; j < 4; ++j) {
+                    uint4 v4 = *reinterpret_cast<const uint4 *>(&a_lds[buf][cg][j][ra]);
+                    uint4 w4 = *reinterpret_cast<const uint4 *>(&w_lds[buf][cg][j][rw]);
+                    uint32_t av[4] = {v4.x, v4.y, v4.z, v4.w};
+                    uint32_t wv[4] = {w4.x, w4.y, w4.z, w4.w};
+#pragma unroll
+                    for (unsigned rm = 0; rm < 4; ++rm)
+#pragma unroll
+                        for (unsigned rn = 0; rn < 4; ++rn)
+                            dot[rm][rn] = __builtin_amdgcn_sdot4(wv[rn], av[rm], dot[rm][rn], false);
+                }
+                if (do_load) {
+                    if (cg == 0)
+                        load_a(buf ^ 1u, sub_a);
+                    else if (cg == 1)
+                        load_w(buf ^ 1u, sub_w);
+                }
+            }
+        };
+
+        float acc[4][4];
+#pragma unroll
+        for (unsigned rm = 0; rm < 4; ++rm)
+#pragma unroll
+            for (unsigned rn = 0; rn < 4; ++rn)
+                acc[rm][rn] = 0.0f;
+
+        for (unsigned g = 0; g < groups; ++g) {
+            int32_t dot[4][4];
+#pragma unroll
+            for (unsigned rm = 0; rm < 4; ++rm)
+#pragma unroll
+                for (unsigned rn = 0; rn < 4; ++rn)
+                    dot[rm][rn] = 0;
+
+            load_a(0, 0u);
+            load_w(0, 0u);
+            __syncthreads();
+            compute_buf(0, dot, true, 16u, 8u);
+            __syncthreads();
+            compute_buf(1, dot, true, 32u, 16u);
+            __syncthreads();
+            compute_buf(0, dot, true, 48u, 24u);
+            __syncthreads();
+            compute_buf(1, dot, false, 0u, 0u);
+
+            // Apply group offset and scale in exact Grouped FP32 order.
+            float s_val[4], o_val[4];
+            uint4 pv = *reinterpret_cast<const uint4 *>(p_ptr);
+            const uint32_t words[4] = {pv.x, pv.y, pv.z, pv.w};
+#pragma unroll
+            for (unsigned rn = 0; rn < 4; ++rn) {
+                s_val[rn] = float(__builtin_bit_cast(_Float16, uint16_t(words[rn] & 0xffffu)));
+                o_val[rn] = float(__builtin_bit_cast(_Float16, uint16_t(words[rn] >> 16)));
+            }
+#pragma unroll
+            for (unsigned rm = 0; rm < 4; ++rm) {
+                int32_t sum_g = s_ptr[size_t(rm) * stride_sums];
+#pragma unroll
+                for (unsigned rn = 0; rn < 4; ++rn)
+                    acc[rm][rn] += (dot[rm][rn] + sum_g * o_val[rn]) * s_val[rn];
+            }
+
+            a_ptr += kAGroupStep;
+            w_ptr += kWGroupStep;
+            p_ptr += Rows;
+            s_ptr += 1;
+        }
+
+#pragma unroll
+        for (unsigned rm = 0; rm < 4; ++rm) {
+            unsigned gm = m_base + tm * 4u + rm;
+            float scale_x = sx[gm];
+#pragma unroll
+            for (unsigned rn = 0; rn < 4; ++rn)
+                out[size_t(gm) * stride_out + n_base + tn * 4u + rn] = acc[rm][rn] * scale_x;
+        }
+        return;
+    }
 
     unsigned tid = threadIdx.x;
     unsigned tm = tid / ThreadsN;

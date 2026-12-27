@@ -1,0 +1,174 @@
+{
+  "ticket": "P12-01",
+  "date": "2026-12-28",
+  "baseline_commit": "d9d85f7",
+  "hardware": {
+    "gpu": "AMD Instinct MI50 32 GiB (gfx906:sramecc+:xnack-, 60 CU, Wave64, 64 KiB LDS/CU)",
+    "vbios": "113-D1640200-043",
+    "power_cap_w": 178.0
+  },
+  "winning_kernel": {
+    "symbol": "_ZN4muse12gemm_prefillILj64ELj64ELj4ELj4ELj128ELb1ELb1ELb1EEEvPKjPKNS_6ParamsES2_jPKijPKfjjjPfj",
+    "variant": "lt4_a0w1_pv",
+    "tile_m": 64,
+    "tile_n": 64,
+    "reg_m": 4,
+    "reg_n": 4,
+    "block_threads": 256,
+    "min_blocks_per_cu": 3,
+    "waves_per_cu": 12,
+    "vgpr_count": 84,
+    "lds_bytes": 16384,
+    "private_segment_fixed_size": 0,
+    "key_changes": [
+      "Bank-conflict-free XOR-swizzled LDS layout a_lds/w_lds[2][4][4][64] (r = row ^ (c << 3)) with exact 16 KiB LDS",
+      "K grouped as (c_grp=0..3, j=0..3) emitting ds_write2st64_b32 (16 pairs per 4-substep group, zero ds_write_b32)",
+      "uint2 W4 global loads (all 256 threads active instead of 128) with split A/W prefetch (load_a after cg=0, load_w after cg=1)",
+      "Hoisted a_ptr, w_ptr, p_ptr, s_ptr stepped by compile-time constants (+64, +32*128, +128, +1) eliminating per-substep 64-bit address math",
+      "Vectorized uint4 Params load via __builtin_bit_cast(_Float16, ...)",
+      "Full 4-substep unroll inside group loop (zero intra-group s_branch; v_dot4_i32_i8 ratio 49.1% -> 65.4% in llvm-objdump)"
+    ]
+  },
+  "rejected_candidates": {
+    "prefill_64x32_2x2_512thr": {
+      "note": "Literal P12-01 target (note: 64/2 * 32/2 = 512 threads, not 256)",
+      "throughput_tops": 16.8,
+      "m128_52l_ms": 404.7,
+      "m512_52l_ms": 1541.0,
+      "reason": "Arithmetic intensity collapses (RegM*RegN=4 dot4 per 4 ds_read_b32 vs 16 per 2 ds_read_b128)"
+    },
+    "p0_u1cg_p1_lb4_16w": {
+      "vgpr_count": 62,
+      "lds_bytes": 16384,
+      "private_segment_fixed_size": 0,
+      "waves_per_cu": 16,
+      "m512_52l_ms": 841.15,
+      "m256_52l_ms": 434.76,
+      "m128_52l_ms": 232.86,
+      "reason": "Achieves <=64 VGPR (16 waves/CU, zero spill) but is 4.8-7.4% slower than 84 VGPR 12 waves/CU lt4_a0w1_pv (802.25/411.66/216.80 ms) due to reduced cg interleaving"
+    },
+    "p0_u4cg_xgroup_peel": {
+      "private_segment_fixed_size": 272,
+      "reason": "Cross-group prefetch spilled 272 B under MinBlocks=3"
+    },
+    "p0_u4cg_setprio1": {
+      "m512_52l_ms": 873.1,
+      "reason": "s_setprio(1) hurt lt4_a0w1_pv by +8.8% (873.10 vs 802.25 ms)"
+    }
+  },
+  "standalone_microbench_52l_ms": {
+    "m512": {
+      "base_first": 885.43,
+      "base_last": 889.8,
+      "lt4_a0w1_pv": 802.25,
+      "gain_vs_first_pct": 9.4,
+      "gain_vs_last_pct": 9.84,
+      "shapes_us": {
+        "qkvg": {"base_first": 2058.1, "base_last": 2065.9, "cand": 1891.4, "cand_tops": 31.37},
+        "o": {"base_first": 977.3, "base_last": 1072.0, "cand": 963.7, "cand_tops": 28.97},
+        "gate_up": {"base_first": 9276.5, "base_last": 9262.9, "cand": 8360.5, "cand_tops": 32.56},
+        "down": {"base_first": 4715.7, "base_last": 4710.7, "cand": 4212.3, "cand_tops": 32.31}
+      }
+    },
+    "m256": {
+      "base_first": 450.05,
+      "base_last": 458.77,
+      "lt4_a0w1_pv": 411.66,
+      "gain_vs_first_pct": 8.53,
+      "gain_vs_last_pct": 10.27,
+      "gate_up_tops": 32.49
+    },
+    "m128": {
+      "base_first": 238.62,
+      "base_last": 251.3,
+      "lt4_a0w1_pv": 216.8,
+      "gain_vs_first_pct": 9.14,
+      "gain_vs_last_pct": 13.73,
+      "shapes_us": {
+        "qkvg": {"base_first": 519.5, "base_last": 588.8, "cand": 508.0, "cand_tops": 29.19},
+        "o": {"base_first": 357.1, "base_last": 364.2, "cand": 311.5, "cand_tops": 22.4},
+        "gate_up": {"base_first": 2268.3, "base_last": 2385.9, "cand": 2114.1, "cand_tops": 32.19},
+        "down": {"base_first": 1379.2, "base_last": 1495.4, "cand": 1235.7, "cand_tops": 27.53}
+      }
+    }
+  },
+  "interleaved_prefill_ab_vs_d9d85f7": {
+    "runs_per_length": 12,
+    "chunk": 512,
+    "adaptive_split_k": true,
+    "results": [
+      {"tokens": 512, "baseline_tok_s": 539.64, "candidate_tok_s": 597.12, "gain_pct": 10.65, "tokens_equal": true},
+      {"tokens": 256, "baseline_tok_s": 526.55, "candidate_tok_s": 584.84, "gain_pct": 11.07, "tokens_equal": true},
+      {"tokens": 128, "baseline_tok_s": 482.94, "candidate_tok_s": 541.8, "gain_pct": 12.19, "tokens_equal": true},
+      {"tokens": 513, "baseline_tok_s": 524.54, "candidate_tok_s": 578.89, "gain_pct": 10.36, "tokens_equal": true}
+    ]
+  },
+  "probe_prefill_adaptive": {
+    "c128_p2048": {"fixed_ms": 357.94, "fa2_ms": 295.73, "cand_ms": 268.16, "cand_tok_s": 477.32, "gain_vs_fa2_pct": 10.28, "speedup_vs_fixed": 1.335},
+    "c512_p2048": {"fixed_ms": 1159.49, "fa2_ms": 1008.14, "cand_ms": 920.8, "cand_tok_s": 556.04, "gain_vs_fa2_pct": 9.48, "speedup_vs_fixed": 1.259},
+    "c128_p32768": {"fixed_ms": 566.17, "fa2_ms": 381.0, "cand_ms": 352.99, "cand_tok_s": 362.63, "gain_vs_fa2_pct": 7.94, "speedup_vs_fixed": 1.604},
+    "c512_p32768": {"fixed_ms": 2011.91, "fa2_ms": 1343.09, "cand_ms": 1255.74, "cand_tok_s": 407.73, "gain_vs_fa2_pct": 6.96, "speedup_vs_fixed": 1.602},
+    "c512_p131072": {"fixed_ms": 4742.09, "fa2_ms": 2417.1, "cand_ms": 2329.9, "cand_tok_s": 219.75, "gain_vs_fa2_pct": 3.74, "speedup_vs_fixed": 2.035}
+  },
+  "full_prefill_e2e_adaptive_chunk512": {
+    "8k": {"fixed_tok_s": 407.69, "fa2_tok_s": 479.0, "fa2_ms": 17102.1, "cand_tok_s": 519.81, "cand_ms": 15759.66, "gain_vs_fa2_pct": 8.52, "speedup_vs_fixed": 1.275, "out_ids": [294, 331]},
+    "32k": {"fixed_tok_s": 307.41, "fa2_tok_s": 413.89, "fa2_ms": 79171.1, "cand_tok_s": 446.71, "cand_ms": 73353.8, "gain_vs_fa2_pct": 7.93, "speedup_vs_fixed": 1.453, "out_ids": [383, 227]}
+  },
+  "telemetry_8k_32k": {
+    "duration_s": 96.79,
+    "samples": 947,
+    "power_mean_w": 169.39,
+    "power_max_w": 227.0,
+    "sclk_p50_mhz": 1427.0,
+    "sclk_min_mhz": 922.0,
+    "sclk_max_mhz": 1813.0,
+    "mclk_p50_mhz": 1000.0,
+    "fclk_p50_mhz": 1278.0,
+    "vddgfx_p50_mv": 812.0,
+    "junction_max_c": 86.0,
+    "ecc_ok": true
+  },
+  "rocprofv3_pmc": {
+    "pos2048_chunk512": {
+      "base_gemm_ms": 841.95,
+      "cand_gemm_ms": 754.41,
+      "delta_ms": -87.54,
+      "speedup": 1.116,
+      "gate_up": {"base_avg_us": 8721.9, "cand_avg_us": 7790.6, "base_valu_busy_pct": 77.31, "cand_valu_busy_pct": 85.63, "base_mem_busy_pct": 18.65, "cand_mem_busy_pct": 27.07, "base_lds_bank_conflict": 8.18, "cand_lds_bank_conflict": 0.0, "base_sq_insts_valu": 625757184, "cand_sq_insts_valu": 598181376, "base_sq_insts_vmem_rd": 5790720, "cand_sq_insts_vmem_rd": 6769152},
+      "o_down": {"base_avg_us": 2744.6, "cand_avg_us": 2450.4, "base_valu_busy_pct": 70.41, "cand_valu_busy_pct": 77.59, "base_mem_busy_pct": 18.03, "cand_mem_busy_pct": 27.12, "base_lds_bank_conflict": 7.46, "cand_lds_bank_conflict": 0.0},
+      "qkvg": {"base_avg_us": 1980.1, "cand_avg_us": 1816.4, "base_valu_busy_pct": 72.77, "cand_valu_busy_pct": 81.08, "base_mem_busy_pct": 17.99, "cand_mem_busy_pct": 25.16, "base_lds_bank_conflict": 7.7, "cand_lds_bank_conflict": 0.0}
+    },
+    "pos2048_chunk128": {
+      "base_gemm_ms": 237.6,
+      "cand_gemm_ms": 209.1,
+      "delta_ms": -28.5,
+      "speedup": 1.136,
+      "lds_bank_conflict_base": [8.02, 5.29, 6.69],
+      "lds_bank_conflict_cand": [0.0, 0.0, 0.0]
+    },
+    "pos32256_chunk512": {
+      "fa2_gemm_ms": 837.16,
+      "cand_gemm_ms": 753.93,
+      "delta_ms": -83.23,
+      "speedup": 1.11,
+      "fa2_total_gpu_ms": 1357.07,
+      "cand_total_gpu_ms": 1270.66,
+      "llamacpp_32k_ms": 1735.42,
+      "speedup_vs_llamacpp": 1.366,
+      "lds_bank_conflict_cand": [0.0, 0.0, 0.0],
+      "gate_up_valu_busy_pct": 85.6,
+      "gate_up_mem_busy_pct": 27.05
+    }
+  },
+  "gates": {
+    "check_isa": "10/10 units Wave64 zero spill (gemm_prefill<64,64,4,4,128,true,true,true>: 84 VGPR, 16384 B LDS, priv=0)",
+    "ctest": "16/16 passed",
+    "unittest": "124 OK (5 skipped)",
+    "check_interleaved": true,
+    "gpu_smoke": true,
+    "verify_gpu_trace_last_top1": [51986, 51986],
+    "verify_gpu_trace_cosine": 0.9963678817260763,
+    "verify_chunking_m513": {"chunk4_max_abs": 0.0, "chunk_full_max_abs": 0.0, "top1": 327},
+    "test_dflash_adaptive": {"dflash_parity_ok": true, "ring_wrap_2048_exact": true, "forced_cases_exact": true}
+  }
+}
