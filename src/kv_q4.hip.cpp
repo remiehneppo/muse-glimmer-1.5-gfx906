@@ -269,7 +269,6 @@ int main() {
 
         Event ev0, ev1;
         enum class Mode { Legacy, Wave, Half, Int8 };
-        std::vector<float> wave_output;
         auto run_bench = [&](int heads_per_block, int ctx_len, Mode mode) {
             if ((mode == Mode::Int8 && heads_per_block != 16) ||
                 (mode == Mode::Half && heads_per_block != 8 && heads_per_block != 16))
@@ -278,16 +277,16 @@ int main() {
             int splits = adaptive_splits(pos, true).global;
             bool wave = mode == Mode::Wave;
             bool tiled = mode == Mode::Half || mode == Mode::Int8;
-            auto launch = [&](int pos, int splits) {
+            auto launch = [&](int pos, int splits, Mode variant) {
                 dim3 g(kNumQHeads / heads_per_block, 1, splits);
-                if (tiled) {
-                    auto kernel = mode == Mode::Int8 ? gqa_tile_attention_q4<16, true>
+                if (variant == Mode::Half || variant == Mode::Int8) {
+                    auto kernel = variant == Mode::Int8 ? gqa_tile_attention_q4<16, true>
                                   : heads_per_block == 8 ? gqa_tile_attention_q4<8>
                                                          : gqa_tile_attention_q4<16>;
                     hipLaunchKernelGGL(kernel, g, heads_per_block * 16, 0, stream.handle,
                                        d_bq.as<float>(), d_bk.as<KvQ4Group>(), d_bv.as<KvQ4Group>(),
                                        d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(), pos, splits);
-                } else if (wave) {
+                } else if (variant == Mode::Wave) {
                     launch_wave_attention(stream.handle, d_bq.as<float>(), d_bk.as<KvQ4Group>(),
                                           d_bv.as<KvQ4Group>(), d_pm.as<float>(), d_pl.as<float>(),
                                           d_po.as<float>(), pos, nullptr, max_context, false, splits);
@@ -321,7 +320,7 @@ int main() {
 
             // CPU reference at an odd split boundary. Measure the lossy candidates
             // separately so their drift cannot relax the runtime parity gate.
-            launch(kParityPos, adaptive_splits(kParityPos, true).global);
+            launch(kParityPos, adaptive_splits(kParityPos, true).global, mode);
             auto parity = read_output();
             auto kerr = error(parity, ref_dec_out);
             const auto &expected = mode == Mode::Half ? ref_half
@@ -330,11 +329,12 @@ int main() {
             if (arithmetic.rel_l2 > 1e-5)
                 throw std::runtime_error("attention_global_q4 kernel mismatch");
 
-            auto launch_once = [&]() { launch(pos, splits); };
+            // Use a fresh reference for this length, independent of benchmark order.
+            launch(pos, splits, Mode::Wave);
+            auto wave_output = read_output();
+            auto launch_once = [&]() { launch(pos, splits, mode); };
             launch_once();
             auto actual = read_output();
-            if (wave)
-                wave_output = actual;
             auto drift = error(actual, wave_output);
             if (!tiled && drift.rel_l2 > 1e-5)
                 throw std::runtime_error("Q4 mismatch at length " + std::to_string(ctx_len));
@@ -362,6 +362,7 @@ int main() {
                       << ",\"wave\":" << wave << ",\"heads_per_block\":" << heads_per_block
                       << ",\"fdot2\":" << (mode == Mode::Half)
                       << ",\"sdot4\":" << (mode == Mode::Int8)
+                      << ",\"parity_ctx_len\":" << kParityPos + 1
                       << ",\"arithmetic_rel_l2\":" << std::scientific << arithmetic.rel_l2
                       << ",\"vs_wave_rel_l2\":" << std::scientific << drift.rel_l2
                       << ",\"ctx_len\":" << ctx_len << ",\"splits\":" << splits
