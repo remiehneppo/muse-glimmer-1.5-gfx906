@@ -59,6 +59,10 @@ grep -q 'tiled_lm_head_greedy_stage1' "$out/muse_run.metadata"
 # The runtime shares K/V across two heads without rounding Q. Check the
 # compensated dot2 candidates in the benchmark itself, not just the probe.
 grep -q 'wave_attentionI6__halfLi2ELb0E' "$out/muse_run.metadata"
+if grep -Eq 'wave_attentionI6__halfLi[24]ELb1E' "$out/muse_run.metadata"; then
+    echo "unexpected benchmark-only paired query in muse_run" >&2
+    exit 1
+fi
 for heads in 2 4; do
     awk -v name="wave_attentionI6__halfLi${heads}ELb1E" '
         />:/ {active = index($0, name)}

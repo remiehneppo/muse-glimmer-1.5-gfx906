@@ -62,6 +62,8 @@ build-native-hip/muse-kv-q4 > .local/kv-q4-hip.jsonl
 build-native-hip/muse-lm-head > .local/lm-head-hip.jsonl
 ~~~
 
+Trong kết quả `muse-attn`, `wave=1` chỉ đường Wave64, `heads_per_block` là số Q head dùng chung K/V và `fdot2=1` chỉ biến thể thử nghiệm dùng cặp FP16 có bù sai số. Thời gian gồm cả reduce khi có nhiều split. Bài kiểm cũng so từng bit các giá trị trung gian của đường runtime dùng vị trí trên GPU với kernel một head dùng vị trí truyền trực tiếp. [Báo cáo P9-01](results/p9-01-mi50.md) giải thích lựa chọn cho runtime.
+
 ## Tải checkpoint, tokenizer và chuyển đổi `.mi50`
 
 [tools/target.json](../tools/target.json) ghim revision nguồn `meta-models/Muse-Glimmer-1.5-30B-INT4` (`a40eef960bfbb0afd41ced4ba1fc168f46d968bf`).
