@@ -148,25 +148,30 @@ __global__ void tiled_lm_head_greedy_stage1(const uint32_t *codes, const Params 
         total += (dot + sums[g] * float(p.offset)) * float(p.scale);
     }
 
-    __shared__ float sv[16];
-    __shared__ int32_t si[16];
-    if (lane == 0) {
-        sv[row_in_block] = valid ? softcap_logit(total * (*sx)) : -INFINITY;
-        si[row_in_block] = valid ? row : INT32_MAX;
+    // Only multiples of 8 hold complete dots. Merge adjacent ranges
+    // in increasing row order so equality always keeps the lower ID.
+    float best = valid ? softcap_logit(total * (*sx)) : -INFINITY;
+    int id = valid ? row : INT32_MAX;
+#pragma unroll
+    for (int delta = 8; delta <= 32; delta *= 2) {
+        float other = __shfl_down(best, delta, 64);
+        int other_id = __shfl_down(id, delta, 64);
+        if (other > best) {
+            best = other;
+            id = other_id;
+        }
+    }
+    __shared__ float upper_val;
+    __shared__ int upper_id;
+    if (threadIdx.x == 64) {
+        upper_val = best;
+        upper_id = id;
     }
     __syncthreads();
-
     if (threadIdx.x == 0) {
-        float bv = sv[0];
-        int32_t bi = si[0];
-        for (int r = 1; r < 16; ++r) {
-            if (sv[r] > bv || (sv[r] == bv && si[r] < bi)) {
-                bv = sv[r];
-                bi = si[r];
-            }
-        }
-        block_vals[blockIdx.x] = bv;
-        block_ids[blockIdx.x] = bi;
+        bool upper = upper_val > best;
+        block_vals[blockIdx.x] = upper ? upper_val : best;
+        block_ids[blockIdx.x] = upper ? upper_id : id;
     }
 }
 

@@ -353,8 +353,10 @@ public:
         size_t off_emb_m = plan_weight(base + "embed_tokens.meta", DtypeF16, {vocab, 26, 2});
         // Pad only the physical layout. Upload verification and all output
         // strides still use the original vocabulary.
-        constexpr size_t pad_codes = (kPaddedVocab - vocab) * 3328;
-        constexpr size_t pad_meta = (kPaddedVocab - vocab) * 26 * sizeof(Params);
+        constexpr size_t head_code_bytes = WorkspacePlan::kHidden / 2;
+        constexpr size_t head_meta_bytes = WorkspacePlan::kHidden / 256 * sizeof(Params);
+        constexpr size_t pad_codes = (kPaddedVocab - vocab) * head_code_bytes;
+        constexpr size_t pad_meta = (kPaddedVocab - vocab) * head_meta_bytes;
         size_t off_head_c = plan_weight("lm_head.codes", DtypeU8, {vocab, 3328});
         w_cursor = checked_add(w_cursor, pad_codes);
         size_t off_head_m = plan_weight("lm_head.meta", DtypeF16, {vocab, 26, 2});
@@ -440,8 +442,8 @@ public:
         {
             Buffer temp;
             temp.allocate(kRepackBytes);
-            HIP(hipMemsetAsync(w_ptr(off_head_c + vocab * 3328), 0, pad_codes, stream_.handle));
-            HIP(hipMemsetAsync(w_ptr(off_head_m + vocab * 26 * sizeof(Params)), 0, pad_meta,
+            HIP(hipMemsetAsync(w_ptr(off_head_c + vocab * head_code_bytes), 0, pad_codes, stream_.handle));
+            HIP(hipMemsetAsync(w_ptr(off_head_m + vocab * head_meta_bytes), 0, pad_meta,
                                stream_.handle));
             repack_projection(stream_.handle, w_ptr(off_head_c), w_ptr(off_head_m), kPaddedVocab,
                               WorkspacePlan::kHidden, temp.ptr);

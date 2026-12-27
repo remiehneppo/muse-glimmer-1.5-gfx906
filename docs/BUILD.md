@@ -46,7 +46,7 @@ ctest --test-dir build-native-hip --output-on-failure
 ./tools/check-isa.sh build-native-hip/isa
 ~~~
 
-[check-isa.sh](../tools/check-isa.sh) biên dịch mã thiết bị của `probe`, `unpack`, `norm`, `swiglu`, `gemm` và `w4a16`; kiểm `gfx906`, `Wave64`, `v_dot2_f32_f16`, `v_dot4_i32_i8`, wide loads và xác nhận 0 register spill (`private_segment_fixed_size == 0`) trên toàn bộ kernel `small_m_gemm`, `gemm_prefill` được dispatch và `w4a16_gemm`.
+[check-isa.sh](../tools/check-isa.sh) biên dịch mã thiết bị của cả 10 đơn vị HIP, gồm cả `muse_run`. Mỗi kernel phải đạt `gfx906`, `Wave64` và `private_segment_fixed_size == 0`. Script còn kiểm tra `v_dot2_f32_f16`, `v_dot4_i32_i8` và wide loads. Chạy `build-native-hip/muse-lm-head` để so từng bit của 202.048 logits và từng kết quả greedy cục bộ sau repack với đường tham chiếu theo hàng.
 
 Khi chạy trực tiếp trên MI50:
 
