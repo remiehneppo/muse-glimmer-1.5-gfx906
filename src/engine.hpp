@@ -150,7 +150,6 @@ struct DFlashStats {
 };
 
 class MuseEngine {
-    static constexpr int kGlobalQ4HeadsPerBlock = 8;
     Plan plan_;
     KvMode kv_mode_;
     const bool adaptive_split_k_;
@@ -276,25 +275,9 @@ class MuseEngine {
                                   splits);
             return;
         }
-        constexpr bool q4 = std::is_same_v<KV, KvQ4Group>;
-        constexpr int heads = q4 ? kGlobalQ4HeadsPerBlock : 4;
-        dim3 grid(kNumQHeads / heads, m, splits), block(heads * 64);
-        const float *gate = splits == 1 ? qkvg : nullptr;
-        if constexpr (q4) {
-            if (device_pos)
-                hipLaunchKernelGGL(attention_global_q4_devpos<heads>, grid, block, 0, stream_.handle, q,
-                                   k, v, gate, out, pm, pl, po, device_pos, slots, splits);
-            else
-                hipLaunchKernelGGL(attention_global_q4<heads>, grid, block, 0, stream_.handle, q, k, v,
-                                   gate, out, pm, pl, po, pos, m, slots, splits);
-        } else {
-            if (device_pos)
-                hipLaunchKernelGGL(attention_fp16_devpos<heads>, grid, block, 0, stream_.handle, q, k,
-                                   v, gate, out, pm, pl, po, device_pos, slots, local, splits);
-            else
-                hipLaunchKernelGGL(attention_fp16<heads>, grid, block, 0, stream_.handle, q, k, v, gate,
-                                   out, pm, pl, po, pos, m, slots, local, splits);
-        }
+        hipLaunchKernelGGL(ordered_attention<KV>, dim3(kNumQHeads, 1, splits), kOrderedThreads,
+                           0, stream_.handle, q, k, v, splits == 1 ? qkvg : nullptr, out, pm, pl, po,
+                           pos, device_pos, slots, local, splits);
     }
 
     // The single-CU reduction wins for four splits. LoRA needs the

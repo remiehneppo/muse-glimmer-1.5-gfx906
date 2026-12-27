@@ -935,7 +935,7 @@ class EngineConfig:
     mode: str = "grouped"
     kv_mode: str = "q4"
     capacity: int = 8192
-    chunk: int = 128
+    chunk: int = 512
     max_tokens: int = 512
     temp: float = 0.0
     top_k: int = 0

@@ -16,6 +16,139 @@ template <int Lanes> __device__ __forceinline__ float prefill_score(float x) {
 
 constexpr int kHeadsPerKV = kNumQHeads / kNumKVHeads;
 
+template <typename KV>
+__device__ inline float read_attention_kv(const KV *p, int row, int d) {
+    if constexpr (std::is_same_v<KV, __half>)
+        return __half2float(p[row * kHeadDim + d]);
+    else
+        return kv_q4_dequant_elem(p[row * kKvQ4GroupsPerHead + d / kKvQ4GroupSize],
+                                  d % kKvQ4GroupSize);
+}
+
+// Fixed schedule: parallelize scores and running maxima, never the FP32
+// recurrence over keys. A decode partition holds at most 2048 keys.
+constexpr int kOrderedThreads = 512;
+template <typename KV>
+__global__ __launch_bounds__(kOrderedThreads) void ordered_attention(
+    const float *q, const KV *keys, const KV *values, const float *gate, float *out, float *pm,
+    float *pl, float *po, int pos, const int32_t *device_pos, int slots, bool local, int splits) {
+    constexpr int lanes = 8, tile = kHeadDim / lanes;
+    constexpr int limit = kPartitionKeys, waves = kOrderedThreads / 64;
+    static_assert(limit == kOrderedThreads * 4 && window <= limit);
+    int head = blockIdx.x, tok = blockIdx.y, seg = blockIdx.z;
+    int kv = head / kHeadsPerKV, d = threadIdx.x, lane = d % lanes;
+    int idx = tok * kNumQHeads + head;
+    auto span = key_span((device_pos ? *device_pos : pos) + tok, local, seg, splits);
+    int start = local ? span.first % slots : span.first;
+    auto row = [&](int t) {
+        int key = start + t;
+        return (key >= slots ? key - slots : key) * kNumKVHeads + kv;
+    };
+    float query[tile];
+#pragma unroll
+    for (int i = 0; i < tile; ++i)
+        query[i] = q[idx * kHeadDim + lane + i * lanes] * kInvSqrtHeadDim;
+    __shared__ float scores[limit];
+    for (int t = d / lanes; t < span.length; t += blockDim.x / lanes) {
+        float dot[tile];
+#pragma unroll
+        for (int i = 0; i < tile; ++i)
+            dot[i] = query[i] * read_attention_kv(keys, row(t), lane + i * lanes);
+#pragma unroll
+        for (int z = tile / 2; z; z >>= 1)
+#pragma unroll
+            for (int i = 0; i < z; ++i)
+                dot[i] += dot[i + z];
+        float score = sum_eight_score(dot[0]);
+        if (!lane)
+            scores[t] = score;
+    }
+    __syncthreads();
+    // Each lane owns four consecutive scores. Scan inside each Wave64,
+    // then fold in all earlier waves to get the previous maximum.
+    __shared__ float scales[limit], maxima[waves];
+    float x[4], top = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        x[i] = 4 * d + i < span.length ? scores[4 * d + i] : -INFINITY;
+        top = fmaxf(top, x[i]);
+    }
+#pragma unroll
+    for (int delta = 1; delta < 64; delta *= 2) {
+        float prev = __shfl_up(top, delta);
+        if (d % 64 >= delta)
+            top = fmaxf(top, prev);
+    }
+    if (d % 64 == 63)
+        maxima[d / 64] = top;
+    __syncthreads();
+    float peak = __shfl_up(top, 1);
+    if (d % 64 == 0)
+        peak = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < waves; ++i)
+        if (i < d / 64)
+            peak = fmaxf(peak, maxima[i]);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float next = fmaxf(peak, x[i]);
+        float weight = expf(-fabsf(peak - x[i]));
+        scales[4 * d + i] = x[i] > peak ? weight : 1;
+        scores[4 * d + i] = x[i] > peak ? 1 : weight;
+        peak = next;
+    }
+    __syncthreads();
+    // All eight waves stage V. Only the first two update the 128
+    // components, preserving the sequential softmax recurrence.
+    constexpr int size = std::is_same_v<KV, __half> ? 64 : 16;
+    constexpr int rows = kOrderedThreads / kHeadDim;
+    __shared__ float vs[size][kHeadDim];
+    float sum = 0, acc = 0;
+    int t = 0;
+    for (; t + size <= span.length; t += size) {
+        float batch[size / rows];
+#pragma unroll
+        for (int j = 0; j < size / rows; ++j)
+            batch[j] = read_attention_kv(values, row(t + rows * j + d / kHeadDim), d % kHeadDim);
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < size / rows; ++j)
+            vs[rows * j + d / kHeadDim][d % kHeadDim] = batch[j];
+        __syncthreads();
+        if (d < kHeadDim) {
+#pragma unroll
+            for (int i = 0; i < size; ++i) {
+                sum = sum * scales[t + i] + scores[t + i];
+                acc = acc * scales[t + i] + scores[t + i] * vs[i][d];
+            }
+        }
+    }
+    if (d >= kHeadDim)
+        return;
+    peak = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < waves; ++i)
+        peak = fmaxf(peak, maxima[i]);
+    for (; t < span.length; ++t) {
+        float scale = scales[t], p = scores[t];
+        sum = sum * scale + p;
+        acc = acc * scale + p * read_attention_kv(values, row(t), d);
+    }
+    if (splits == 1) {
+        float a = acc * (sum > 0 ? 1.0f / sum : 0);
+        if (gate)
+            a *= 1.0f / (1.0f + expf(-gate[tok * kQkvgCols + 4608 + head * kHeadDim + d]));
+        out[idx * kHeadDim + d] = a;
+    } else {
+        int o = idx * splits + seg;
+        if (!d) {
+            pm[o] = peak;
+            pl[o] = sum;
+        }
+        po[o * kHeadDim + d] = acc;
+    }
+}
+
 // One block per (KV head, query tile, partition). Dequantize a tile
 // once for all 16 query heads. Keep the original online softmax order.
 template <typename KV, int Lanes, int TileQ = 1, bool Paired = false>
@@ -64,21 +197,14 @@ __global__ __launch_bounds__(kHeadsPerKV * Lanes * TileQ) void prefill_attention
             return (d / 16) * 16 + (d % 8) * 2 + (d / 8) % 2;
         return d;
     };
-    auto load = [](const KV *p, int row, int d) {
-        if constexpr (std::is_same_v<KV, __half>)
-            return __half2float(p[row * kHeadDim + d]);
-        else
-            return kv_q4_dequant_elem(p[row * kKvQ4GroupsPerHead + d / kKvQ4GroupSize],
-                                      d % kKvQ4GroupSize);
-    };
     for (int off = 0; off < length; off += tile) {
         int count = min(tile, length - off);
         for (int i = threadIdx.x; i < count * kHeadDim; i += kHeadsPerKV * Lanes * TileQ) {
             int t = i / kHeadDim, d = i % kHeadDim;
             int key = base + off + t;
             int row = (key >= slots ? key - slots : key) * kNumKVHeads + kv_head;
-            keys[t][slot(d)] = load(k_cache, row, d);
-            values[t][slot(d)] = load(v_cache, row, d);
+            keys[t][slot(d)] = read_attention_kv(k_cache, row, d);
+            values[t][slot(d)] = read_attention_kv(v_cache, row, d);
         }
         __syncthreads();
         int lo = TileQ == 1 ? 0 : visible.first - begin - off;

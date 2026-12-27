@@ -75,7 +75,7 @@ template <class KV> void check_prefill(int pos, int m, int splits, bool local) {
     upload(v, values, stream);
     size_t bytes = size_t(count) * (kHeadDim + 2) * sizeof(float);
     states.allocate(bytes);
-    constexpr int reference_mode = -1, runtime_mode = 0;
+    constexpr int ordered_mode = -2, reference_mode = -1, runtime_mode = 0;
     auto run = [&](int tile, bool paired = false) {
         if (paired && (!std::is_same_v<KV, __half> || (tile != 4 && tile != 8)))
             throw std::invalid_argument("paired prefill requires FP16 and TileQ 4 or 8");
@@ -83,7 +83,12 @@ template <class KV> void check_prefill(int pos, int m, int splits, bool local) {
         // With one partition, the gated output replaces the unused partials.
         float *out = splits == 1 ? po : nullptr;
         HIP(hipMemsetAsync(states.ptr, 0, bytes, stream));
-        if (tile == 2 || tile == 4 || tile == 8) {
+        if (tile == ordered_mode) {
+            hipLaunchKernelGGL(ordered_attention<KV>, dim3(kNumQHeads, m, splits),
+                               kOrderedThreads, 0, stream,
+                               q.as<float>(), k.as<KV>(), v.as<KV>(), g.as<float>(), out, pm, pl, po,
+                               pos, nullptr, slots, local, splits);
+        } else if (tile == 2 || tile == 4 || tile == 8) {
             auto kernel = tile == 2 ? prefill_attention<KV, 8, 2>
                                     : (tile == 4 ? prefill_attention<KV, 8, 4>
                                                  : prefill_attention<KV, 8, 8>);
@@ -115,7 +120,7 @@ template <class KV> void check_prefill(int pos, int m, int splits, bool local) {
         return data;
     };
     auto reference = run(reference_mode);
-    for (int tile : {runtime_mode, 2, 4, 8})
+    for (int tile : {runtime_mode, ordered_mode, 2, 4, 8})
         if (std::memcmp(run(tile).data(), reference.data(), bytes) != 0)
             throw std::runtime_error("prefill attention differs at pos " + std::to_string(pos) +
                                      " tile=" + std::to_string(tile) +
@@ -397,6 +402,8 @@ int main() {
     try {
         require_mi50();
         check_prefill<__half>(0, 97, 1, true);
+        check_prefill<__half>(4096, 1, 1, true);
+        check_prefill<KvQ4Group>(8191, 1, 4, false);
         check_prefill<__half>(4103, 13, 3, true);
         check_prefill<KvQ4Group>(0, 9, 4, false);
         check_prefill<__half>(4500, 7, 1, true);

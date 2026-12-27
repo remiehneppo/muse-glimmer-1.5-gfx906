@@ -4,8 +4,9 @@
 namespace muse {
 // A chunk already has parallelism across query tokens. Bound its scratch by using
 // one global partition per 2048 keys and one partition for the whole SWA window.
+constexpr int kPartitionKeys = 2048;
 constexpr int prefill_splits(int last_pos) {
-    return last_pos / 2048 + 1;
+    return last_pos / kPartitionKeys + 1;
 }
 
 struct AttentionSplits {
