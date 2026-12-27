@@ -185,6 +185,7 @@ class MuseEngine {
     std::array<LayerWeights, WorkspacePlan::kLayers> layers_{};
 
     std::string model_revision_;
+    StartupTiming startup_timing_{};
     double cold_start_ms_ = 0.0;
     size_t peak_vram_bytes_ = 0;
     size_t total_vram_bytes_ = 0;
@@ -438,9 +439,11 @@ public:
             layers_[i].post_ffn_norm = n_ptr(lo[i].pfn);
         }
 
-        upload_weights(cnt, weight_items, d_weights_.ptr, stream_.handle, verify_tensor_sha);
+        upload_weights(cnt, weight_items, d_weights_.ptr, stream_.handle, verify_tensor_sha,
+                       &startup_timing_);
 
         // Read and expand BF16 norms to FP32, then upload.
+        auto t_norms = std::chrono::steady_clock::now();
         std::vector<uint16_t> bf16_buf(WorkspacePlan::kHidden);
         std::vector<float> fp32_norms(align_up(n_cursor, 256) / sizeof(float), 0.0f);
         for (const auto &ni : norm_items) {
@@ -452,8 +455,12 @@ public:
         HIP(hipMemcpyAsync(d_norms_.ptr, fp32_norms.data(), align_up(n_cursor, 256),
                            hipMemcpyHostToDevice, stream_.handle));
         HIP(hipStreamSynchronize(stream_.handle));
+        startup_timing_.norms_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_norms)
+                .count();
 
         {
+            auto t_repack = std::chrono::steady_clock::now();
             Buffer temp;
             temp.allocate(kRepackBytes);
             HIP(hipMemsetAsync(w_ptr(off_head_c + vocab * head_code_bytes), 0, pad_codes, stream_.handle));
@@ -471,17 +478,23 @@ public:
                 pack(layer.dc, layer.dm, 6656, 19968);
             }
             HIP(hipStreamSynchronize(stream_.handle));
+            startup_timing_.repack_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                          t_repack)
+                    .count();
         }
 
         HIP(hipMemGetInfo(&dev_free, &dev_total));
         peak_vram_bytes_ = dev_total - dev_free;
         auto t1 = std::chrono::steady_clock::now();
         cold_start_ms_ = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        startup_timing_.total_ms = cold_start_ms_;
     }
 
     const Plan &plan() const { return plan_; }
     KvMode kv_mode() const { return kv_mode_; }
     double cold_start_ms() const { return cold_start_ms_; }
+    const StartupTiming &startup_timing() const { return startup_timing_; }
     size_t peak_vram_bytes() const { return peak_vram_bytes_; }
     size_t total_vram_bytes() const { return total_vram_bytes_; }
     const WorkspacePlan &workspace() const { return ws_; }
@@ -869,6 +882,41 @@ public:
                            size_t(vocab) * sizeof(float), hipMemcpyDeviceToHost, stream_.handle));
         HIP(hipStreamSynchronize(stream_.handle));
         return logits;
+    }
+
+    // Prefill ids[0..prefix_len) and dump M=1 decode logits for each position
+    // in [prefix_len, ids.size()) to a raw FP32 binary file. Returns per-step argmax IDs.
+    std::vector<int> dump_decode_logits(std::span<const int> ids, int prefix_len,
+                                        const std::string &out_bin_path) {
+        if (prefix_len < 1 || size_t(prefix_len) >= ids.size())
+            throw std::invalid_argument("prefix_len must satisfy 1 <= prefix_len < ids.size()");
+        reset();
+        plan_.validate(0, ids);
+        for (size_t off = 0; off < size_t(prefix_len); off += size_t(plan_.chunk)) {
+            size_t len = std::min(size_t(plan_.chunk), size_t(prefix_len) - off);
+            forward_chunk(int(off), ids.subspan(off, len), false, nullptr);
+        }
+        std::ofstream out(out_bin_path, std::ios::binary | std::ios::trunc);
+        if (!out)
+            throw std::runtime_error("cannot open logits output: " + out_bin_path);
+        std::vector<float> host_logits(vocab);
+        std::vector<int> top1_ids;
+        top1_ids.reserve(ids.size() - size_t(prefix_len));
+        for (size_t pos = size_t(prefix_len); pos < ids.size(); ++pos) {
+            forward_chunk(int(pos), ids.subspan(pos, 1), false, nullptr);
+            HIP(hipMemcpyAsync(host_logits.data(), scratch_ptr<float>(ws_.off_logits),
+                               size_t(vocab) * sizeof(float), hipMemcpyDeviceToHost,
+                               stream_.handle));
+            HIP(hipStreamSynchronize(stream_.handle));
+            out.write(reinterpret_cast<const char *>(host_logits.data()),
+                      static_cast<std::streamsize>(size_t(vocab) * sizeof(float)));
+            if (!out)
+                throw std::runtime_error("failed writing logits output: " + out_bin_path);
+            int best = int(std::max_element(host_logits.begin(), host_logits.end()) -
+                           host_logits.begin());
+            top1_ids.push_back(best);
+        }
+        return top1_ids;
     }
 
     // Sample 1 token from the last computed logits in `d_logits`. Only 4 bytes D2H in greedy and

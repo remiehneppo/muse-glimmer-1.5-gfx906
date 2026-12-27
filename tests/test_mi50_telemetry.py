@@ -1,0 +1,136 @@
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from tools import mi50_telemetry as tel
+
+
+class Mi50TelemetryTests(unittest.TestCase):
+    def _build_mock_sysfs(self, root: Path, power_file: str = "power1_input", umc_ue: int = 0):
+        dev = root / "card0" / "device"
+        hwmon = dev / "hwmon" / "hwmon4"
+        ras = dev / "ras"
+        hwmon.mkdir(parents=True)
+        ras.mkdir(parents=True)
+
+        (dev / "vendor").write_text("0x1002\n")
+        (dev / "device").write_text("0x66a0\n")
+        (dev / "vbios_version").write_text("113-D1640200-043\n")
+        (dev / "pp_dpm_sclk").write_text("0: 925Mhz\n1: 1556Mhz *\n2: 1800Mhz\n")
+        (dev / "pp_dpm_mclk").write_text("0: 350Mhz\n1: 1000Mhz *\n")
+        (dev / "pp_dpm_fclk").write_text("0: 550Mhz\n6: 1080Mhz *\n7: 1278Mhz\n")
+        (dev / "gpu_busy_percent").write_text("99\n")
+        (dev / "mem_busy_percent").write_text("55\n")
+
+        (hwmon / power_file).write_text("175000000\n")
+        (hwmon / "power1_cap").write_text("178000000\n")
+        (hwmon / "freq1_input").write_text("1556000000\n")
+        (hwmon / "freq2_input").write_text("1000000000\n")
+        (hwmon / "in0_input").write_text("950\n")
+        (hwmon / "temp1_input").write_text("42000\n")
+        (hwmon / "temp1_label").write_text("edge\n")
+        (hwmon / "temp2_input").write_text("64000\n")
+        (hwmon / "temp2_label").write_text("junction\n")
+        (hwmon / "temp3_input").write_text("58000\n")
+        (hwmon / "temp3_label").write_text("mem\n")
+
+        (ras / "umc_err_count").write_text(f"ue: {umc_ue}\nce: 0\n")
+        (ras / "gfx_err_count").write_text("ue: 0\nce: 0\n")
+        return dev
+
+    def test_parse_dpm_and_ras(self):
+        entries, active = tel.parse_dpm_table("0: 550Mhz\n6: 1080Mhz *\n7: 1278Mhz\n")
+        self.assertEqual(active, 1080)
+        self.assertEqual(len(entries), 3)
+        self.assertEqual(tel.parse_ras_counts("ue: 2\nce: 5\n"), {"ue": 2, "ce": 5})
+
+    def test_inspect_power_input_and_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._build_mock_sysfs(root, power_file="power1_input")
+            snap = tel.inspect_device(sysfs_root=root)
+            self.assertEqual(snap["power_source"], "power1_input")
+            self.assertAlmostEqual(snap["power_w"], 175.0)
+            self.assertAlmostEqual(snap["power_cap_w"], 178.0)
+            self.assertEqual(snap["active_mhz"]["fclk"], 1080)
+            self.assertTrue(snap["ecc_clean"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._build_mock_sysfs(root, power_file="power1_average", umc_ue=1)
+            snap = tel.inspect_device(sysfs_root=root)
+            self.assertEqual(snap["power_source"], "power1_average")
+            self.assertAlmostEqual(snap["power_w"], 175.0)
+            self.assertFalse(snap["ecc_clean"])
+
+    def test_summarize_energy_and_ecc_delta(self):
+        samples = [
+            {
+                "sclk_mhz": 1500.0,
+                "mclk_mhz": 1000.0,
+                "fclk_mhz": 1080.0,
+                "power_w": 170.0,
+                "vddgfx_mv": 940.0,
+                "temps_c": {"junction": 60.0},
+            },
+            {
+                "sclk_mhz": 1600.0,
+                "mclk_mhz": 1000.0,
+                "fclk_mhz": 1080.0,
+                "power_w": 180.0,
+                "vddgfx_mv": 950.0,
+                "temps_c": {"junction": 68.0},
+            },
+        ]
+        before = {"umc_err_count": {"ue": 0, "ce": 0}}
+        after_ok = {"umc_err_count": {"ue": 0, "ce": 0}}
+        summary = tel.summarize_samples(samples, 2.0, before, after_ok, tokens=100)
+        self.assertAlmostEqual(summary["power_mean_w"], 175.0)
+        self.assertAlmostEqual(summary["energy_j"], 350.0)
+        self.assertAlmostEqual(summary["j_per_tok"], 3.5)
+        self.assertAlmostEqual(summary["tok_per_j"], 100.0 / 350.0, places=5)
+        self.assertEqual(summary["junction_max_c"], 68.0)
+        self.assertTrue(summary["ecc_ok"])
+
+        after_bad = {"umc_err_count": {"ue": 0, "ce": 1}}
+        bad_summary = tel.summarize_samples(samples, 2.0, before, after_bad, tokens=100)
+        self.assertFalse(bad_summary["ecc_ok"])
+        self.assertEqual(bad_summary["ecc_delta"]["umc_err_count"]["ce"], 1)
+
+    def test_cli_inspect_and_ecc_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._build_mock_sysfs(root)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = tel.main(["--sysfs-root", str(root), "--inspect"])
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+            self.assertEqual(data["active_mhz"]["sclk"], 1556)
+
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc2 = tel.main(
+                    [
+                        "--sysfs-root",
+                        str(root),
+                        "--tokens",
+                        "16",
+                        "--",
+                        sys.executable,
+                        "-c",
+                        "print('ok')",
+                    ]
+                )
+            self.assertEqual(rc2, 0)
+            res = json.loads(buf2.getvalue())
+            self.assertTrue(res["ecc_ok"])
+            self.assertEqual(res["tokens"], 16)
+
+
+if __name__ == "__main__":
+    unittest.main()

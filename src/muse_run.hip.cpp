@@ -133,6 +133,48 @@ std::vector<int> make_repeated_prompt(const std::vector<int> &seed_ids, size_t t
     return out;
 }
 
+std::string format_startup_json(const StartupTiming &st) {
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(2) << ",\"startup\":{\"open_ms\":" << st.open_ms
+       << ",\"read_ms\":" << st.read_ms << ",\"sha256_ms\":" << st.sha256_ms
+       << ",\"h2d_ms\":" << st.h2d_ms << ",\"norms_ms\":" << st.norms_ms
+       << ",\"verify_rb_ms\":" << st.verify_rb_ms << ",\"repack_ms\":" << st.repack_ms
+       << ",\"total_ms\":" << st.total_ms << ",\"weight_bytes\":" << st.weight_bytes
+       << ",\"tensor_count\":" << st.tensor_count
+       << ",\"verify_sha\":" << (st.verify_sha ? "true" : "false") << "}";
+    return os.str();
+}
+
+std::vector<std::tuple<std::string, int, std::vector<int>>>
+parse_prompts_file(const std::string &path) {
+    std::ifstream f(path);
+    if (!f)
+        throw std::runtime_error("cannot open --eval-prompts-file: " + path);
+    std::vector<std::tuple<std::string, int, std::vector<int>>> out;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        auto first = line.find_first_not_of(" \t");
+        if (first == std::string::npos || line[first] == '#')
+            continue;
+        auto c1 = line.find(':', first);
+        if (c1 == std::string::npos || c1 == first)
+            throw std::invalid_argument("invalid prompt line (expected name:prefix_len:ids): " +
+                                        line);
+        auto c2 = line.find(':', c1 + 1);
+        if (c2 == std::string::npos || c2 == c1 + 1)
+            throw std::invalid_argument("invalid prompt line (missing prefix_len): " + line);
+        std::string name = line.substr(first, c1 - first);
+        int prefix_len = std::stoi(line.substr(c1 + 1, c2 - c1 - 1));
+        auto ids = parse_ids(line.substr(c2 + 1));
+        out.emplace_back(std::move(name), prefix_len, std::move(ids));
+    }
+    if (out.empty())
+        throw std::invalid_argument("empty --eval-prompts-file: " + path);
+    return out;
+}
+
 void print_bench_json(std::ostream &os, const std::string &mode_str, int capacity, int chunk,
                       const RunStats &stats, const std::vector<int> &out_ids, const std::string& extra = {}) {
     os << std::fixed << std::setprecision(2)
@@ -200,6 +242,9 @@ int main(int argc, char **argv) {
         std::string dump_dflash_dir;
         std::string eval_lora_dir;
         std::string eval_prompts_str;
+        std::string eval_decode_logits_dir;
+        std::string eval_prompts_file;
+        bool startup_breakdown = false;
         int draft_block = 16;
         int max_tokens = 32;
         int capacity = 8192;
@@ -300,6 +345,12 @@ int main(int argc, char **argv) {
                 eval_lora_dir = need("--eval-lora");
             else if (arg == "--eval-prompts")
                 eval_prompts_str = need("--eval-prompts");
+            else if (arg == "--eval-decode-logits")
+                eval_decode_logits_dir = need("--eval-decode-logits");
+            else if (arg == "--eval-prompts-file")
+                eval_prompts_file = need("--eval-prompts-file");
+            else if (arg == "--startup-breakdown")
+                startup_breakdown = true;
             else if (arg == "--verify-chunking")
                 verify_chunking = true;
             else if (arg == "--verify-sha")
@@ -371,7 +422,7 @@ int main(int argc, char **argv) {
             throw std::invalid_argument("invalid KV cache settings");
         if (model_path.empty())
             throw std::invalid_argument("--model is required");
-        if (ids_str.empty() && !serve && probe_pos < 0)
+        if (ids_str.empty() && !serve && probe_pos < 0 && eval_decode_logits_dir.empty())
             throw std::invalid_argument("--ids is required");
 
         chunk = std::min(chunk, capacity);
@@ -1013,6 +1064,41 @@ int main(int argc, char **argv) {
             return 0;
         }
 
+        if (!eval_decode_logits_dir.empty()) {
+            if (eval_prompts_file.empty())
+                throw std::invalid_argument("--eval-decode-logits requires --eval-prompts-file");
+            auto named_prompts = parse_prompts_file(eval_prompts_file);
+            std::filesystem::path out_dir(eval_decode_logits_dir);
+            std::filesystem::create_directories(out_dir);
+            std::cout << "{\"mode\":\"" << mode_str << "\",\"kv_mode\":\"" << kv_mode_str
+                      << "\",\"adaptive_split_k\":" << (adaptive_split_k ? "true" : "false")
+                      << ",\"chunk\":" << chunk << ",\"capacity\":" << capacity
+                      << ",\"prompts\":[";
+            for (size_t i = 0; i < named_prompts.size(); ++i) {
+                const auto &[pname, prefix_len, pids] = named_prompts[i];
+                std::string logits_file = pname + "_logits.bin";
+                auto top1_ids = engine.dump_decode_logits(pids, prefix_len,
+                                                          (out_dir / logits_file).string());
+                engine.reset();
+                std::vector<int> prefix_ids(pids.begin(), pids.begin() + prefix_len);
+                auto greedy_ids =
+                    engine.generate_tokens(prefix_ids, max_tokens, SamplerConfig{});
+                if (i)
+                    std::cout << ",";
+                std::cout << "{\"name\":\"" << pname << "\",\"prefix_len\":" << prefix_len
+                          << ",\"decode_steps\":" << top1_ids.size()
+                          << ",\"logits_file\":\"" << logits_file << "\",\"top1_ids\":[";
+                for (size_t j = 0; j < top1_ids.size(); ++j)
+                    std::cout << (j ? "," : "") << top1_ids[j];
+                std::cout << "],\"greedy_ids\":[";
+                for (size_t j = 0; j < greedy_ids.size(); ++j)
+                    std::cout << (j ? "," : "") << greedy_ids[j];
+                std::cout << "]}";
+            }
+            std::cout << "]}\n";
+            return 0;
+        }
+
         if (serve) {
 
             SessionCache cache(size_t(ram_mib) << 20, max_sessions, block_tokens, min_tokens, lz4);
@@ -1157,6 +1243,8 @@ int main(int argc, char **argv) {
                               << ",\"evictions\":" << cache.evictions() << ",\"save_ms\":" << save_ms
                               << ",\"suffix_ms\":" << suffix_ms << ",\"restore_ms\":" << restore_ms
                               << ",\"cached_tokens\":" << st.prompt_tokens - st.prefill_tokens_run;
+                    if (startup_breakdown)
+                        extra << format_startup_json(engine.startup_timing());
                     print_bench_json(std::cout, mode_str, capacity, chunk, st, out_ids, extra.str());
                     std::cout.flush();
                 } catch (const std::exception &e) {
@@ -1332,7 +1420,9 @@ int main(int argc, char **argv) {
         out_ids = engine.generate_tokens(ids, max_tokens, sampler, &stats);
 
         if (bench) {
-            print_bench_json(std::cout, mode_str, capacity, chunk, stats, out_ids);
+            std::string extra =
+                startup_breakdown ? format_startup_json(engine.startup_timing()) : std::string{};
+            print_bench_json(std::cout, mode_str, capacity, chunk, stats, out_ids, extra);
         } else {
             for (size_t i = 0; i < out_ids.size(); ++i) {
                 if (i)
