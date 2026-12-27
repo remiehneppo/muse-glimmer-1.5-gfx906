@@ -56,7 +56,7 @@ struct WorkspacePlan {
     int capacity = 0;
     int chunk = 0;
     int ring = 0;
-    int max_splits = 0;
+    size_t split_states = 0;
     KvMode kv_mode = KvMode::Fp16;
 
     size_t weights_bytes = 0;
@@ -109,7 +109,6 @@ struct WorkspacePlan {
         w.capacity = plan.capacity;
         w.chunk = plan.chunk;
         w.ring = plan.ring;
-        w.max_splits = decode_splits(plan.capacity - 1);
         w.kv_mode = kv_mode;
         w.weights_bytes = align_up(weights_bytes, kAlign);
         w.headroom_bytes = headroom_bytes;
@@ -160,10 +159,14 @@ struct WorkspacePlan {
         w.off_qkvg = alloc_attn(checked_mul(m, kQkvgCols * sizeof(float)));
         w.off_q = alloc_attn(checked_mul(m, kQCols * sizeof(float)));
         w.off_attn_out = alloc_attn(checked_mul(m, kQCols * sizeof(float)));
-        size_t split_states = checked_mul(checked_mul(m, kQHeads), size_t(w.max_splits));
-        w.off_splitk_m = alloc_attn(checked_mul(split_states, sizeof(float)));
-        w.off_splitk_l = alloc_attn(checked_mul(split_states, sizeof(float)));
-        w.off_splitk_o = alloc_attn(checked_mul(split_states, kHeadDim * sizeof(float)));
+        // Prefill and M=1 reuse the same partial buffers on one stream.
+        const auto decode = adaptive_splits(plan.capacity - 1);
+        size_t prefill = checked_mul(m, size_t(prefill_splits(plan.capacity - 1)));
+        size_t single = size_t(std::max(decode.local, decode.global));
+        w.split_states = checked_mul(kQHeads, std::max(prefill, single));
+        w.off_splitk_m = alloc_attn(checked_mul(w.split_states, sizeof(float)));
+        w.off_splitk_l = alloc_attn(checked_mul(w.split_states, sizeof(float)));
+        w.off_splitk_o = alloc_attn(checked_mul(w.split_states, kHeadDim * sizeof(float)));
         w.off_o_out = alloc_attn(checked_mul(m, kHidden * sizeof(float)));
 
         // FFN sub-arena (reuses stage_base)

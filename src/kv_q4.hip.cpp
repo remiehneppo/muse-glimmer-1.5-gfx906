@@ -1,9 +1,10 @@
 #include "bench_stats.hpp"
 #include "device.hpp"
 #include "hip_bench.hpp"
-#include "kv_q4_kernels.hpp"
+#include "wave_attention.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <random>
@@ -182,13 +183,40 @@ int main() {
         upload(d_bq, h_bq, stream.handle);
         upload(d_bqkvg, h_bqkvg, stream.handle);
         d_bout.allocate(kNumQHeads * kHeadDim * sizeof(float));
-        int max_splits = decode_splits(kMaxBenchCtx - 1);
+        int max_splits = adaptive_splits(kMaxBenchCtx - 1).global;
         d_pm.allocate(size_t(kNumQHeads) * max_splits * sizeof(float));
         d_pl.allocate(size_t(kNumQHeads) * max_splits * sizeof(float));
         d_po.allocate(size_t(kNumQHeads) * max_splits * kHeadDim * sizeof(float));
 
-        // Parity at pos = 4095 (splits = 2, partial segment coverage)
-        constexpr int kParityPos = 4095;
+        // Compare all split states before reduction, including short tails.
+        for (int pos : {4096, 8192, 65536, kMaxBenchCtx - 1}) {
+            int sp = adaptive_splits(pos).global;
+            size_t count = size_t(kNumQHeads) * sp;
+            auto partials = [&](auto kernel, int heads) {
+                std::vector<float> result(count * (2 + kHeadDim));
+                hipLaunchKernelGGL(kernel, dim3(kNumQHeads / heads, 1, sp), 64, 0, stream.handle,
+                                   d_bq.as<float>(), d_bk.as<KvQ4Group>(), d_bv.as<KvQ4Group>(),
+                                   d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(), pos, nullptr,
+                                   kMaxBenchCtx, false, sp);
+                HIP(hipGetLastError());
+                auto read = [&](Buffer &buf, size_t offset, size_t size) {
+                    HIP(hipMemcpyAsync(result.data() + offset, buf.ptr, size * sizeof(float),
+                                       hipMemcpyDeviceToHost, stream.handle));
+                };
+                read(d_pm, 0, count);
+                read(d_pl, count, count);
+                read(d_po, 2 * count, count * kHeadDim);
+                HIP(hipStreamSynchronize(stream.handle));
+                return result;
+            };
+            auto one = partials(wave_attention<KvQ4Group>, 1);
+            auto pair = partials(wave_attention<KvQ4Group, 2>, 2);
+            if (std::memcmp(one.data(), pair.data(), one.size() * sizeof(float)))
+                throw std::runtime_error("paired Q4 attention differs at pos " + std::to_string(pos));
+        }
+
+        // Parity against decoded Q4 at a non-divisible split boundary.
+        constexpr int kParityPos = 8192;
         std::vector<float> ref_dec_out, ref_raw_out;
         {
             std::vector<float> k_sub(h_dec_k.begin(),
@@ -206,14 +234,18 @@ int main() {
         auto quant_err = error(ref_dec_out, ref_raw_out);
 
         Event ev0, ev1;
-        auto run_bench = [&](int heads_per_block, int ctx_len) {
+        auto run_bench = [&](int heads_per_block, int ctx_len, bool wave = false) {
             int pos = ctx_len - 1;
-            int splits = decode_splits(pos);
+            int splits = adaptive_splits(pos).global;
             auto launch_once = [&]() {
                 dim3 g(kNumQHeads / heads_per_block, 1, splits);
                 dim3 b(heads_per_block * 64);
                 const float *gate_in = (splits == 1) ? d_bqkvg.as<float>() : nullptr;
-                if (heads_per_block == 1)
+                if (wave)
+                    launch_wave_attention(stream.handle, d_bq.as<float>(), d_bk.as<KvQ4Group>(),
+                                          d_bv.as<KvQ4Group>(), d_pm.as<float>(), d_pl.as<float>(),
+                                          d_po.as<float>(), pos, nullptr, kMaxBenchCtx, false, splits);
+                else if (heads_per_block == 1)
                     hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_global_q4<1>), g, b, 0,
                                        stream.handle, d_bq.as<float>(), d_bk.as<KvQ4Group>(),
                                        d_bv.as<KvQ4Group>(), gate_in, d_bout.as<float>(),
@@ -238,20 +270,25 @@ int main() {
                                        d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(), pos,
                                        1, kMaxBenchCtx, splits);
                 if (splits > 1) {
-                    hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, 1), dim3(64), 0,
+                    hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, 1), kHeadDim, 0,
                                        stream.handle, d_pm.as<float>(), d_pl.as<float>(),
-                                       d_po.as<float>(), d_bqkvg.as<float>(), d_bout.as<float>(),
-                                       1, splits);
+                                       d_po.as<float>(), d_bqkvg.as<float>(), d_bout.as<float>(), 1,
+                                       splits);
                 }
             };
 
             // Parity check against CPU decoded-KV reference at kParityPos
             {
                 int saved_pos = kParityPos;
-                int sp = decode_splits(saved_pos);
+                int sp = adaptive_splits(saved_pos).global;
                 dim3 g(kNumQHeads / heads_per_block, 1, sp);
                 dim3 b(heads_per_block * 64);
-                if (heads_per_block == 1)
+                if (wave)
+                    launch_wave_attention(stream.handle, d_bq.as<float>(), d_bk.as<KvQ4Group>(),
+                                          d_bv.as<KvQ4Group>(), d_pm.as<float>(), d_pl.as<float>(),
+                                          d_po.as<float>(), saved_pos, nullptr, kMaxBenchCtx, false,
+                                          sp);
+                else if (heads_per_block == 1)
                     hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_global_q4<1>), g, b, 0,
                                        stream.handle, d_bq.as<float>(), d_bk.as<KvQ4Group>(),
                                        d_bv.as<KvQ4Group>(), nullptr, d_bout.as<float>(),
@@ -275,10 +312,9 @@ int main() {
                                        d_bv.as<KvQ4Group>(), nullptr, d_bout.as<float>(),
                                        d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(),
                                        saved_pos, 1, kMaxBenchCtx, sp);
-                hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, 1), dim3(64), 0,
-                                   stream.handle, d_pm.as<float>(), d_pl.as<float>(),
-                                   d_po.as<float>(), d_bqkvg.as<float>(), d_bout.as<float>(), 1,
-                                   sp);
+                hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, 1), kHeadDim, 0,
+                                   stream.handle, d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(),
+                                   d_bqkvg.as<float>(), d_bout.as<float>(), 1, sp);
                 std::vector<float> gpu_out(kNumQHeads * kHeadDim);
                 HIP(hipMemcpyAsync(gpu_out.data(), d_bout.ptr, gpu_out.size() * sizeof(float),
                                    hipMemcpyDeviceToHost, stream.handle));
@@ -307,17 +343,17 @@ int main() {
                 double gbps = kv_bytes / (st.p50 * 1e3);
                 std::cout << std::setprecision(6)
                           << "{\"kv_q4_write_bit_mismatches\":0,\"canary_ok\":true"
-                          << ",\"heads_per_block\":" << heads_per_block
+                          << ",\"wave\":" << wave << ",\"heads_per_block\":" << heads_per_block
                           << ",\"ctx_len\":" << ctx_len << ",\"splits\":" << splits
                           << ",\"quant_rel_l2\":" << quant_err.rel_l2
-                          << ",\"kernel_rel_l2\":" << std::scientific << kerr.rel_l2
-                          << std::fixed << ",\"bytes_read\":" << size_t(kv_bytes)
-                          << ",\"p50_us\":" << st.p50 << ",\"p95_us\":" << st.p95
-                          << ",\"gb_s\":" << gbps << "}\n";
+                          << ",\"kernel_rel_l2\":" << std::scientific << kerr.rel_l2 << std::fixed
+                          << ",\"bytes_read\":" << size_t(kv_bytes) << ",\"p50_us\":" << st.p50
+                          << ",\"p95_us\":" << st.p95 << ",\"gb_s\":" << gbps << "}\n";
             }
         };
 
         for (int ctx : {2048, 8192, 65536, 131072}) {
+            run_bench(q4_heads_per_wave(adaptive_splits(ctx - 1).global), ctx, true);
             for (int hpb : {1, 2, 4, 8})
                 run_bench(hpb, ctx);
         }

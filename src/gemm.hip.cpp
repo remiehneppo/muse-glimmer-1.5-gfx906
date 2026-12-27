@@ -1,5 +1,5 @@
 #include "bench_stats.hpp"
-#include "gemm.hpp"
+#include "dispatch_gemm.hpp"
 #include "hip_bench.hpp"
 #include <algorithm>
 #include <bit>
@@ -304,6 +304,63 @@ void run_grouped(const char *op, const MultiTokenData &d, const Buffer &d_codes,
     }
 }
 
+// Compare every deployed M path against the row-major reference, including
+// the last partial batch during repacking. Start with a nonzero random row.
+void check_interleaved(unsigned n, unsigned k) {
+    Stream st;
+    auto stream = st.handle;
+    constexpr unsigned rows = 193;
+    auto data = make_synthetic(rows + 3, n, k, 32, 3, 7);
+    Buffer codes, params, a, sums, sx, out, temp;
+    upload(codes, data.codes, stream);
+    upload(params, data.params, stream);
+    upload(a, data.a, stream);
+    upload(sums, data.sums, stream);
+    upload(sx, data.sx, stream);
+    temp.allocate(kRepackBytes);
+    const size_t count = rows * data.stride_out;
+    std::vector<float> ref(count), got(count);
+    out.allocate(count * sizeof(float));
+    auto x = a.as<uint32_t>() + 3 * data.stride_a / 4;
+    auto s = sums.as<int32_t>() + 3 * data.stride_sums;
+    auto scale = sx.as<float>() + 3;
+    hipLaunchKernelGGL(gemm_ref, dim3(n / 4, rows), 128, 0, stream, codes.as<uint32_t>(),
+                       params.as<Params>(), x, data.stride_a / 4, s, data.stride_sums, scale, rows, n,
+                       k / 256, out.as<float>(), data.stride_out);
+    HIP(hipMemcpyAsync(ref.data(), out.ptr, count * sizeof(float), hipMemcpyDeviceToHost, stream));
+    repack_projection(stream, codes.ptr, params.ptr, n, k, temp.ptr);
+    auto check = [&](unsigned m, const uint32_t *input) {
+        HIP(hipMemsetAsync(out.ptr, 0xff, count * sizeof(float), stream));
+        launch_projection<kProjectionRows>(stream, codes.as<uint32_t>(), params.as<Params>(), input,
+                                           data.stride_a / 4, s, data.stride_sums, scale, m, n, k,
+                                           out.as<float>(), data.stride_out);
+        HIP(hipMemcpyAsync(got.data(), out.ptr, count * sizeof(float), hipMemcpyDeviceToHost, stream));
+        HIP(hipStreamSynchronize(stream));
+        for (unsigned r = 0; r < rows; ++r) {
+            size_t start = r * data.stride_out;
+            if (r < m && std::memcmp(got.data() + start, ref.data() + start, n * sizeof(float)))
+                throw std::runtime_error("interleaved projection mismatch m=" + std::to_string(m));
+            for (unsigned j = r < m ? n : 0; j < data.stride_out; ++j)
+                if (std::bit_cast<uint32_t>(got[start + j]) != 0xffffffffu)
+                    throw std::runtime_error("interleaved projection overwrote padding");
+        }
+    };
+    for (unsigned m : {1u,  2u,  3u,  4u,  5u,  8u,  9u,  15u, 16u, 17u, 18u, 19u, 31u, 32u,
+                       33u, 63u, 64u, 65u, 66u, 67u, 68u, 69u, 73u, 81u, 82u, 96u, 97u,
+                       127u, 128u, 129u, 160u, 161u, 192u, rows})
+        check(m, x);
+    // A single row, including a GEMV tail after a full tile, may have
+    // only 16-byte alignment. Also exercise the unaligned fallback.
+    HIP(hipMemcpyAsync(x - 4, data.a.data() + 3 * data.stride_a, rows * data.stride_a,
+                       hipMemcpyHostToDevice, stream));
+    for (unsigned m : {1u, 2u, 3u, 4u, 65u, 66u, 67u, 68u})
+        check(m, x - 4);
+    HIP(hipMemcpyAsync(x - 1, data.a.data() + 3 * data.stride_a, rows * data.stride_a,
+                       hipMemcpyHostToDevice, stream));
+    for (unsigned m : {1u, 2u, 4u, 5u, 15u, 31u, 64u, rows})
+        check(m, x - 1);
+}
+
 void run_shape(const char *op, unsigned n, unsigned k, const std::vector<unsigned> &ms,
                unsigned pad_a, unsigned pad_s, unsigned pad_o, bool check_cpu) {
     Stream stream;
@@ -348,6 +405,13 @@ void run_shape(const char *op, unsigned n, unsigned k, const std::vector<unsigne
 int main(int argc, char **argv) {
     try {
         require_mi50();
+        if (argc == 2 && std::string(argv[1]) == "--check-interleaved") {
+            for (auto shape : kShapes)
+                if (shape.n != 202048)
+                    check_interleaved(shape.n, shape.k);
+            std::cout << "{\"interleaved_exact\":true}\n";
+            return 0;
+        }
         bool full = (argc > 1 && std::string(argv[1]) == "--full");
         // First: edge-case correctness check with non-default strides + odd N + odd M vs CPU.
         run_shape("edge_stride", 19, 512, {1, 2, 15, 16, 17}, 32, 3, 7, true);

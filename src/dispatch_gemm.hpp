@@ -3,6 +3,7 @@
 #include "gemm.hpp"
 
 #ifdef __HIPCC__
+#include "device.hpp"
 #include "gemv.hpp"
 #endif
 
@@ -84,12 +85,165 @@ __global__ void tiled_gemv_dev(const uint32_t *codes, const Params *params, cons
         out[row] = total * (*sx);
 }
 
+// Repack the four layer projections after upload verification. The scratch
+// holds a few complete 128-row tiles and is freed before inference.
+constexpr size_t kRepackBytes = 16u << 20;
+__global__ void repack_tiles(const uint4 *codes, const Params *params, uint4 *packed_codes,
+                             Params *packed_params, unsigned groups) {
+    // Eight 16-byte loads per 256-weight group. Each block owns 32 groups.
+    unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned i = t / 8;
+    unsigned j = weight_group<kProjectionRows>(i / groups, groups, i % groups);
+    packed_codes[j * 8 + t % 8] = codes[t];
+    if (t % 8 == 0)
+        packed_params[j] = params[i];
+}
+
+inline void repack_projection(hipStream_t stream, void *codes, void *params, unsigned n, unsigned k,
+                              void *scratch) {
+    if (n % kProjectionRows || !find_shape(1, n, k))
+        throw std::invalid_argument("unsupported projection layout");
+    const unsigned groups = k / 256;
+    const unsigned per_tile = kProjectionRows * groups;
+    const unsigned batch = kRepackBytes / (per_tile * (128 + sizeof(Params)));
+    auto *dst = static_cast<uint4 *>(codes);
+    auto *meta = static_cast<Params *>(params);
+    auto *tmp = static_cast<uint4 *>(scratch);
+    for (unsigned left = n / kProjectionRows; left;) {
+        unsigned tiles = left < batch ? left : batch;
+        unsigned count = tiles * per_tile;
+        auto *tmp_meta = reinterpret_cast<Params *>(tmp + 8 * count);
+        hipLaunchKernelGGL(repack_tiles, count / 32, 256, 0, stream, dst, meta, tmp, tmp_meta, groups);
+        HIP(hipGetLastError());
+        HIP(hipMemcpyAsync(dst, tmp, count * 128, hipMemcpyDeviceToDevice, stream));
+        HIP(hipMemcpyAsync(meta, tmp_meta, count * sizeof(Params), hipMemcpyDeviceToDevice, stream));
+        dst += count * 8;
+        meta += count;
+        left -= tiles;
+    }
+}
+
+// Eight lanes consume one group. DPP row shifts stay within each
+// 16-lane row. Reuse the weights and metadata across up to four
+// tokens while keeping independent FP32 accumulators in group order.
+template <unsigned Groups, unsigned M>
+__global__ void interleaved_gemv(const uint32_t *__restrict__ codes, const Params *__restrict__ params,
+                                 const uint32_t *__restrict__ a, const int32_t *__restrict__ sums,
+                                 const float *__restrict__ sx, float *__restrict__ out,
+                                 unsigned stride_a, unsigned stride_s, unsigned stride_out) {
+    static_assert(M >= 1 && M <= 4);
+    // The short O projection needs more waves in flight. Pair two
+    // groups per row, but accumulate their FP32 results in original order.
+    constexpr unsigned step = Groups == 16 ? 2 : 1;
+    constexpr unsigned block = Groups == 16 ? 64 : 128;
+    unsigned lane = threadIdx.x % 8;
+    unsigned part = threadIdx.x / 8 % step;
+    unsigned row = (blockIdx.x * block + threadIdx.x) / (8 * step);
+    float total[M] = {};
+#pragma clang loop unroll(disable)
+    for (unsigned g = part; g < Groups; g += step) {
+        unsigned i = weight_group<kProjectionRows>(row, Groups, g);
+        auto p = params[i];
+#pragma unroll
+        for (unsigned t = 0; t < M; ++t) {
+            uint32_t x[8];
+            __builtin_memcpy(x, __builtin_assume_aligned(a + t * stride_a + g * 64 + lane * 8, 16),
+                             sizeof(x));
+            int dot = packed_dot<8>(codes + i * 32 + lane * 4, x);
+            dot += __builtin_amdgcn_mov_dpp(dot, 0x104, 15, 15, 0);
+            dot += __builtin_amdgcn_mov_dpp(dot, 0x102, 15, 15, 0);
+            dot += __builtin_amdgcn_mov_dpp(dot, 0x101, 15, 15, 0);
+            float value = (dot + sums[t * stride_s + g] * float(p.offset)) * float(p.scale);
+            total[t] += value;
+            if constexpr (step == 2)
+                total[t] +=
+                    __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x108, 15, 15, 0));
+        }
+    }
+    if (!lane && !part) {
+#pragma unroll
+        for (unsigned t = 0; t < M; ++t)
+            out[t * stride_out + row] = total[t] * sx[t];
+    }
+}
+
+template <unsigned Rows = 1>
 inline void launch_projection(hipStream_t stream, const uint32_t *codes, const Params *params,
                               const uint32_t *a, unsigned stride_a_words, const int32_t *sums,
-                              unsigned stride_sums, const float *sx, unsigned m, unsigned n,
-                              unsigned k, float *out, unsigned stride_out) {
+                              unsigned stride_sums, const float *sx, unsigned m, unsigned n, unsigned k,
+                              float *out, unsigned stride_out) {
     unsigned groups = k / 256;
     GemmKernel sel = select_gemm_kernel(m, n, k);
+    static_assert(Rows == 1 || Rows == kProjectionRows);
+    if constexpr (Rows == kProjectionRows) {
+        if (n % Rows || sel == GemmKernel::Ref)
+            throw std::invalid_argument("unsupported interleaved projection");
+        // Repacked widths are multiples of 128. Only A can be misaligned.
+        const bool aligned =
+            stride_a_words % 4 == 0 && reinterpret_cast<uintptr_t>(a) % alignof(uint4) == 0;
+        if (aligned) {
+            auto tile = [&]<unsigned M, unsigned N, unsigned RM, unsigned RN, bool Full = false>(
+                            unsigned rows) {
+                static_assert(kProjectionRows % N == 0);
+                constexpr bool reuse = M == 64 && N == 64;
+                dim3 grid = reuse ? dim3((rows + M - 1) / M, n / N) : dim3(n / N, (rows + M - 1) / M);
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_prefill<M, N, RM, RN, Rows, true, Full, reuse>),
+                                   grid, dim3((M / RM) * (N / RN)), 0,
+                                   stream, codes, params, a, stride_a_words, sums, stride_sums, sx,
+                                   rows, n, groups, out, stride_out);
+            };
+            auto advance = [&](unsigned rows) {
+                m -= rows;
+                a += size_t(rows) * stride_a_words;
+                sums += size_t(rows) * stride_sums;
+                sx += rows;
+                out += size_t(rows) * stride_out;
+            };
+            // Up to half a tile is cheaper to run separately. Larger
+            // tails share the launch with all preceding full tiles.
+            if (m >= 64 && m % 64 <= 32) {
+                unsigned prefix = m - m % 64;
+                tile.template operator()<64, 64, 4, 4, true>(prefix);
+                if (prefix == m)
+                    return;
+                advance(prefix);
+            }
+            // Immediately above 16 rows, a 16-row tile plus GEMV costs
+            // less than a mostly empty 32-row tile.
+            if (m == 17 || m == 18) {
+                tile.template operator()<16, 32, 2, 4>(16);
+                advance(16);
+            }
+            auto vectors = [&]<unsigned M>() {
+                auto kernel = groups == 16   ? interleaved_gemv<16, M>
+                              : groups == 26 ? interleaved_gemv<26, M>
+                                             : interleaved_gemv<78, M>;
+                hipLaunchKernelGGL(kernel, dim3(n / (groups == 16 ? 4 : 16)),
+                                   dim3(groups == 16 ? 64 : 128), 0, stream, codes, params, a, sums, sx,
+                                   out, stride_a_words, stride_sums, stride_out);
+            };
+            if (m == 1)
+                vectors.template operator()<1>();
+            else if (m == 2)
+                vectors.template operator()<2>();
+            else if (m == 3)
+                vectors.template operator()<3>();
+            else if (m == 4)
+                vectors.template operator()<4>();
+            else if (m <= 8)
+                tile.template operator()<8, 16, 1, 2>(m);
+            else if (m <= 16)
+                tile.template operator()<16, 32, 2, 4>(m);
+            else if (m <= 32)
+                tile.template operator()<32, 64, 4, 4>(m);
+            else
+                tile.template operator()<64, 64, 4, 4>(m);
+            return;
+        }
+        // The row-major GEMV below cannot consume repacked weights.
+        if (m == 1)
+            sel = GemmKernel::SmallM2Lds;
+    }
     switch (sel) {
     case GemmKernel::GemvTuned:
         if (k == 4096) {
@@ -109,54 +263,54 @@ inline void launch_projection(hipStream_t stream, const uint32_t *codes, const P
         }
         break;
     case GemmKernel::SmallM2Lds:
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(small_m_gemm<2, true>),
-                           dim3((n + 3) / 4, (m + 1) / 2), dim3(128), 0, stream, codes, params, a,
-                           stride_a_words, sums, stride_sums, sx, m, n, groups, out, stride_out);
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(small_m_gemm<2, true, Rows>), dim3((n + 3) / 4, (m + 1) / 2),
+                           dim3(128), 0, stream, codes, params, a, stride_a_words, sums, stride_sums,
+                           sx, m, n, groups, out, stride_out);
         return;
     case GemmKernel::SmallM4Lds:
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(small_m_gemm<4, true>),
-                           dim3((n + 3) / 4, (m + 3) / 4), dim3(128), 0, stream, codes, params, a,
-                           stride_a_words, sums, stride_sums, sx, m, n, groups, out, stride_out);
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(small_m_gemm<4, true, Rows>), dim3((n + 3) / 4, (m + 3) / 4),
+                           dim3(128), 0, stream, codes, params, a, stride_a_words, sums, stride_sums,
+                           sx, m, n, groups, out, stride_out);
         return;
     case GemmKernel::SmallM8Lds:
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(small_m_gemm<8, true>),
-                           dim3((n + 3) / 4, (m + 7) / 8), dim3(128), 0, stream, codes, params, a,
-                           stride_a_words, sums, stride_sums, sx, m, n, groups, out, stride_out);
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(small_m_gemm<8, true, Rows>), dim3((n + 3) / 4, (m + 7) / 8),
+                           dim3(128), 0, stream, codes, params, a, stride_a_words, sums, stride_sums,
+                           sx, m, n, groups, out, stride_out);
         return;
     case GemmKernel::Prefill8x16:
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_prefill<8, 16, 1, 2>),
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_prefill<8, 16, 1, 2, Rows>),
                            dim3((n + 15) / 16, (m + 7) / 8), dim3(64), 0, stream, codes, params, a,
                            stride_a_words, sums, stride_sums, sx, m, n, groups, out, stride_out);
         return;
     case GemmKernel::Prefill8x64:
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_prefill<8, 64, 2, 4>),
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_prefill<8, 64, 2, 4, Rows>),
                            dim3((n + 63) / 64, (m + 7) / 8), dim3(64), 0, stream, codes, params, a,
                            stride_a_words, sums, stride_sums, sx, m, n, groups, out, stride_out);
         return;
     case GemmKernel::Prefill16x16:
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_prefill<16, 16, 2, 2>),
-                           dim3((n + 15) / 16, (m + 15) / 16), dim3(64), 0, stream, codes, params,
-                           a, stride_a_words, sums, stride_sums, sx, m, n, groups, out, stride_out);
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_prefill<16, 16, 2, 2, Rows>),
+                           dim3((n + 15) / 16, (m + 15) / 16), dim3(64), 0, stream, codes, params, a,
+                           stride_a_words, sums, stride_sums, sx, m, n, groups, out, stride_out);
         return;
     case GemmKernel::Prefill16x32:
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_prefill<16, 32, 2, 4>),
-                           dim3((n + 31) / 32, (m + 15) / 16), dim3(64), 0, stream, codes, params,
-                           a, stride_a_words, sums, stride_sums, sx, m, n, groups, out, stride_out);
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_prefill<16, 32, 2, 4, Rows>),
+                           dim3((n + 31) / 32, (m + 15) / 16), dim3(64), 0, stream, codes, params, a,
+                           stride_a_words, sums, stride_sums, sx, m, n, groups, out, stride_out);
         return;
     case GemmKernel::Prefill16x64:
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_prefill<16, 64, 4, 4>),
-                           dim3((n + 63) / 64, (m + 15) / 16), dim3(64), 0, stream, codes, params,
-                           a, stride_a_words, sums, stride_sums, sx, m, n, groups, out, stride_out);
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_prefill<16, 64, 4, 4, Rows>),
+                           dim3((n + 63) / 64, (m + 15) / 16), dim3(64), 0, stream, codes, params, a,
+                           stride_a_words, sums, stride_sums, sx, m, n, groups, out, stride_out);
         return;
     case GemmKernel::Prefill32x64:
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_prefill<32, 64, 4, 4>),
-                           dim3((n + 63) / 64, (m + 31) / 32), dim3(128), 0, stream, codes, params,
-                           a, stride_a_words, sums, stride_sums, sx, m, n, groups, out, stride_out);
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_prefill<32, 64, 4, 4, Rows>),
+                           dim3((n + 63) / 64, (m + 31) / 32), dim3(128), 0, stream, codes, params, a,
+                           stride_a_words, sums, stride_sums, sx, m, n, groups, out, stride_out);
         return;
     case GemmKernel::Prefill64x64:
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_prefill<64, 64, 4, 4>),
-                           dim3((n + 63) / 64, (m + 63) / 64), dim3(256), 0, stream, codes, params,
-                           a, stride_a_words, sums, stride_sums, sx, m, n, groups, out, stride_out);
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(gemm_prefill<64, 64, 4, 4, Rows>),
+                           dim3((n + 63) / 64, (m + 63) / 64), dim3(256), 0, stream, codes, params, a,
+                           stride_a_words, sums, stride_sums, sx, m, n, groups, out, stride_out);
         return;
     case GemmKernel::Ref:
         break;

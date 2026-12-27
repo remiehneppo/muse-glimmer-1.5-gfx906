@@ -78,54 +78,43 @@ __global__ void batched_rmsnorm_a8(const float *x, const float *w, int m, int k,
     }
 }
 
-// Batched A8 quantization + INT32 group sums from existing FP32 activations.
-// Grid: (M,), Block: 256 threads.
-__global__ void batched_a8_only(const float *x, int m, int k, float *scales, int8_t *codes,
-                                int32_t *sums) {
-    int tok = blockIdx.x;
+// Attention output is exactly 16 groups of 256 values. One wave owns
+// each group and each lane keeps four values across the peak reduction.
+constexpr int kAttentionA8Threads = 1024;
+__global__ void attention_a8(const float *x, float *scales, int8_t *codes, int32_t *sums) {
     int t = threadIdx.x;
-    if (tok >= m || t >= 256)
-        return;
-
-    const float *x_row = x + size_t(tok) * k;
-    int8_t *c_row = codes + size_t(tok) * k;
-    int groups = k / 256;
-    int32_t *s_row = sums + size_t(tok) * groups;
-
-    __shared__ float shared[256];
-    int k4 = k >> 2;
-    const float4 *x4 = reinterpret_cast<const float4 *>(x_row);
-    float peak = 0.0f;
-    for (int i = t; i < k4; i += 256) {
-        float4 v = x4[i];
-        peak = fmaxf(peak, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
-    }
-    shared[t] = peak;
-    __syncthreads();
-    for (int d = 128; d > 0; d >>= 1) {
-        if (t < d)
-            shared[t] = fmaxf(shared[t], shared[t + d]);
-        __syncthreads();
-    }
-    float sx = a8_scale(shared[0]);
-    if (t == 0)
-        scales[tok] = sx;
-    __syncthreads();
-
     int lane = t % 64;
-    for (int g = t / 64; g < groups; g += 4) {
-        int sum = 0;
-        for (int j = 0; j < 256; j += 64) {
-            int i = g * 256 + j + lane;
-            int8_t q = a8_code(x_row[i], sx);
-            c_row[i] = q;
-            sum += int(q);
-        }
-        for (int d = 32; d > 0; d >>= 1)
-            sum += __shfl_down(sum, d, 64);
-        if (lane == 0)
-            s_row[g] = sum;
-    }
+    int i = blockIdx.x * kAttentionA8Threads + t;
+    float v[4];
+    __builtin_memcpy(v, __builtin_assume_aligned(x + 4 * i, 16), sizeof(v));
+    float peak = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+    for (int d = 32; d; d >>= 1)
+        peak = fmaxf(peak, __shfl_down(peak, d, 64));
+    __shared__ float peaks[16];
+    if (!lane)
+        peaks[t / 64] = peak;
+    __syncthreads();
+    peak = lane < 16 ? peaks[lane] : 0.0f;
+#pragma unroll
+    for (int d = 8; d; d >>= 1)
+        peak = fmaxf(peak, __shfl_down(peak, d, 64));
+    float sx = a8_scale(__shfl(peak, 0, 64));
+    if (!t)
+        scales[blockIdx.x] = sx;
+    int8_t q[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        q[j] = a8_code(v[j], sx);
+    int pack;
+    __builtin_memcpy(&pack, q, sizeof(pack));
+    __builtin_memcpy(codes + 4 * i, &pack, sizeof(pack));
+    int sum = __builtin_amdgcn_sdot4(pack, 0x01010101, 0, false);
+#pragma unroll
+    for (int d = 32; d; d >>= 1)
+        sum += __shfl_down(sum, d, 64);
+    if (!lane)
+        sums[i / 64] = sum;
 }
 
 // Batched paired SwiGLU + A8 quantization + INT32 group sums in a single launch.
@@ -293,104 +282,109 @@ __global__ void batched_swiglu_a8_stage2(const float *z_out, const float *peaks,
 
 // Fused post-norm + residual add + next pre-norm + A8 quantization for K = 6656 (26 groups).
 // Preserves exact scalar sum_sq reduction order `for (i = t; i < 6656; i += 256)` for both norms.
-// Grid: (M,), Block: 256 threads.
-__launch_bounds__(256)
-__global__ void batched_post_norm_res_pre_norm_a8(const float *in, const float *post_w,
-                                                  float *residual, const float *pre_w, int m,
-                                                  float post_eps, float pre_eps, bool pre_centered,
-                                                  float *scales, int8_t *codes, int32_t *sums) {
-    constexpr int k = 6656;
-    constexpr int groups = 26;
-    int tok = blockIdx.x;
-    int t = threadIdx.x;
-    if (tok >= m || t >= 256)
+constexpr int kNormThreads = 1024;
+__launch_bounds__(kNormThreads) __global__ void batched_post_norm_res_pre_norm_a8(
+    const float *__restrict__ in, const float *__restrict__ post_w, float *__restrict__ residual,
+    const float *__restrict__ pre_w, int m, float post_eps, float pre_eps, bool pre_centered,
+    float *scales, int8_t *codes, int32_t *sums) {
+    constexpr int B = kNormThreads;
+    constexpr int k = 6656, groups = 26, n = (k + B - 1) / B;
+    int t = threadIdx.x, tok = blockIdx.x;
+    if (tok >= m)
         return;
-
-    const float *in_row = in + size_t(tok) * k;
-    float *res_row = residual + size_t(tok) * k;
-    int8_t *c_row = codes + size_t(tok) * k;
-    int32_t *s_row = sums + size_t(tok) * groups;
-
-    __shared__ float shared[256];
-    __shared__ int32_t s_wave_sum[groups][4];
-    float reg_val[groups];
-
-    // Pass 1: scalar sum_sq on `in`
-    float sum_sq1 = 0.0f;
+    in += tok * k;
+    residual += tok * k;
+    codes += tok * k;
+    sums += tok * groups;
+    // Use 1024 threads for all elementwise work. Keep the original 256
+    // chains of 26 squares, then the same 128, 64, ..., 1 reduction tree.
+    __shared__ float s[k];
+    __shared__ float part[256];
+    __shared__ float denom;
+    float reg[n] = {}, r[n] = {}, pw[n] = {}, mult[n] = {};
 #pragma unroll
-    for (int g = 0; g < groups; ++g) {
-        float v = in_row[g * 256 + t];
-        reg_val[g] = v;
-        sum_sq1 += v * v;
+    for (int j = 0; j < n; j++) {
+        int i = j * B + t;
+        if (i < k) {
+            reg[j] = in[i];
+            s[i] = reg[j] * reg[j];
+            r[j] = residual[i];
+            pw[j] = 1.f + post_w[i];
+            mult[j] = pre_centered ? 1.f + pre_w[i] : pre_w[i];
+        }
     }
-    shared[t] = sum_sq1;
-    __syncthreads();
-    for (int d = 128; d > 0; d >>= 1) {
-        if (t < d)
-            shared[t] += shared[t + d];
-        __syncthreads();
-    }
-    float denom1 = sqrtf(shared[0] / float(k) + post_eps);
-    __syncthreads();
-
-    // Pass 2: update residual in registers + HBM, accumulate scalar sum_sq2
-    float sum_sq2 = 0.0f;
 #pragma unroll
-    for (int g = 0; g < groups; ++g) {
-        int i = g * 256 + t;
-        float r = res_row[i] + (reg_val[g] / denom1) * (1.0f + post_w[i]);
-        res_row[i] = r;
-        reg_val[g] = r;
-        sum_sq2 += r * r;
-    }
-    shared[t] = sum_sq2;
-    __syncthreads();
-    for (int d = 128; d > 0; d >>= 1) {
-        if (t < d)
-            shared[t] += shared[t + d];
+    for (int pass = 0; pass < 2; pass++) {
         __syncthreads();
-    }
-    float denom2 = sqrtf(shared[0] / float(k) + pre_eps);
-    __syncthreads();
-
-    // Pass 3: compute pre-normed z in registers + peak
-    float peak = 0.0f;
+        if (t < 256) {
+            float sum = 0;
 #pragma unroll
-    for (int g = 0; g < groups; ++g) {
-        int i = g * 256 + t;
-        float mult = pre_centered ? (1.0f + pre_w[i]) : pre_w[i];
-        float z = (reg_val[g] / denom2) * mult;
-        reg_val[g] = z;
-        peak = fmaxf(peak, fabsf(z));
-    }
-    shared[t] = peak;
-    __syncthreads();
-    for (int d = 128; d > 0; d >>= 1) {
-        if (t < d)
-            shared[t] = fmaxf(shared[t], shared[t + d]);
+            for (int i = 0; i < groups; i++)
+                sum += s[i * 256 + t];
+            part[t] = sum;
+        }
         __syncthreads();
+        if (t < 64) {
+            float v = (part[t] + part[t + 128]) + (part[t + 64] + part[t + 192]);
+#pragma unroll
+            for (int d = 32; d > 0; d >>= 1)
+                v += __shfl_down(v, d, 64);
+            if (t == 0)
+                denom = sqrtf(v / float(k) + (pass == 0 ? post_eps : pre_eps));
+        }
+        __syncthreads();
+        float d = denom;
+#pragma unroll
+        for (int j = 0; j < n; j++) {
+            int i = j * B + t;
+            if (i < k) {
+                if (pass == 0) {
+                    reg[j] = r[j] + (reg[j] / d) * pw[j];
+                    residual[i] = reg[j];
+                    s[i] = reg[j] * reg[j];
+                } else
+                    reg[j] = (reg[j] / d) * mult[j];
+            }
+        }
     }
-    float sx = a8_scale(shared[0]);
+    float peak = 0;
+#pragma unroll
+    for (int j = 0; j < n; j++)
+        peak = fmaxf(peak, fabsf(reg[j]));
+    for (int d = 32; d > 0; d >>= 1)
+        peak = fmaxf(peak, __shfl_down(peak, d, 64));
+    if (t % 64 == 0)
+        part[t / 64] = peak;
+    __syncthreads();
+    peak = t % 64 < B / 64 ? part[t % 64] : 0;
+    for (int d = B / 128; d > 0; d >>= 1)
+        peak = fmaxf(peak, __shfl_down(peak, d, 64));
+    float sx = a8_scale(__shfl(peak, 0, 64));
     if (t == 0)
         scales[tok] = sx;
-    __syncthreads();
-
-    // Pass 4: coalesced A8 quantize store + Wave64 shuffle reduce sums
-    int wave = t / 64;
-    int lane = t % 64;
+    // Reuse the square buffer for packed bytes. One wave sums one group,
+    // with four signed bytes per lane and no intermediate cross-wave sums.
+    auto tmp = reinterpret_cast<int8_t *>(s);
 #pragma unroll
-    for (int g = 0; g < groups; ++g) {
-        int8_t q = a8_code(reg_val[g], sx);
-        c_row[g * 256 + t] = q;
-        int sum = int(q);
-        for (int d = 32; d > 0; d >>= 1)
-            sum += __shfl_down(sum, d, 64);
-        if (lane == 0)
-            s_wave_sum[g][wave] = sum;
+    for (int j = 0; j < n; j++) {
+        int i = j * B + t;
+        if (i < k) {
+            int8_t q = a8_code(reg[j], sx);
+            tmp[i] = q;
+            codes[i] = q;
+        }
     }
     __syncthreads();
-    if (t < groups) {
-        s_row[t] = s_wave_sum[t][0] + s_wave_sum[t][1] + s_wave_sum[t][2] + s_wave_sum[t][3];
+#pragma unroll
+    for (int i = t; i < k / 4; i += B) {
+        int v;
+        __builtin_memcpy(&v, tmp + i * 4, 4);
+        int sum = __builtin_amdgcn_sdot4(v, 0x01010101, 0, false);
+#pragma unroll
+        for (int d = 32; d > 0; d >>= 1)
+            sum += __shfl_down(sum, d, 64);
+        if (t % 64 == 0)
+            sums[i / 64] = sum;
     }
 }
 

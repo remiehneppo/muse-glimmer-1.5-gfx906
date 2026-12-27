@@ -1,0 +1,136 @@
+"""Replay coding transcripts with a fixed tool result and one serialized GPU worker.
+
+Run from the repo with python -m tools.bench_agent. No tools are executed.
+"""
+
+import asyncio
+import json
+import math
+import statistics
+import time
+from pathlib import Path
+
+from .server import EngineConfig, MetaAtemTemplate, MuseServeBackend, load_tokenizer
+
+
+async def main():
+    target = Path(".local/target")
+    tokenizer = load_tokenizer(target / "tokenizer.json")
+    template = MetaAtemTemplate(target / "chat_template.jinja")
+    backend = MuseServeBackend(
+        EngineConfig(
+            chunk=512,
+            adaptive_split_k=True,
+            warmup=True,
+            kv_cache_checkpoint_tokens=512,
+        )
+    )
+    tools = [
+        {
+            "type": "function",
+            "name": "read_file",
+            "description": "Read a project file.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        }
+    ]
+    source = Path("src/plan.hpp").read_text()
+
+    async def turn(group, i, tool_result):
+        begin = time.perf_counter()
+        messages = [
+            {
+                "role": "user",
+                "content": f"Review context overflow handling in task {group}/{i}. Inspect the implementation in src/plan.hpp.",
+            }
+        ]
+        if tool_result:
+            messages.extend(
+                [
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": {"path": "src/plan.hpp"},
+                                },
+                            }
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": "call_1", "content": source},
+                ]
+            )
+        text = template.render(
+            messages, tools=tools, reasoning_effort="low", current_date="2026-12-27"
+        )
+        ids = tokenizer.encode(text, add_special_tokens=False).ids
+        tokenize_ms = (time.perf_counter() - begin) * 1000
+        first = None
+        async for kind, val in backend.stream_generate(
+            ids=ids,
+            max_tokens=2,
+            temp=0,
+            top_p=1,
+            top_k=0,
+            seed=906,
+            request_id=f"req_{group}_{i}_{int(tool_result)}",
+            session_id=f"s{i}",
+            workspace_id=f"w{group}",
+        ):
+            if kind == "token" and first is None:
+                first = (time.perf_counter() - begin) * 1000
+            elif kind == "final":
+                stats = val.stats
+                return {
+                    **stats,
+                    "wall_ttft_ms": first,
+                    "queue_ms": backend.queue_ms,
+                    "tokenizer_ms": tokenize_ms,
+                }
+        raise RuntimeError("missing final event")
+
+    try:
+        await turn(0, 0, False)
+        for count in (1, 4, 8, 16, 32):
+            begin = time.perf_counter()
+            for i in range(count):
+                await turn(count, i, False)
+            rows = await asyncio.gather(*(turn(count, i, True) for i in range(count)))
+            assert all(
+                row["cached_tokens"] > 0 and row["prefill_tokens_run"] > 0
+                for row in rows
+            )
+            summary = {
+                "sessions": count,
+                "elapsed_s": time.perf_counter() - begin,
+                "cached_ratio": sum(r["cached_tokens"] for r in rows)
+                / sum(r["prompt_tokens"] for r in rows),
+            }
+            for key in (
+                "tokenizer_ms",
+                "queue_ms",
+                "restore_ms",
+                "save_ms",
+                "suffix_ms",
+                "ttft_ms",
+                "wall_ttft_ms",
+            ):
+                values = sorted(r[key] for r in rows)
+                summary[key] = {
+                    "p50": statistics.median(values),
+                    "p95": values[math.ceil(0.95 * len(values)) - 1],
+                }
+            print(json.dumps(summary), flush=True)
+    finally:
+        backend.stop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

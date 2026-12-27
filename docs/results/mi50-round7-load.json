@@ -1,0 +1,158 @@
+{
+  "sata_original": [
+    {
+      "mode": "grouped",
+      "capacity": 8192,
+      "chunk": 512,
+      "prompt_tokens": 2,
+      "prefill_tokens_run": 2,
+      "generated_tokens": 1,
+      "cold_start_ms": 53605.38,
+      "ttft_ms": 116.22,
+      "prefill_tok_s": 17.21,
+      "decode_ms": 0.0,
+      "decode_tok_s": 0.0,
+      "decode_p50_ms": 0.0,
+      "decode_p95_ms": 0.0,
+      "graph_captures": 0,
+      "graph_replays": 0,
+      "launches_per_decode_step": 577,
+      "peak_vram_mib": 14476,
+      "total_vram_mib": 32752,
+      "out_ids": [
+        319
+      ]
+    }
+  ],
+  "nvme_baseline_vs_pinned": [
+    {
+      "trial": 0,
+      "build": "candidate",
+      "cold": true,
+      "cold_start_ms": 9347.97,
+      "out_ids": [
+        319
+      ]
+    },
+    {
+      "trial": 0,
+      "build": "baseline",
+      "cold": true,
+      "cold_start_ms": 10959.67,
+      "out_ids": [
+        319
+      ]
+    },
+    {
+      "trial": 1,
+      "build": "baseline",
+      "cold": true,
+      "cold_start_ms": 10779.52,
+      "out_ids": [
+        319
+      ]
+    },
+    {
+      "trial": 1,
+      "build": "candidate",
+      "cold": true,
+      "cold_start_ms": 9267.58,
+      "out_ids": [
+        319
+      ]
+    }
+  ],
+  "nvme_baseline_vs_rejected_willneed": [
+    {
+      "trial": 0,
+      "build": "candidate",
+      "cold": true,
+      "cold_start_ms": 20375.52,
+      "out_ids": [
+        319
+      ]
+    },
+    {
+      "trial": 0,
+      "build": "baseline",
+      "cold": true,
+      "cold_start_ms": 10794.22,
+      "out_ids": [
+        319
+      ]
+    },
+    {
+      "trial": 1,
+      "build": "baseline",
+      "cold": true,
+      "cold_start_ms": 10843.06,
+      "out_ids": [
+        319
+      ]
+    },
+    {
+      "trial": 1,
+      "build": "candidate",
+      "cold": true,
+      "cold_start_ms": 20550.77,
+      "out_ids": [
+        319
+      ]
+    }
+  ],
+  "warm_baseline_then_pinned": [
+    {
+      "mode": "grouped",
+      "capacity": 8192,
+      "chunk": 512,
+      "prompt_tokens": 2,
+      "prefill_tokens_run": 2,
+      "generated_tokens": 1,
+      "cold_start_ms": 5610.12,
+      "ttft_ms": 118.28,
+      "prefill_tok_s": 16.91,
+      "decode_ms": 0.0,
+      "decode_tok_s": 0.0,
+      "decode_p50_ms": 0.0,
+      "decode_p95_ms": 0.0,
+      "graph_captures": 0,
+      "graph_replays": 0,
+      "launches_per_decode_step": 577,
+      "peak_vram_mib": 14476,
+      "total_vram_mib": 32752,
+      "out_ids": [
+        319
+      ]
+    },
+    {
+      "mode": "grouped",
+      "capacity": 8192,
+      "chunk": 512,
+      "prompt_tokens": 2,
+      "prefill_tokens_run": 2,
+      "generated_tokens": 1,
+      "cold_start_ms": 3820.85,
+      "ttft_ms": 30.94,
+      "prefill_tok_s": 64.65,
+      "decode_ms": 0.0,
+      "decode_tok_s": 0.0,
+      "decode_p50_ms": 0.0,
+      "decode_p95_ms": 0.0,
+      "graph_captures": 0,
+      "graph_replays": 0,
+      "launches_per_decode_step": 577,
+      "peak_vram_mib": 14476,
+      "total_vram_mib": 32752,
+      "out_ids": [
+        319
+      ]
+    }
+  ],
+  "cache_check": [
+    {
+      "cache_exact": true,
+      "tokens": 4097,
+      "synthetic_prefix": false
+    }
+  ]
+}

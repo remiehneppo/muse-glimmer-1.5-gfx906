@@ -1,0 +1,92 @@
+# KV cache nhiều phiên và HTTP trên MI50
+
+## Chạy gateway
+
+Từ thư mục gốc đã build `muse-run`, đặt model ở `.local/glimmer-target.mi50` và hai file Meta `tokenizer.json`, `chat_template.jinja` ở `.local/target`. Gateway kiểm tra SHA-256 theo `tools/target.json`.
+
+```bash
+uv pip install -r tools/requirements-server.txt
+export MUSE_API_KEYS="$(.venv/bin/python -c 'import secrets; print(secrets.token_hex(32))')=project_a"
+.venv/bin/python -m tools.server --capacity 32768 --chunk 512 --adaptive-split-k --warmup
+```
+
+Client dùng base URL `http://127.0.0.1:8000/v1`, model `muse-glimmer-1.5-30b` và phần trước dấu `=` làm bearer token. Ví dụ trong shell có cùng biến môi trường
+
+```bash
+curl -N http://127.0.0.1:8000/v1/responses \
+  -H "Authorization: Bearer ${MUSE_API_KEYS%%=*}" \
+  -H 'Content-Type: application/json' -H 'X-Session-Id: task-1' \
+  -d '{"model":"muse-glimmer-1.5-30b","input":"Explain the effect of git status.","stream":true,"reasoning":{"effort":"low"}}'
+```
+
+Có thể thay biến môi trường bằng `--api-keys-file keys.json` chứa ánh xạ JSON từ từng khóa sang workspace. Chỉ gán chung workspace cho client tin cậy lẫn nhau. Header `X-Session-Id`, trường `session_id` và `prompt_cache_key` giúp tiếp tục phiên. ID HTTP gồm 1–128 ký tự chữ ASCII, số, gạch dưới hoặc gạch ngang. Khi vắng ID, gateway tạo ID và engine tìm prefix trong workspace. `--allow-anonymous` chỉ dành cho thử nghiệm cục bộ. Giữ cổng localhost vì `/health` và `/metrics` công khai thống kê toàn tiến trình.
+
+- `GET /v1/models`, `POST /v1/chat/completions` và `POST /v1/responses` hỗ trợ văn bản, SSE và function tools. Dùng `tool_choice` là `auto` hoặc `none`. Client thực thi tool, gửi lại `function_call_output` kèm `call_id` hoặc message vai trò `tool`. Server loại kênh `self`, tách `commentary` khỏi câu trả lời và chuyển đổi ATEM theo kiểu tham số trong schema.
+- `previous_response_id` tra lịch sử trong RAM, mặc định 1.024 phản hồi theo LRU. `store: false` bỏ qua lưu lịch sử Responses. `GET` và `DELETE /v1/responses/{id}` chỉ tác động lịch sử trong workspace. ID hết hạn hoặc thuộc workspace khác trả 404. Lịch sử API và KV có vòng đời độc lập.
+- Ngắt kết nối hoặc gọi `POST /v1/requests/{request_id}/cancel` để dừng request đang chạy. Dùng `X-Request-Id` để đặt ID. Một tiến trình Uvicorn phục vụ một worker GPU tuần tự. Không tăng số worker cho cùng GPU.
+- `GET /metrics?format=json` trả thời gian gần nhất và bộ đếm. `usage.prompt_tokens_details.cached_tokens` hoặc `usage.input_tokens_details.cached_tokens` báo hit cho từng request. TTFT của engine gồm lưu và khôi phục, không gồm hàng đợi HTTP và tokenizer. `suffix_ms` bao gồm sample đầu tiên.
+
+## JSONL và quản trị
+
+```bash
+build-native-hip/muse-run --model .local/glimmer-target.mi50 --serve \
+  --capacity 32768 --chunk 512 --adaptive-split-k \
+  --kv-cache-ram-mib 16384 --kv-cache-max-sessions 32 \
+  --kv-cache-policy lru --kv-cache-compression native \
+  --kv-cache-block-tokens 512 --kv-cache-checkpoint-tokens 4096 --kv-cache-min-tokens 512
+```
+
+Đây là giao thức riêng trên stdin tin cậy. Mặc định CLI dùng 0 MiB cache RAM. Gateway mặc định dùng cấu hình cache trên. Ví dụ các dòng độc lập
+
+```jsonl
+{"ids":[200000,101],"request_id":"r1","workspace_id":"project_a","session_id":"a","stream":true,"max_tokens":4,"temp":0}
+{"clear_cache":"session","workspace_id":"project_a","session_id":"a"}
+{"clear_cache":"workspace","workspace_id":"project_a"}
+{"clear_cache":"all"}
+```
+
+Khi stream, mỗi dòng token có `token` và `request_id`, sau cùng là bản ghi thống kê có `out_ids`. Dùng `reset:true` kèm prompt để xóa checkpoint của phiên và chạy lạnh. Với seed tường minh, mỗi request HTTP khởi tạo lại sampler. KV chỉ chứa token đã forward. Snapshot thiếu logits chỉ dùng cho append. Checkpoint định kỳ nằm ở cuối chunk đi qua mốc để giữ nguyên lịch forward.
+
+Radix tree so sánh ID trực tiếp. Block chỉ dùng chung khi cùng workspace, model, tokenizer, layout, arithmetic, attention, LoRA và lịch chunk đến hết forward tạo block. Chỉ sao chép block mới hoặc thay đổi, gồm block biên chưa đầy. Mỗi snapshot giữ tối đa 2.048 token local, với vị trí vật lý modulo kích thước vòng. Ngân sách tính payload, logits, ID, lịch, tham chiếu và ước lượng bảo thủ cho metadata. Bộ đệm pinned tái sử dụng tối đa 256 MiB, scratch nén, lịch sử HTTP và RAM tiến trình nằm ngoài ngân sách cache. Nếu CMake tìm thấy liblz4, `--kv-cache-compression lz4` giữ bản nén khi tiết kiệm ít nhất 5% trên block.
+
+## Đo ngày 27/12/2026
+
+MI50 32 GiB, grouped W4A8 Meta QAT, global Q4, local FP16, chunk 512 và adaptive split-K. [Kết quả JSONL](results/mi50-round6.jsonl) dùng prompt ID tổng hợp, sinh hai token, luân phiên phiên và retry. Mỗi hàng có ít nhất 10 hit. Các số dưới đây tính bằng ms.
+
+| Prompt | Phiên | TTFT p50 | TTFT p95 | Restore p50 | Restore p95 |
+|---:|---:|---:|---:|---:|---:|
+| 512 | 1 | 5,73 | 8,10 | 5,25 | 7,19 |
+| 512 | 4 | 6,92 | 7,97 | 6,44 | 7,15 |
+| 512 | 8 | 6,91 | 8,19 | 6,44 | 7,21 |
+| 512 | 16 | 7,01 | 8,03 | 6,48 | 7,19 |
+| 512 | 32 | 6,70 | 6,97 | 6,21 | 6,50 |
+| 8.192 | 1 | 30,76 | 49,26 | 30,16 | 31,00 |
+
+[Đối chiếu 10 lượt lạnh](results/mi50-round6-parity.json) trên binary trước và sau thay đổi cho trung vị 512,97 và 507,31 token/s, giảm 1,10%. TTFT lạnh trung vị 1.009,26 ms. Với 512 token, native và LZ4 cùng dùng 23.448.712 byte. LZ4 tăng thời gian lưu từ 17,63 lên 29,52 ms. [Đo GEMM](results/mi50-round6-gemm.json) cho tổng thời gian ước tính 52 lớp là 851,74 ms ở dispatch hiện tại và 856,33 ms ở biến thể không spill tốt nhất. Giữ kernel hiện tại. Chưa đạt 560–600 token/s toàn engine.
+
+[Đối chứng llama.cpp](results/mi50-round6-llama.json) dùng llama-server nhánh gfx906, GGUF Q4_0 tổng hợp, KV K/V q4_0, `-ngl 99 -fa on -np 1 -c 8192 -lm none`, endpoint `/completion`, `cache_prompt=true`, cùng dãy 512 ID và hai token sinh. TTFT HTTP p50/p95 qua 10 lượt lạnh là 1.443,76/1.448,88 ms, 10 lượt nóng là 97,48/101,79 ms. Lượt nóng tính lại 5 token. Khác trọng số, KV và điểm đo HTTP so với JSONL nên chỉ dùng tham khảo tốc độ.
+
+[Kịch bản coding agent](results/mi50-round6-agent.jsonl) phát lại hai lượt mỗi phiên với template thật, checkpoint 512, tool đọc `src/plan.hpp` được mô phỏng. Lượt đầu chạy tuần tự, lượt có kết quả tool xếp hàng cùng lúc. Mỗi lượt sinh hai token. Tỷ lệ tái sử dụng token lượt sau là 65,04%. Đây là phép đo phát lại, chưa đánh giá khả năng hoàn thành nhiệm vụ lập trình tự chủ.
+
+| Phiên | Tổng hai lượt của cả nhóm (s) | Hàng đợi p50 (ms) | TTFT từ client nội bộ p50 (ms) |
+|---:|---:|---:|---:|
+| 1 | 2,38 | 0,19 | 867 |
+| 4 | 6,55 | 1.368 | 2.248 |
+| 8 | 12,12 | 3.183 | 4.064 |
+| 16 | 23,25 | 6.821 | 7.703 |
+| 32 | 45,56 | 14.099 | 14.987 |
+
+## Kiểm tra lại
+
+```bash
+cmake --build build-native-hip --target muse-run
+.venv/bin/python -m unittest tests.test_server
+.venv/bin/python -m tools.bench_sessions
+.venv/bin/python -m tools.bench_sessions --tokens 8192 --sessions 1
+.venv/bin/python -m tools.bench_agent
+.venv/bin/python -m tools.tune_prefill --backend hip --hipcc /opt/rocm/bin/hipcc --ms 512 --warmup 2 --repeats 6
+build-native-hip/muse-run --model .local/glimmer-target.mi50 --ids 101,102,103 \
+  --capacity 33000 --chunk 512 --adaptive-split-k --verify-cache 32768
+```
+
+`--verify-cache` so sánh từng byte KV, logits, trạng thái RNG và kết quả sinh sau khi ghi đè bằng phiên khác. Đã qua trên Q4 với prefill đầy đủ 8K, 32K và FP16 2.049 token bật LZ4. Ở 64K, 128K dùng thêm `--synthetic-cache-prefix` và capacity lớn hơn độ dài ít nhất 9 token. Phần đầu KV tổng hợp, chunk cuối và decode chạy thật. Chưa xác minh prefill đầy đủ hai mốc này. Đối chiếu từng bit áp dụng khi cùng lịch forward. Chia chunk khác có thể thay đổi thứ tự tính.

@@ -1,7 +1,9 @@
 #include "bench_stats.hpp"
 #include "engine.hpp"
+#include "verify_cache.hpp"
 #include <algorithm>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -13,6 +15,7 @@
 
 namespace {
 using namespace muse;
+volatile std::sig_atomic_t cancelled = 0;
 
 KvMode parse_kv_mode(const std::string &s) {
     if (s == "fp16")
@@ -83,29 +86,29 @@ void write_bin(const std::filesystem::path &p, const std::vector<float> &v) {
         throw std::runtime_error("failed writing " + p.string());
 }
 
+// The internal protocol is a flat object with numeric fields, safe identifiers
+// and one ID array. A quoted value equal to a key is not a field name.
+size_t json_value_pos(const std::string &line, const char *key) {
+    auto pat = std::string("\"") + key + "\"";
+    for (size_t pos = 0; (pos = line.find(pat, pos)) != std::string::npos;) {
+        pos += pat.size();
+        auto colon = line.find_first_not_of(" \t\r", pos);
+        if (colon != std::string::npos && line[colon] == ':')
+            return line.find_first_not_of(" \t\r", colon + 1);
+    }
+    return std::string::npos;
+}
 std::vector<int> extract_json_int_array(const std::string &line, const char *key) {
-    std::string pat = std::string("\"") + key + "\"";
-    auto pos = line.find(pat);
-    if (pos == std::string::npos)
-        throw std::invalid_argument(std::string("missing JSON key: ") + key);
-    auto lb = line.find('[', pos);
-    auto rb = line.find(']', lb == std::string::npos ? pos : lb);
-    if (lb == std::string::npos || rb == std::string::npos || rb <= lb)
-        throw std::invalid_argument(std::string("invalid JSON array for ") + key);
+    auto lb = json_value_pos(line, key);
+    auto rb = line.find(']', lb);
+    if (rb == std::string::npos || line[lb] != '[')
+        throw std::invalid_argument("missing or invalid token array");
     return parse_ids(line.substr(lb + 1, rb - lb - 1));
 }
-
 bool extract_json_number_str(const std::string &line, const char *key, std::string &out) {
-    std::string pat = std::string("\"") + key + "\"";
-    auto pos = line.find(pat);
-    if (pos == std::string::npos)
+    auto s = json_value_pos(line, key);
+    if (s == std::string::npos)
         return false;
-    auto colon = line.find(':', pos + pat.size());
-    if (colon == std::string::npos)
-        return false;
-    size_t s = colon + 1;
-    while (s < line.size() && (line[s] == ' ' || line[s] == '\t'))
-        ++s;
     size_t e = s;
     while (e < line.size() && line[e] != ',' && line[e] != '}' && line[e] != ' ' && line[e] != '\t')
         ++e;
@@ -131,7 +134,7 @@ std::vector<int> make_repeated_prompt(const std::vector<int> &seed_ids, size_t t
 }
 
 void print_bench_json(std::ostream &os, const std::string &mode_str, int capacity, int chunk,
-                      const RunStats &stats, const std::vector<int> &out_ids) {
+                      const RunStats &stats, const std::vector<int> &out_ids, const std::string& extra = {}) {
     os << std::fixed << std::setprecision(2)
        << "{\"mode\":\"" << mode_str << "\",\"capacity\":" << capacity
        << ",\"chunk\":" << chunk << ",\"prompt_tokens\":" << stats.prompt_tokens
@@ -148,7 +151,7 @@ void print_bench_json(std::ostream &os, const std::string &mode_str, int capacit
        << ",\"graph_replays\":" << stats.graph_replays
        << ",\"launches_per_decode_step\":" << stats.launches_per_decode_step
        << ",\"peak_vram_mib\":" << (stats.peak_vram_bytes >> 20)
-       << ",\"total_vram_mib\":" << (stats.total_vram_bytes >> 20)
+       << ",\"total_vram_mib\":" << (stats.total_vram_bytes >> 20) << extra
        << ",\"out_ids\":[";
     for (size_t i = 0; i < out_ids.size(); ++i) {
         if (i)
@@ -217,10 +220,15 @@ int main(int argc, char **argv) {
         bool test_lora = false;
         bool bench_lora = false;
         bool vram_matrix = false;
-        bool serve = false;
+        bool serve = false, lz4=false;
+        int verify_cache_tokens = 0;
+        bool synthetic_cache = false;
+        int ram_mib = 0, max_sessions = 32, block_tokens = 512, checkpoint_tokens = 4096,
+            min_tokens = 512;
         bool warmup = false;
         bool profile_decode = false;
         bool no_graph = false;
+        bool adaptive_split_k = false;
 
         for (int i = 1; i < argc; ++i) {
             std::string arg = argv[i];
@@ -229,7 +237,25 @@ int main(int argc, char **argv) {
                     throw std::invalid_argument(std::string("missing value for ") + flag);
                 return argv[++i];
             };
-            if (arg == "--model")
+            if (arg == "--kv-cache-ram-mib")
+                ram_mib = std::stoi(need(arg.c_str()));
+            else if (arg == "--kv-cache-max-sessions")
+                max_sessions = std::stoi(need(arg.c_str()));
+            else if (arg == "--kv-cache-block-tokens")
+                block_tokens = std::stoi(need(arg.c_str()));
+            else if (arg == "--kv-cache-checkpoint-tokens")
+                checkpoint_tokens = std::stoi(need(arg.c_str()));
+            else if (arg == "--kv-cache-min-tokens")
+                min_tokens = std::stoi(need(arg.c_str()));
+            else if (arg == "--kv-cache-policy") {
+                if (need(arg.c_str()) != "lru")
+                    throw std::invalid_argument("expected lru");
+            } else if (arg == "--kv-cache-compression") {
+                auto codec = need(arg.c_str());
+                if (codec != "lz4" && codec != "native")
+                    throw std::invalid_argument("expected native or lz4");
+                lz4 = codec == "lz4";
+            } else if (arg == "--model")
                 model_path = need("--model");
             else if (arg == "--assistant")
                 assistant_path = need("--assistant");
@@ -291,12 +317,18 @@ int main(int argc, char **argv) {
                 bench_lora = true;
             else if (arg == "--vram-matrix")
                 vram_matrix = true;
+            else if (arg == "--synthetic-cache-prefix")
+                synthetic_cache = true;
+            else if (arg == "--verify-cache")
+                verify_cache_tokens = std::stoi(need("--verify-cache"));
             else if (arg == "--serve")
                 serve = true;
             else if (arg == "--warmup")
                 warmup = true;
             else if (arg == "--profile-decode")
                 profile_decode = true;
+            else if (arg == "--adaptive-split-k")
+                adaptive_split_k = true;
             else if (arg == "--no-graph")
                 no_graph = true;
             else
@@ -331,6 +363,9 @@ int main(int argc, char **argv) {
             return 0;
         }
 
+        if (ram_mib < 0 || max_sessions < 1 || block_tokens < 1 || block_tokens > window ||
+            checkpoint_tokens < 1 || min_tokens < 1)
+            throw std::invalid_argument("invalid KV cache settings");
         if (model_path.empty())
             throw std::invalid_argument("--model is required");
         if (ids_str.empty() && !serve && probe_pos < 0)
@@ -343,11 +378,13 @@ int main(int argc, char **argv) {
         std::vector<int> ids = ids_str.empty() ? std::vector<int>{200000} : parse_ids(ids_str);
         SamplerConfig sampler{temp, top_k, top_p, seed};
 
-        MuseEngine engine(model_path, capacity, chunk, verify_sha, kv_mode);
+        if (serve)
+            std::signal(SIGUSR1, [](int) { cancelled = 1; });
+        MuseEngine engine(model_path, capacity, chunk, verify_sha, kv_mode, adaptive_split_k);
         std::unique_ptr<LoraAdapter> active_lora;
         if (!adapter_name.empty()) {
-            active_lora = std::make_unique<LoraAdapter>(adapters_dir, adapter_name,
-                                                        engine.stream_handle());
+            active_lora =
+                std::make_unique<LoraAdapter>(adapters_dir, adapter_name, engine.stream_handle());
             engine.set_lora(active_lora.get(), adapter_strength);
         }
         engine.set_hip_graph(!no_graph);
@@ -357,13 +394,29 @@ int main(int argc, char **argv) {
             engine.reset();
         }
 
+        if (verify_cache_tokens) {
+            if (verify_cache_tokens < 1 || verify_cache_tokens > capacity - 9)
+                throw std::invalid_argument("invalid cache verification length");
+            verify_cache(engine, make_repeated_prompt(ids, verify_cache_tokens), lz4, synthetic_cache);
+            std::cout << "{\"cache_exact\":true,\"tokens\":" << verify_cache_tokens
+                      << ",\"synthetic_prefix\":" << (synthetic_cache ? "true" : "false") << "}"
+                      << std::endl;
+            return 0;
+        }
         if (probe_pos >= 0) {
-            int steps = std::max(4, std::min(max_tokens, 32));
+            int steps = std::clamp(max_tokens, 4, 128);
             auto prof = engine.bench_decode_at(probe_pos, ids[0], steps);
             std::cout << std::fixed << std::setprecision(2)
                       << "{\"mode\":\"" << prof.mode << "\",\"kv_mode\":\"" << kv_mode_str
                       << "\",\"capacity\":" << capacity << ",\"chunk\":" << chunk
+                      << ",\"adaptive_split_k\":" << (adaptive_split_k ? "true" : "false")
                       << ",\"pos\":" << prof.pos << ",\"steps\":" << prof.steps
+                      << ",\"op_local_splits\":" << prof.op_splits.local
+                      << ",\"op_global_splits\":" << prof.op_splits.global
+                      << ",\"first_timed_pos\":" << prof.pos + 1
+                      << ",\"last_timed_pos\":" << prof.pos + prof.steps
+                      << ",\"local_attn_us\":" << prof.local_l0.attn_us
+                      << ",\"local_splitk_us\":" << prof.local_l0.splitk_us
                       << ",\"global_attn_us\":" << prof.global_l3.attn_us
                       << ",\"global_splitk_us\":" << prof.global_l3.splitk_us
                       << ",\"gpu_p50_ms\":" << prof.gpu_p50_ms
@@ -404,6 +457,10 @@ int main(int argc, char **argv) {
             std::cout << std::fixed << std::setprecision(2)
                       << "{\"mode\":\"" << prof.mode << "\",\"pos\":" << prof.pos
                       << ",\"steps\":" << prof.steps
+                      << ",\"op_local_splits\":" << prof.op_splits.local
+                      << ",\"op_global_splits\":" << prof.op_splits.global
+                      << ",\"first_timed_pos\":" << prof.pos + 1
+                      << ",\"last_timed_pos\":" << prof.pos + prof.steps
                       << ",\"launches_per_step\":" << prof.launches_per_step
                       << ",\"fused\":" << (prof.fused ? "true" : "false")
                       << ",\"hip_graph\":" << (prof.hip_graph ? "true" : "false")
@@ -902,36 +959,162 @@ int main(int argc, char **argv) {
         }
 
         if (serve) {
-            std::string line;
+
+            SessionCache cache(size_t(ram_mib) << 20, max_sessions, block_tokens, min_tokens, lz4);
+            auto transfer = engine.transfer();
+            std::string line, active_ws, active_session;
+            int saved = 0;
+            using Clock = std::chrono::steady_clock;
+            auto elapsed = [](auto start) {
+                return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            };
             while (std::getline(std::cin, line)) {
-                bool blank = std::all_of(line.begin(), line.end(),
-                                         [](unsigned char c) { return std::isspace(c); });
-                if (blank)
+                if (line.find_first_not_of(" \t\r") == std::string::npos)
                     continue;
-                std::string val;
-                if (extract_json_number_str(line, "reset", val) && val == "true")
+                cancelled = 0;
+                try {
+                    auto field = [&](const char *key, std::string fallback) {
+                        std::string raw;
+                        if (!extract_json_number_str(line, key, raw))
+                            return fallback;
+                        if (raw.size() < 3 || raw.size() > 130 || raw.front() != '"' ||
+                            raw.back() != '"')
+                            throw std::invalid_argument("invalid identifier");
+                        auto value = raw.substr(1, raw.size() - 2);
+                        for (unsigned char c : value)
+                            if (!std::isalnum(c) && c != '-' && c != '_' && c != '.')
+                                throw std::invalid_argument("invalid identifier");
+                        return value;
+                    };
+                    auto ws = field("workspace_id", "default");
+                    auto session = field("session_id", "default");
+                    auto request = field("request_id", "");
+                    auto clear = field("clear_cache", "");
+                    std::string val;
+                    bool stream = extract_json_number_str(line, "stream", val) && val == "true";
+                    bool reset = extract_json_number_str(line, "reset", val) && val == "true";
+                    if (!clear.empty() || reset) {
+                        if (clear == "all")
+                            cache.clear();
+                        else if (clear == "workspace")
+                            cache.clear(ws);
+                        else if (clear.empty() || clear == "session")
+                            cache.clear(ws, session);
+                        else
+                            throw std::invalid_argument("unknown clear scope");
+                        if (clear == "all" ||
+                            (ws == active_ws && (clear == "workspace" || session == active_session))) {
+                            engine.reset();
+                            saved = 0;
+                        }
+                        if (!clear.empty()) {
+                            std::cout << "{\"ok\":true,\"cache_bytes\":" << cache.used() << "}"
+                                      << std::endl;
+                            continue;
+                        }
+                    }
+                    auto req_ids = extract_json_int_array(line, "ids");
+                    int req_max = max_tokens;
+                    if (extract_json_number_str(line, "max_tokens", val))
+                        req_max = std::stoi(val);
+                    Plan(capacity, chunk).validate(0, req_ids, req_max);
+                    SamplerConfig req_sampler = sampler;
+                    if (extract_json_number_str(line, "temp", val))
+                        req_sampler.temperature = std::stof(val);
+                    if (extract_json_number_str(line, "top_k", val))
+                        req_sampler.top_k = std::stoi(val);
+                    if (extract_json_number_str(line, "top_p", val))
+                        req_sampler.top_p = std::stof(val);
+                    bool seeded = extract_json_number_str(line, "seed", val);
+                    if (seeded)
+                        req_sampler.seed = std::stoull(val);
+                    if (!std::isfinite(req_sampler.temperature) || !std::isfinite(req_sampler.top_p))
+                        throw std::invalid_argument("nonfinite sampling parameter");
+
+                    double save_ms = 0, restore_ms = 0;
+                    auto key = engine.prefix_key();
+                    auto save = [&] {
+                        int n = engine.prefix_position();
+                        if (!ram_mib || n < min_tokens || n == saved)
+                            return;
+                        // Forward enqueues HIP work asynchronously. Attribute the wait to prefill.
+                        HIP(hipStreamSynchronize(engine.stream_handle()));
+                        auto start = Clock::now();
+                        cache.save(active_ws, active_session, key, engine.snapshot(), transfer);
+                        saved = n;
+                        save_ms += elapsed(start);
+                    };
+                    auto start = Clock::now();
+                    const auto &current = engine.active_prefix();
+                    bool compatible = ws == active_ws && session == active_session &&
+                                      extends(req_ids, current.ids()) &&
+                                      (req_ids.size() != current.ids().size() || current.has_logits());
+                    if (compatible && ram_mib && current.position() < int(req_ids.size()))
+                        compatible = cache.matched(ws, key, req_ids) <= current.position();
+                    if (!compatible || reset) {
+                        save();
+                        engine.reset();
+                        saved = 0;
+                        if (ram_mib && !reset) {
+                            auto begin = Clock::now();
+                            try {
+                                auto hit = cache.restore(ws, key, req_ids, transfer, session);
+                                if (hit) {
+                                    engine.restore_snapshot(*hit);
+                                    saved = engine.prefix_position();
+                                }
+                            } catch (const std::exception &e) {
+                                std::cerr << "KV restore failed: " << e.what() << '\n';
+                                engine.reset();
+                            }
+                            restore_ms = elapsed(begin);
+                        }
+                    }
+                    active_ws = ws;
+                    active_session = session;
+                    if (seeded && (ram_mib || !request.empty()))
+                        engine.reset_sampler();
+                    auto setup_ms = elapsed(start);
+                    RunStats st{};
+                    auto out_ids = engine.generate_tokens(
+                        req_ids, req_max, req_sampler, &st,
+                        [&](bool last) {
+                            if (cancelled)
+                                throw std::runtime_error("cancelled");
+                            int n = engine.prefix_position();
+                            if (last ||
+                                n / checkpoint_tokens >
+                                    (n - engine.active_prefix().schedule().back()) / checkpoint_tokens)
+                                save();
+                        },
+                        [&](int token) {
+                            if (stream)
+                                std::cout << "{\"request_id\":\"" << request << "\",\"token\":" << token
+                                          << "}" << std::endl;
+                            return !cancelled;
+                        });
+                    st.ttft_ms += setup_ms;
+                    double suffix_ms = std::max(0., st.ttft_ms - save_ms - restore_ms);
+                    std::ostringstream extra;
+                    if (ram_mib || stream || !request.empty())
+                        extra << ",\"request_id\":\"" << request
+                              << "\",\"cache_bytes\":" << cache.used()
+                              << ",\"evictions\":" << cache.evictions() << ",\"save_ms\":" << save_ms
+                              << ",\"suffix_ms\":" << suffix_ms << ",\"restore_ms\":" << restore_ms
+                              << ",\"cached_tokens\":" << st.prompt_tokens - st.prefill_tokens_run;
+                    print_bench_json(std::cout, mode_str, capacity, chunk, st, out_ids, extra.str());
+                    std::cout.flush();
+                } catch (const std::exception &e) {
                     engine.reset();
-                auto req_ids = extract_json_int_array(line, "ids");
-                int req_max = max_tokens;
-                if (extract_json_number_str(line, "max_tokens", val))
-                    req_max = std::stoi(val);
-                SamplerConfig req_sampler = sampler;
-                if (extract_json_number_str(line, "temp", val))
-                    req_sampler.temperature = std::stof(val);
-                if (extract_json_number_str(line, "top_k", val))
-                    req_sampler.top_k = std::stoi(val);
-                if (extract_json_number_str(line, "top_p", val))
-                    req_sampler.top_p = std::stof(val);
-                if (extract_json_number_str(line, "seed", val))
-                    req_sampler.seed = std::stoull(val);
-                RunStats st{};
-                auto out_ids = engine.generate_tokens(req_ids, req_max, req_sampler, &st);
-                print_bench_json(std::cout, mode_str, capacity, chunk, st, out_ids);
-                std::cout.flush();
+                    saved = 0;
+                    std::cerr << "request failed: " << e.what() << '\n';
+                    std::cout << "{\"error\":\""
+                              << (cancelled ? "cancelled" : "invalid request or generation failure")
+                              << "\"}" << std::endl;
+                }
             }
             return 0;
         }
-
         RunStats stats{};
         std::vector<int> out_ids;
         if (!dump_dflash_dir.empty() || test_dflash || bench_dflash || !assistant_path.empty()) {
@@ -1014,7 +1197,7 @@ int main(int argc, char **argv) {
                 auto ring_prompt = make_repeated_prompt(ids, 2044);
                 engine.reset();
                 auto ring_ref = engine.generate_tokens(ring_prompt, 32, SamplerConfig{});
-                std::vector<int> ring_bad(15, (ring_ref[1] == 0 ? 1 : 0));
+                std::vector<int> ring_bad(15, (ring_ref.size() > 1 && ring_ref[1] == 0 ? 1 : 0));
                 if (ring_ref.size() > 6) {
                     ring_bad[0] = ring_ref[1];
                     ring_bad[1] = ring_ref[2];
@@ -1024,8 +1207,11 @@ int main(int argc, char **argv) {
                 DFlashStats sr{};
                 auto ring_df = engine.generate_tokens_dflash(drafter, ring_prompt, 32, 16,
                                                              SamplerConfig{}, &sr, &fc_ring);
-                if (ring_df != ring_ref)
-                    throw std::runtime_error("DFlash SWA 2048 ring-wrap rollback mismatch");
+                if (ring_df != ring_ref) {
+                    auto diff = std::mismatch(ring_df.begin(), ring_df.end(), ring_ref.begin(), ring_ref.end());
+                    throw std::runtime_error("DFlash SWA 2048 ring-wrap rollback mismatch at index " +
+                                             std::to_string(diff.first - ring_df.begin()));
+                }
 
                 std::cout << "{\"dflash_parity_ok\":true,\"refused_non_greedy\":true"
                           << ",\"block16\":";

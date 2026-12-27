@@ -36,6 +36,8 @@ def run_interactive(args, tok: Tokenizer, env: dict):
         "--serve",
         "--warmup",
     ]
+    if args.adaptive_split_k:
+        cmd.append("--adaptive-split-k")
     if args.no_graph:
         cmd.append("--no-graph")
 
@@ -148,6 +150,10 @@ def main():
     parser.add_argument("--chunk", type=int, default=128)
     parser.add_argument("--no-bos", action="store_true")
     parser.add_argument("--no-graph", action="store_true")
+    parser.add_argument(
+        "--adaptive-split-k", action="store_true",
+        help="Parallelize single-token attention. Floating-point reordering may change output tokens.",
+    )
     parser.add_argument("--interactive", action="store_true")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
@@ -194,6 +200,8 @@ def main():
         ",".join(str(x) for x in ids),
         "--bench",
     ]
+    if args.adaptive_split_k:
+        cmd.append("--adaptive-split-k")
     if args.no_graph:
         cmd.append("--no-graph")
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)

@@ -13,6 +13,17 @@
 
 namespace muse {
 
+// On disk, each row owns consecutive 256-element groups. In VRAM a wave
+// reading the same group of eight adjacent rows should fetch adjacent bytes.
+constexpr unsigned kProjectionRows = 128;
+template <unsigned Rows>
+#ifdef __HIPCC__
+__host__ __device__
+#endif
+    constexpr unsigned weight_group(unsigned row, unsigned groups, unsigned g) {
+    return row / Rows * (Rows * groups) + g * Rows + row % Rows;
+}
+
 // CPU reference for multi-token Grouped W4A8 projection with arbitrary M and strides.
 // A8 is [M, stride_a] (first K columns valid per row), sums is [M, stride_sums]
 // (first K/256 valid), sx is [M], and out is [M, stride_out] (first N written).
@@ -89,7 +100,7 @@ __global__ void gemm_ref(const uint32_t *codes, const Params *params, const uint
 // Block = 128 threads (4 rows x 32 lanes). Grid = (ceil(N/4), ceil(M/TileM)).
 // Loads each W4 weight word and FP16 Params once and reuses across up to TileM tokens.
 // Strictly guards tok < m so odd M (e.g. M=15) never reads padding rows.
-template <unsigned TileM, bool UseLds>
+template <unsigned TileM, bool UseLds, unsigned Rows = 1>
 __global__ void small_m_gemm(const uint32_t *codes, const Params *params, const uint32_t *a,
                              unsigned stride_a_words, const int32_t *sums, unsigned stride_sums,
                              const float *sx, unsigned m, unsigned n, unsigned groups, float *out,
@@ -121,7 +132,7 @@ __global__ void small_m_gemm(const uint32_t *codes, const Params *params, const 
             __syncthreads();
         }
 
-        unsigned j = valid_row ? (row * groups + g) : 0;
+        unsigned j = valid_row ? weight_group<Rows>(row, groups, g) : 0;
         float s = valid_row ? float(params[j].scale) : 0.0f;
         float o = valid_row ? float(params[j].offset) : 0.0f;
         uint32_t w = valid_row ? codes[j * 32 + lane] : 0u;
@@ -159,11 +170,14 @@ __global__ void small_m_gemm(const uint32_t *codes, const Params *params, const 
 // Uses K_STEP = 64 columns (4 sub-steps per 256-group), 128-bit uint4 global loads,
 // transposed 16-byte-aligned LDS with ds_read_b128, and software-pipelined sub-steps.
 // Matches gemm_ref bit-for-bit with zero cross-lane shuffles.
-template <unsigned TileM, unsigned TileN, unsigned RegM, unsigned RegN>
-__global__ __launch_bounds__((TileM / RegM) * (TileN / RegN), 2) void gemm_prefill(
-    const uint32_t *codes, const Params *params, const uint32_t *a, unsigned stride_a_words,
-    const int32_t *sums, unsigned stride_sums, const float *sx, unsigned m, unsigned n,
-    unsigned groups, float *out, unsigned stride_out) {
+template <unsigned TileM, unsigned TileN, unsigned RegM, unsigned RegN, unsigned Rows = 1,
+          bool Aligned = false, bool FullM = false, bool WeightFirst = false>
+__global__ __launch_bounds__((TileM / RegM) * (TileN / RegN),
+                             2) void gemm_prefill(const uint32_t *codes, const Params *params,
+                                                  const uint32_t *a, unsigned stride_a_words,
+                                                  const int32_t *sums, unsigned stride_sums,
+                                                  const float *sx, unsigned m, unsigned n,
+                                                  unsigned groups, float *out, unsigned stride_out) {
     constexpr unsigned ThreadsM = TileM / RegM;
     constexpr unsigned ThreadsN = TileN / RegN;
     constexpr unsigned BlockThreads = ThreadsM * ThreadsN;
@@ -175,30 +189,39 @@ __global__ __launch_bounds__((TileM / RegM) * (TileN / RegN), 2) void gemm_prefi
     unsigned tid = threadIdx.x;
     unsigned tm = tid / ThreadsN;
     unsigned tn = tid % ThreadsN;
-    unsigned m_base = blockIdx.y * TileM;
-    unsigned n_base = blockIdx.x * TileN;
+    // On full tiles, adjacent workgroups can consume the same weight panel.
+    unsigned m_base = (WeightFirst ? blockIdx.x : blockIdx.y) * TileM;
+    unsigned n_base = (WeightFirst ? blockIdx.y : blockIdx.x) * TileN;
     if (m_base >= m || n_base >= n)
         return;
 
-    // Transposed LDS with +4 uint32 padding: guarantees 16B alignment for uint4 ds_read_b128
-    // and avoids bank conflicts when reading RegM/RegN columns along M/N.
-    constexpr unsigned kASt = TileM + 4;
-    constexpr unsigned kWSt = TileN + 4;
+    // Unpadded 64x64 fits both buffers in 16 KiB. The 32x64 tile
+    // and the general path run faster with four words of padding.
+    constexpr unsigned padding = Aligned && TileM != 32 ? 0 : 4;
+    constexpr unsigned kASt = TileM + padding;
+    constexpr unsigned kWSt = TileN + padding;
     __shared__ uint32_t a_lds[2][16][kASt];
     __shared__ uint32_t w_lds[2][16][kWSt];
 
-    const bool a_vec_aligned = (stride_a_words % 4) == 0;
+    // Aligned projections have complete N tiles and uint4-aligned A rows.
+    // Reuse the last valid input for unused rows of the final M tile so
+    // the inner loops stay uniform. Only real rows may read sx and store.
+    static_assert(!FullM || Aligned);
+    auto input_row = [=](unsigned row) { return Aligned && !FullM ? min(row, m - 1) : row; };
+    constexpr int kUnroll = !Aligned ? 2 : TileM == 64 ? 16 : 4;
+    const bool a_vec_aligned =
+        (stride_a_words % 4) == 0 && reinterpret_cast<uintptr_t>(a) % alignof(uint4) == 0;
 
     auto load_sub = [&](unsigned buf, unsigned g, unsigned sub) {
         // Load A8: TileM * 4 uint4 chunks (16 uint32 per token in K_STEP=64).
         for (unsigned idx = tid; idx < TileM * 4; idx += BlockThreads) {
             unsigned lm = idx / 4;
             unsigned c4 = idx % 4;
-            unsigned gm = m_base + lm;
+            unsigned gm = input_row(m_base + lm);
             uint4 av{0u, 0u, 0u, 0u};
-            if (gm < m) {
+            if (Aligned || gm < m) {
                 size_t off = size_t(gm) * stride_a_words + size_t(g) * 64 + sub * 16 + c4 * 4;
-                if (a_vec_aligned) {
+                if (Aligned || a_vec_aligned) {
                     av = *reinterpret_cast<const uint4 *>(a + off);
                 } else {
                     av.x = a[off];
@@ -218,8 +241,8 @@ __global__ __launch_bounds__((TileM / RegM) * (TileN / RegN), 2) void gemm_prefi
             unsigned c4 = idx % 2;
             unsigned gn = n_base + ln;
             uint4 wv{0u, 0u, 0u, 0u};
-            if (gn < n) {
-                size_t off = (size_t(gn) * groups + g) * 32 + sub * 8 + c4 * 4;
+            if (Aligned || gn < n) {
+                size_t off = weight_group<Rows>(gn, groups, g) * 32 + sub * 8 + c4 * 4;
                 wv = *reinterpret_cast<const uint4 *>(codes + off);
             }
             unsigned kbase = c4 * 8;
@@ -257,7 +280,7 @@ __global__ __launch_bounds__((TileM / RegM) * (TileN / RegN), 2) void gemm_prefi
             if (sub < 3)
                 load_sub(buf ^ 1u, g, sub + 1);
 
-#pragma clang loop unroll_count(2)
+#pragma clang loop unroll_count(kUnroll)
             for (unsigned ks = 0; ks < 16; ++ks) {
                 uint32_t av[RegM], wv[RegN];
                 if constexpr (RegM == 1) {
@@ -296,7 +319,11 @@ __global__ __launch_bounds__((TileM / RegM) * (TileN / RegN), 2) void gemm_prefi
                     for (unsigned rn = 0; rn < RegN; ++rn)
                         dot[rm][rn] = __builtin_amdgcn_sdot4(wv[rn], av[rm], dot[rm][rn], false);
             }
-            __syncthreads();
+            // Substep 3 reads buffer 1. The barrier after substep 2 has
+            // retired all reads of buffer 0, so the next group can fill it
+            // immediately. Its initial barrier protects reuse of buffer 1.
+            if (!WeightFirst || sub != 3)
+                __syncthreads();
         }
 
         // Apply group offset and scale in exact Grouped FP32 order.
@@ -304,8 +331,8 @@ __global__ __launch_bounds__((TileM / RegM) * (TileN / RegN), 2) void gemm_prefi
 #pragma unroll
         for (unsigned rn = 0; rn < RegN; ++rn) {
             unsigned gn = n_base + tn * RegN + rn;
-            if (gn < n) {
-                Params p = params[size_t(gn) * groups + g];
+            if (Aligned || gn < n) {
+                Params p = params[weight_group<Rows>(gn, groups, g)];
                 s_val[rn] = float(p.scale);
                 o_val[rn] = float(p.offset);
             } else {
@@ -315,8 +342,8 @@ __global__ __launch_bounds__((TileM / RegM) * (TileN / RegN), 2) void gemm_prefi
         }
 #pragma unroll
         for (unsigned rm = 0; rm < RegM; ++rm) {
-            unsigned gm = m_base + tm * RegM + rm;
-            int32_t sum_g = (gm < m) ? sums[size_t(gm) * stride_sums + g] : 0;
+            unsigned gm = input_row(m_base + tm * RegM + rm);
+            int32_t sum_g = (Aligned || gm < m) ? sums[size_t(gm) * stride_sums + g] : 0;
 #pragma unroll
             for (unsigned rn = 0; rn < RegN; ++rn)
                 acc[rm][rn] += (dot[rm][rn] + sum_g * o_val[rn]) * s_val[rn];
@@ -326,12 +353,12 @@ __global__ __launch_bounds__((TileM / RegM) * (TileN / RegN), 2) void gemm_prefi
 #pragma unroll
     for (unsigned rm = 0; rm < RegM; ++rm) {
         unsigned gm = m_base + tm * RegM + rm;
-        if (gm < m) {
+        if (FullM || gm < m) {
             float scale_x = sx[gm];
 #pragma unroll
             for (unsigned rn = 0; rn < RegN; ++rn) {
                 unsigned gn = n_base + tn * RegN + rn;
-                if (gn < n)
+                if (Aligned || gn < n)
                     out[size_t(gm) * stride_out + gn] = acc[rm][rn] * scale_x;
             }
         }

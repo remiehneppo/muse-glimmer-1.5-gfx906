@@ -354,11 +354,16 @@ public:
         return e;
     }
 
-    void read_tensor(const TensorEntry &e, void *dst, bool verify_sha256 = true) const {
+    std::ifstream open_tensor(const TensorEntry &e) const {
         std::ifstream f(path_, std::ios::binary);
         if (!f)
             throw std::runtime_error("cannot reopen container: " + path_);
         f.seekg(static_cast<std::streamoff>(e.offset));
+        return f;
+    }
+
+    void read_tensor(const TensorEntry &e, void *dst, bool verify_sha256 = true) const {
+        auto f = open_tensor(e);
         if (!f.read(static_cast<char *>(dst), static_cast<std::streamsize>(e.nbytes)))
             throw std::runtime_error("failed reading tensor: " + e.name);
         if (verify_sha256) {

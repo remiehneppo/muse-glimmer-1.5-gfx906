@@ -154,3 +154,15 @@ build-native-hip/muse-run --model .local/glimmer-target.mi50 --assistant .local/
 ~~~
 
 Mặc định LoRA tắt (`off`); khi cần bật, truyền `--adapter AtomicChat|mrfakename|meepen --adapters-dir .local/adapters --adapter-strength <s >`. Kết quả kiểm chứng lưu tại [p7-lora-parity-mi50.json](results/p7-lora-parity-mi50.json) và [p7-lora-eval-mi50.json](results/p7-lora-eval-mi50.json).
+
+## Đo khởi động và prefill
+
+CLI và gateway dùng được liên kết tượng trưng trong `.local`. Nếu đặt model trên NVMe, kiểm tra ổ đã mount và đường dẫn trỏ đúng tệp trước khi chạy. Các lệnh sau dùng binary hiện tại. Để đo A/B, lưu binary cũ trước khi build và truyền đường dẫn đó qua `--baseline`.
+
+```bash
+findmnt -T "$(realpath .local/glimmer-target.mi50)"
+python3 tools/bench_load.py --cold --runs 2
+python3 tools/bench_prefill_ab.py --baseline /path/to/previous/muse-run --runs 10
+```
+
+Trên Linux, `--cold` yêu cầu bỏ cache riêng tệp target trước mỗi lượt. Đợi các tác vụ sao chép kết thúc để tránh tranh băng thông. Phép đo prefill giữ cả hai model trên GPU, cần đủ VRAM cho hai tiến trình. Xem [kết quả MI50](MI50_DECODE_PLAN.md) và [cách chạy gateway nhiều phiên](SESSION_CACHE.md).

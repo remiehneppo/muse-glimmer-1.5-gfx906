@@ -2,9 +2,45 @@
 #include "plan.hpp"
 
 namespace muse {
-constexpr int segment_size = 2048;
-constexpr int decode_splits(int pos) {
-    return pos / segment_size + 1;
+// A chunk already has parallelism across query tokens. Bound its scratch by using
+// one global partition per 2048 keys and one partition for the whole SWA window.
+constexpr int prefill_splits(int last_pos) {
+    return last_pos / 2048 + 1;
+}
+
+struct AttentionSplits {
+    int local, global;
+    bool operator==(const AttentionSplits &) const = default;
+};
+
+// M=1 needs independent KV workgroups. Keep each grid stable across many steps
+// for HIP Graph replay. The SWA window stops growing after 2048 keys.
+constexpr AttentionSplits adaptive_splits(int pos) {
+    if (pos < 32)
+        return {1, 1};
+    if (pos < 512)
+        return {4, 4};
+    if (pos < 1024)
+        return {8, 8};
+    if (pos < 2048)
+        return {16, 16};
+    if (pos < 4096)
+        return {32, 32};
+    if (pos < 16384)
+        return {32, 64};
+    if (pos < 65536)
+        return {32, 128};
+    if (pos < 262144)
+        return {32, 256};
+    return {32, 512};
+}
+
+// Split-K changes the FP32 reduction order. Preserve the original schedule by
+// default and for prefill. Speculative verification uses the decode schedule per query.
+constexpr AttentionSplits attention_splits(int pos, int m, bool adaptive) {
+    if (adaptive && m == 1)
+        return adaptive_splits(pos);
+    return {1, prefill_splits(pos + m - 1)};
 }
 
 struct KeySpan {
@@ -28,5 +64,8 @@ __host__ __device__
     int n = total < slots - offset ? total : slots - offset;
     return {{offset, n}, {0, total - n}};
 }
-static_assert(int64_t(max_context) * decode_splits(max_context - 1) <= INT32_MAX);
+// Bound both products in key_ranges so the device can use 32-bit division.
+static_assert(int64_t(max_context) * prefill_splits(max_context - 1) <= INT32_MAX);
+static_assert(int64_t(window) * adaptive_splits(max_context - 1).local <= INT32_MAX);
+static_assert(int64_t(max_context) * adaptive_splits(max_context - 1).global <= INT32_MAX);
 } // namespace muse

@@ -42,9 +42,54 @@ void check_ring(int c, int u) {
             slots[t % p.ring] = t;
         for (int t = start; t < end; ++t) {
             check_ranges(t, p.ring, true, 1, slots);
+            check_ranges(t, p.ring, true, adaptive_splits(t).local, slots);
             if (t >= 7 && (t == start || t == end - 1))
                 check_ranges(t, p.ring, true, 8, slots);
         }
+    }
+}
+
+void check_adaptive_splits() {
+    assert(prefill_splits(0) == 1);
+    assert(prefill_splits(2047) == 1);
+    assert(prefill_splits(2048) == 2);
+    assert(prefill_splits(8192) == 5);
+    assert(prefill_splits(max_context - 1) == 512);
+
+    struct Threshold {
+        int pos, local, global;
+    };
+    constexpr Threshold thresholds[] = {
+        {0, 1, 1},       {32, 4, 4},      {512, 8, 8},      {1024, 16, 16},   {2048, 32, 32},
+        {4096, 32, 64},  {16384, 32, 128}, {65536, 32, 256}, {262144, 32, 512},
+    };
+    for (size_t i = 0; i < std::size(thresholds); ++i) {
+        const auto [start, local, global] = thresholds[i];
+        int end = i + 1 < std::size(thresholds) ? thresholds[i + 1].pos : max_context;
+        for (int pos = start; pos < end; ++pos) {
+            auto splits = attention_splits(pos, 1, true);
+            auto original = attention_splits(pos, 1, false);
+            assert(original.local == 1 && original.global == prefill_splits(pos));
+            if (pos + 128 <= max_context) {
+                auto chunk = attention_splits(pos, 128, true);
+                assert(chunk == attention_splits(pos, 128, false));
+                assert(chunk.local == 1 && chunk.global == prefill_splits(pos + 127));
+            }
+            assert(splits.local == local && splits.global == global);
+            assert(splits.local <= std::min(pos + 1, window));
+            assert(splits.global <= pos + 1 && splits.global >= prefill_splits(pos));
+        }
+        for (int pos : {start, end - 1})
+            check_ranges(pos, max_context, false, global);
+    }
+
+    // Local 1M wrap with chunk=1 (ring = window + 1) and chunk=512 (ring = window + 512).
+    for (int u : {1, 512}) {
+        Plan p(max_context, u);
+        std::vector<int> ring(p.ring, -1);
+        for (int t = max_context - window; t < max_context; ++t)
+            ring[t % p.ring] = t;
+        check_ranges(max_context - 1, p.ring, true, adaptive_splits(max_context - 1).local, ring);
     }
 }
 
@@ -80,12 +125,15 @@ void check_generation() {
 
 int main() {
     check_generation();
+    check_adaptive_splits();
     for (int u : {1, 5, 64, 511, 512})
         check_ring(8193, u);
+    check_ring(2049, 1);
     check_ring(7, 7);
     for (int pos : {0, 1, 2047, 2048, 2049, 4097, 8192, 131071, max_context - 1}) {
         check_ranges(pos, max_context, false, 1);
-        check_ranges(pos, max_context, false, decode_splits(pos));
+        check_ranges(pos, max_context, false, prefill_splits(pos));
+        check_ranges(pos, max_context, false, adaptive_splits(pos).global);
     }
 
     reject([] { Plan(0, 1); });

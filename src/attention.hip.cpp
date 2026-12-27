@@ -1,6 +1,7 @@
-#include "attention_kernels.hpp"
 #include "bench_stats.hpp"
 #include "hip_bench.hpp"
+#include "prefill_attention.hpp"
+#include "wave_attention.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -23,6 +24,81 @@ uint32_t next_u32(uint32_t &s) {
 
 float rand_f32(uint32_t &s) {
     return (float(next_u32(s) & 0xffffu) / 32768.0f - 1.0f) * 2.0f;
+}
+
+// Check both subgroup widths against the original Wave64 per head. Compare
+// all partials directly so a scaling error cannot cancel during reduction.
+template <class KV> void check_prefill(int pos, int m, int splits, bool local) {
+    Stream st;
+    auto stream = st.handle;
+    int slots = local ? window + m : pos + m;
+    int count = m * kNumQHeads * splits;
+    uint32_t seed = 906;
+    auto input = [&](int n) {
+        std::vector<float> x(n);
+        for (float &v : x)
+            v = rand_f32(seed);
+        return x;
+    };
+    auto cache = [&](bool keys) {
+        auto x = input(slots * kNumKVHeads * kHeadDim);
+        // Exercise ties, repeated rescaling across tiles and underflow on
+        // the first KV head. Leave the other KV head randomized.
+        if (keys && pos == 0) {
+            for (int t = 0; t < m; ++t) {
+                float level = t % 4 == 3 ? -16.0f : float(t / 4);
+                std::fill_n(x.begin() + t * kNumKVHeads * kHeadDim, kHeadDim, level);
+            }
+        }
+        if constexpr (std::is_same_v<KV, __half>) {
+            std::vector<__half> h(x.size());
+            std::transform(x.begin(), x.end(), h.begin(), [](float a) { return __float2half(a); });
+            return h;
+        } else {
+            std::vector<KvQ4Group> h(x.size() / kKvQ4GroupSize);
+            for (size_t i = 0; i < h.size(); ++i)
+                kv_q4_quantize_group(x.data() + i * kKvQ4GroupSize, h[i]);
+            return h;
+        }
+    };
+    auto queries = input(m * kNumQHeads * kHeadDim), gates = input(m * kQkvgCols);
+    if (pos == 0) {
+        for (int t = 0; t < m; ++t)
+            std::fill_n(queries.begin() + t * kNumQHeads * kHeadDim, kHeadDim, 1.0f);
+    }
+    auto keys = cache(true), values = cache(false);
+    Buffer q, g, k, v, states;
+    upload(q, queries, stream);
+    upload(g, gates, stream);
+    upload(k, keys, stream);
+    upload(v, values, stream);
+    size_t bytes = size_t(count) * (kHeadDim + 2) * sizeof(float);
+    states.allocate(bytes);
+    auto run = [&](bool fast) {
+        float *pm = states.as<float>(), *pl = pm + count, *po = pl + count;
+        // With one partition, the gated output replaces the unused partials.
+        float *out = splits == 1 ? po : nullptr;
+        HIP(hipMemsetAsync(states.ptr, 0, bytes, stream));
+        if (fast)
+            launch_prefill_attention(stream, q.as<float>(), k.as<KV>(), v.as<KV>(), g.as<float>(), out,
+                                     pm, pl, po, pos, m, slots, local, splits);
+        else if constexpr (std::is_same_v<KV, __half>)
+            hipLaunchKernelGGL(attention_fp16<4>, dim3(kNumQHeads / 4, m, splits), 256, 0, stream,
+                               q.as<float>(), k.as<KV>(), v.as<KV>(), g.as<float>(), out, pm, pl, po,
+                               pos, m, slots, local, splits);
+        else
+            hipLaunchKernelGGL(attention_global_q4<8>, dim3(kNumQHeads / 8, m, splits), 512, 0, stream,
+                               q.as<float>(), k.as<KV>(), v.as<KV>(), g.as<float>(), out, pm, pl, po,
+                               pos, m, slots, splits);
+        HIP(hipGetLastError());
+        std::vector<uint8_t> data(bytes);
+        HIP(hipMemcpyAsync(data.data(), states.ptr, bytes, hipMemcpyDeviceToHost, stream));
+        HIP(hipStreamSynchronize(stream));
+        return data;
+    };
+    if (run(true) != run(false))
+        throw std::runtime_error("prefill attention differs at pos " + std::to_string(pos) +
+                                 " m=" + std::to_string(m));
 }
 
 void cpu_qkv_norm_rope(const std::vector<float> &qkvg, int pos_base, int m, bool local,
@@ -182,19 +258,24 @@ void verify_and_bench(const char *label, bool local, int capacity, int chunk, in
     std::vector<float> cpu_out;
     cpu_attention_gated(cpu_q, h_k, h_v, h_qkvg, pos_base, m, slots, local, cpu_out);
 
-    auto test_heads = [&]<int H>() {
+    auto test_heads = [&]<int H, bool Wave = false>() {
         auto launch = [&]() {
-            dim3 grid(kNumQHeads / H, m, splits);
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_fp16<H>), grid, dim3(H * 64), 0,
-                               stream.handle, d_q.as<float>(), d_k.as<__half>(), d_v.as<__half>(),
-                               splits == 1 ? d_qkvg.as<float>() : nullptr, d_out.as<float>(),
-                               d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(), pos_base, m,
-                               slots, local, splits);
+            if constexpr (Wave) {
+                launch_wave_attention(stream.handle, d_q.as<float>(), d_k.as<__half>(),
+                                      d_v.as<__half>(), d_pm.as<float>(), d_pl.as<float>(),
+                                      d_po.as<float>(), pos_base, nullptr, slots, local, splits);
+            } else {
+                dim3 grid(kNumQHeads / H, m, splits);
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_fp16<H>), grid, dim3(H * 64), 0,
+                                   stream.handle, d_q.as<float>(), d_k.as<__half>(), d_v.as<__half>(),
+                                   splits == 1 ? d_qkvg.as<float>() : nullptr, d_out.as<float>(),
+                                   d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(), pos_base, m,
+                                   slots, local, splits);
+            }
             if (splits > 1) {
-                hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, m), dim3(64), 0,
-                                   stream.handle, d_pm.as<float>(), d_pl.as<float>(),
-                                   d_po.as<float>(), d_qkvg.as<float>(), d_out.as<float>(), m,
-                                   splits);
+                hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, m), kHeadDim, 0,
+                                   stream.handle, d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(),
+                                   d_qkvg.as<float>(), d_out.as<float>(), m, splits);
             }
         };
         launch();
@@ -210,18 +291,21 @@ void verify_and_bench(const char *label, bool local, int capacity, int chunk, in
         double p95 = 0;
         double p50 = measure_us(launch, stream.handle, p95);
         hipFuncAttributes attr{};
-        HIP(hipFuncGetAttributes(&attr, reinterpret_cast<const void *>(attention_fp16<H>)));
-        std::cout << std::fixed << std::setprecision(4)
-                  << "{\"case\":\"" << label << "\",\"local\":" << (local ? "true" : "false")
-                  << ",\"pos\":" << pos_base << ",\"m\":" << m << ",\"splits\":" << splits
-                  << ",\"heads_per_block\":" << H << ",\"q_rel_l2\":" << std::scientific
-                  << q_err.rel_l2 << ",\"out_rel_l2\":" << err.rel_l2
-                  << ",\"out_max_abs\":" << err.max_abs << std::fixed << std::setprecision(3)
-                  << ",\"gpu_p50_us\":" << p50 << ",\"gpu_p95_us\":" << p95
-                  << ",\"vgpr\":" << attr.numRegs << ",\"lds\":" << attr.sharedSizeBytes
-                  << ",\"local_mem\":" << attr.localSizeBytes << "}\n";
+        HIP(hipFuncGetAttributes(&attr, Wave ? reinterpret_cast<const void *>(wave_attention<__half>)
+                                             : reinterpret_cast<const void *>(attention_fp16<H>)));
+        std::cout << std::fixed << std::setprecision(4) << "{\"case\":\"" << label
+                  << "\",\"local\":" << (local ? "true" : "false") << ",\"pos\":" << pos_base
+                  << ",\"m\":" << m << ",\"splits\":" << splits << ",\"wave\":" << Wave
+                  << ",\"heads_per_block\":" << H << ",\"q_rel_l2\":" << std::scientific << q_err.rel_l2
+                  << ",\"out_rel_l2\":" << err.rel_l2 << ",\"out_max_abs\":" << err.max_abs
+                  << std::fixed << std::setprecision(3) << ",\"gpu_p50_us\":" << p50
+                  << ",\"gpu_p95_us\":" << p95 << ",\"vgpr\":" << attr.numRegs
+                  << ",\"lds\":" << attr.sharedSizeBytes << ",\"local_mem\":" << attr.localSizeBytes
+                  << "}\n";
     };
 
+    if (m == 1 && splits > 1)
+        test_heads.template operator()<1, true>();
     test_heads.template operator()<1>();
     test_heads.template operator()<2>();
     test_heads.template operator()<4>();
@@ -232,15 +316,27 @@ void verify_and_bench(const char *label, bool local, int capacity, int chunk, in
 int main() {
     try {
         require_mi50();
+        check_prefill<__half>(0, 97, 1, true);
+        check_prefill<__half>(4500, 7, 1, true);
+        check_prefill<__half>(4079, 128, 1, true);
+        check_prefill<__half>(2047, 49, 2, false);
+        check_prefill<KvQ4Group>(0, 512, 1, false);
+        check_prefill<KvQ4Group>(0, 17, 1, false);
+        check_prefill<KvQ4Group>(4096, 31, 3, false);
+        check_prefill<KvQ4Group>(4096, 32, 3, false);
         // SWA ring boundary tests: pos=0, 2047, 2048, 2049, after 2 wraps (pos=4500), odd chunk m=7.
+        verify_and_bench("swa_pos32_m1", true, 8192, 64, 32, 1, 4);
         verify_and_bench("swa_pos0_m1", true, 8192, 64, 0, 1, 1);
         verify_and_bench("swa_wrap_2047_m3", true, 8192, 64, 2047, 3, 1);
         verify_and_bench("swa_2wrap_4500_m1", true, 8192, 64, 4500, 1, 1);
+        verify_and_bench("swa_2wrap_4500_m1_s32", true, 8192, 64, 4500, 1, 32);
+        verify_and_bench("swa_chunk1_8192_m1_s32", true, 16384, 1, 8192, 1, 32);
         verify_and_bench("swa_2wrap_4500_m7", true, 8192, 64, 4500, 7, 1);
         // Global NoPE + split-K tests: short (512), medium (4096, splits=1 vs 4), long (16384, splits=8).
         verify_and_bench("global_512_s1", false, 32768, 64, 511, 1, 1);
         verify_and_bench("global_4096_s1", false, 32768, 64, 4095, 1, 1);
         verify_and_bench("global_4096_s4", false, 32768, 64, 4095, 1, 4);
+        verify_and_bench("global_8193_s64", false, 32768, 64, 8192, 1, 64);
         verify_and_bench("global_16384_s1", false, 32768, 64, 16383, 1, 1);
         verify_and_bench("global_16384_s8", false, 32768, 64, 16383, 1, 8);
         return 0;

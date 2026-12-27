@@ -8,9 +8,14 @@
 #include "kv_q4_kernels.hpp"
 #include "lora.hpp"
 #include "lora_kernels.hpp"
+#include "prefill_attention.hpp"
 #include "prefix.hpp"
+#include "wave_attention.hpp"
+#include "weight_upload.hpp"
 #include "workspace.hpp"
-#include "attention_kernels.hpp"
+#include "session_cache.hpp"
+#include "kv_transfer.hpp"
+#include <functional>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -98,6 +103,7 @@ struct DecodeProfile {
     std::string mode;
     int pos = 0;
     int steps = 0;
+    AttentionSplits op_splits{1, 1};
     int launches_per_step = 0;
     bool fused = false;
     bool hip_graph = false;
@@ -146,6 +152,7 @@ class MuseEngine {
     static constexpr int kGlobalQ4HeadsPerBlock = 8;
     Plan plan_;
     KvMode kv_mode_;
+    const bool adaptive_split_k_;
     Stream stream_;
     Buffer d_weights_;
     Buffer d_norms_;
@@ -182,7 +189,7 @@ class MuseEngine {
 
     struct DecodeGraphKey {
         KvMode kv_mode;
-        int splits;
+        AttentionSplits splits;
         bool fused_greedy;
         bool greedy;
         int top_k;
@@ -245,8 +252,48 @@ class MuseEngine {
                  unsigned stride_a_words, const int32_t *sums, unsigned stride_sums,
                  const float *sx, unsigned m, unsigned n, unsigned k, float *out,
                  unsigned stride_out) {
-        launch_projection(stream_.handle, codes, params, a, stride_a_words, sums, stride_sums, sx,
-                          m, n, k, out, stride_out);
+        launch_projection<kProjectionRows>(stream_.handle, codes, params, a, stride_a_words, sums,
+                                           stride_sums, sx, m, n, k, out, stride_out);
+    }
+
+    // Share the dispatch between prefill, graph replay and operator timing.
+    template <typename KV>
+    void attend(const float *q, const KV *k, const KV *v, const float *qkvg, float *out, float *pm,
+                float *pl, float *po, int pos, int m, const int32_t *device_pos, int slots, bool local,
+                int splits) {
+        if (m > 1) {
+            launch_prefill_attention(stream_.handle, q, k, v, qkvg, out, pm, pl, po, pos, m, slots,
+                                     local, splits);
+            return;
+        }
+        if (adaptive_split_k_ && splits > 1) {
+            launch_wave_attention(stream_.handle, q, k, v, pm, pl, po, pos, device_pos, slots, local,
+                                  splits);
+            return;
+        }
+        constexpr bool q4 = std::is_same_v<KV, KvQ4Group>;
+        constexpr int heads = q4 ? kGlobalQ4HeadsPerBlock : 4;
+        dim3 grid(kNumQHeads / heads, m, splits), block(heads * 64);
+        const float *gate = splits == 1 ? qkvg : nullptr;
+        if constexpr (q4) {
+            if (device_pos)
+                hipLaunchKernelGGL(attention_global_q4_devpos<heads>, grid, block, 0, stream_.handle, q,
+                                   k, v, gate, out, pm, pl, po, device_pos, slots, splits);
+            else
+                hipLaunchKernelGGL(attention_global_q4<heads>, grid, block, 0, stream_.handle, q, k, v,
+                                   gate, out, pm, pl, po, pos, m, slots, splits);
+        } else {
+            if (device_pos)
+                hipLaunchKernelGGL(attention_fp16_devpos<heads>, grid, block, 0, stream_.handle, q, k,
+                                   v, gate, out, pm, pl, po, device_pos, slots, local, splits);
+            else
+                hipLaunchKernelGGL(attention_fp16<heads>, grid, block, 0, stream_.handle, q, k, v, gate,
+                                   out, pm, pl, po, pos, m, slots, local, splits);
+        }
+    }
+
+    AttentionSplits splits_for(int pos, int m = 1) const {
+        return attention_splits(pos, m, adaptive_split_k_);
     }
 
     void sync_rng(uint64_t seed) {
@@ -261,8 +308,10 @@ class MuseEngine {
 
 public:
     MuseEngine(const std::string &mi50_path, int capacity, int chunk,
-               bool verify_tensor_sha = false, KvMode kv_mode = KvMode::GlobalQ4)
-        : plan_(capacity, chunk), kv_mode_(kv_mode), prefix_(plan_) {
+               bool verify_tensor_sha = false, KvMode kv_mode = KvMode::GlobalQ4,
+               bool adaptive_split_k = false)
+        : plan_(capacity, chunk), kv_mode_(kv_mode), adaptive_split_k_(adaptive_split_k),
+          prefix_(plan_) {
         auto t0 = std::chrono::steady_clock::now();
         size_t free_vram = require_mi50();
         size_t dev_free = 0, dev_total = 0;
@@ -273,11 +322,7 @@ public:
         model_revision_ = cnt.revision();
 
         const std::string base = "model.language_model.";
-        struct UploadItem {
-            const TensorEntry *entry;
-            size_t dev_offset;
-        };
-        std::vector<UploadItem> weight_items;
+        std::vector<WeightUpload> weight_items;
         weight_items.reserve(420);
         size_t w_cursor = 0;
         auto plan_weight = [&](const std::string &name, uint8_t dtype,
@@ -371,23 +416,7 @@ public:
             layers_[i].post_ffn_norm = n_ptr(lo[i].pfn);
         }
 
-        // Stream weight tensors using a reusable staging buffer.
-        size_t max_tensor_bytes = 0;
-        for (const auto &it : weight_items)
-            max_tensor_bytes = std::max(max_tensor_bytes, static_cast<size_t>(it.entry->nbytes));
-        std::vector<uint8_t> stage(max_tensor_bytes);
-        std::vector<uint8_t> head_sample, tail_sample;
-        for (size_t idx = 0; idx < weight_items.size(); ++idx) {
-            const auto &it = weight_items[idx];
-            size_t nb = static_cast<size_t>(it.entry->nbytes);
-            cnt.read_tensor(*it.entry, stage.data(), verify_tensor_sha);
-            HIP(hipMemcpyAsync(w_ptr(it.dev_offset), stage.data(), nb, hipMemcpyHostToDevice,
-                               stream_.handle));
-            if (idx == 0)
-                head_sample.assign(stage.data(), stage.data() + std::min<size_t>(256, nb));
-            if (idx + 1 == weight_items.size())
-                tail_sample.assign(stage.data() + (nb > 256 ? nb - 256 : 0), stage.data() + nb);
-        }
+        upload_weights(cnt, weight_items, d_weights_.ptr, stream_.handle, verify_tensor_sha);
 
         // Read and expand BF16 norms to FP32, then upload.
         std::vector<uint16_t> bf16_buf(WorkspacePlan::kHidden);
@@ -402,16 +431,20 @@ public:
                            hipMemcpyHostToDevice, stream_.handle));
         HIP(hipStreamSynchronize(stream_.handle));
 
-        // Verify uploaded head and tail bytes on GPU.
-        std::vector<uint8_t> rb_head(head_sample.size()), rb_tail(tail_sample.size());
-        HIP(hipMemcpy(rb_head.data(), w_ptr(weight_items.front().dev_offset), rb_head.size(),
-                      hipMemcpyDeviceToHost));
-        const auto &last_w = weight_items.back();
-        size_t last_off =
-            last_w.dev_offset + static_cast<size_t>(last_w.entry->nbytes) - rb_tail.size();
-        HIP(hipMemcpy(rb_tail.data(), w_ptr(last_off), rb_tail.size(), hipMemcpyDeviceToHost));
-        if (rb_head != head_sample || rb_tail != tail_sample)
-            throw std::runtime_error("GPU weight upload verification failed");
+        {
+            Buffer temp;
+            temp.allocate(kRepackBytes);
+            for (const auto &layer : lo) {
+                auto pack = [&](size_t codes, size_t meta, unsigned n, unsigned k) {
+                    repack_projection(stream_.handle, w_ptr(codes), w_ptr(meta), n, k, temp.ptr);
+                };
+                pack(layer.qc, layer.qm, 8704, 6656);
+                pack(layer.oc, layer.om, 6656, 4096);
+                pack(layer.gc, layer.gm, 39936, 6656);
+                pack(layer.dc, layer.dm, 6656, 19968);
+            }
+            HIP(hipStreamSynchronize(stream_.handle));
+        }
 
         HIP(hipMemGetInfo(&dev_free, &dev_total));
         peak_vram_bytes_ = dev_total - dev_free;
@@ -484,7 +517,10 @@ public:
         if (lora_ != nullptr) {
             ak = AdapterKey{lora_->revision(), lora_->sha256(), "hip-fp32-v1", lora_scale_};
         }
-        return PrefixKey{model_revision_, "a40eef9-tok", layout, mode_name(), ak};
+        return PrefixKey{model_revision_, "a40eef9-tok", layout,
+                         std::string(mode_name()) + (adaptive_split_k_ ? "-adaptive" : "-fixed") +
+                             std::to_string(plan_.chunk),
+                         ak};
     }
 
     // Run 52 blocks starting at absolute `pos` for `ids.size() <= plan.chunk` tokens.
@@ -550,6 +586,7 @@ public:
             return host;
         };
 
+        const auto partition = splits_for(pos, m);
         bool use_fused = (trace == nullptr);
         if (use_fused) {
             hipLaunchKernelGGL(batched_rmsnorm_a8, dim3(m), dim3(256), 0, stream_.handle, d_x,
@@ -578,32 +615,45 @@ public:
                     unsigned(m), 8704, WorkspacePlan::kHidden, d_qkvg, 8704);
 
             // QK norm + scale 3.87 + half-split RoPE (local) + FP16 or Global-Q4 KV cache write
-            int splits = local ? 1 : decode_splits(pos + m - 1);
+            // DFlash verification must reproduce the partition used by standalone
+            // decode for each query. A draft can straddle a graph threshold.
+            auto attend_chunk = [&](auto *keys, auto *values) {
+                const bool verify = all_logits && d_taps_out != nullptr;
+                for (int first = 0; first < m;) {
+                    auto schedule = verify ? splits_for(pos + first) : partition;
+                    int splits = local ? schedule.local : schedule.global;
+                    int count = m - first;
+                    if (verify && adaptive_split_k_ && splits > 1) {
+                        // Reuse the single-token partial buffers on this stream.
+                        count = 1;
+                    } else if (verify) {
+                        while (count > 1 && splits_for(pos + first + count - 1) != schedule)
+                            --count;
+                    }
+                    auto *gate = d_qkvg + first * kQkvgCols;
+                    auto *out = d_attn_out + first * kNumQHeads * kHeadDim;
+                    attend(d_q + first * kNumQHeads * kHeadDim, keys, values, gate, out,
+                           d_pm, d_pl, d_po, pos + first, count, nullptr, slots, local, splits);
+                    if (splits > 1) {
+                        hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, count), kHeadDim,
+                                           0, stream_.handle, d_pm, d_pl, d_po, gate, out, count,
+                                           splits);
+                    }
+                    first += count;
+                }
+            };
             bool global_q4 = (!local && kv_mode_ == KvMode::GlobalQ4);
             if (global_q4) {
                 KvQ4Group *k_q4 = kv_global_q4_ptr(i, false);
                 KvQ4Group *v_q4 = kv_global_q4_ptr(i, true);
                 hipLaunchKernelGGL(qkv_norm_kv_write_global_q4, dim3(36, m), dim3(64), 0,
                                    stream_.handle, d_qkvg, d_q, k_q4, v_q4, pos, m);
-                dim3 attn_grid(kNumQHeads / kGlobalQ4HeadsPerBlock, m, splits);
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_global_q4<kGlobalQ4HeadsPerBlock>),
-                                   attn_grid, dim3(kGlobalQ4HeadsPerBlock * 64), 0, stream_.handle,
-                                   d_q, k_q4, v_q4, splits == 1 ? d_qkvg : nullptr, d_attn_out,
-                                   d_pm, d_pl, d_po, pos, m, slots, splits);
+                attend_chunk(k_q4, v_q4);
             } else {
                 hipLaunchKernelGGL(qkv_norm_rope_kv_write, dim3(36, m), dim3(64), 0, stream_.handle,
                                    d_qkvg, d_q, k_cache, v_cache, pos, m, slots, local,
                                    d_rope_freq);
-                constexpr int kHeadsPerBlock = 4;
-                dim3 attn_grid(kNumQHeads / kHeadsPerBlock, m, splits);
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_fp16<kHeadsPerBlock>), attn_grid,
-                                   dim3(kHeadsPerBlock * 64), 0, stream_.handle, d_q, k_cache,
-                                   v_cache, splits == 1 ? d_qkvg : nullptr, d_attn_out, d_pm,
-                                   d_pl, d_po, pos, m, slots, local, splits);
-            }
-            if (splits > 1) {
-                hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, m), dim3(64), 0,
-                                   stream_.handle, d_pm, d_pl, d_po, d_qkvg, d_attn_out, m, splits);
+                attend_chunk(k_cache, v_cache);
             }
 
             bool do_trace = should_trace(i);
@@ -654,8 +704,8 @@ public:
             }
 
             // A8(gated) -> o_proj -> post_attention_layernorm (centered, eps=1e-8) + residual -> d_x
-            hipLaunchKernelGGL(batched_a8_only, dim3(m), dim3(256), 0, stream_.handle, d_attn_out,
-                               m, 4096, d_sx, d_a8, d_sums);
+            hipLaunchKernelGGL(attention_a8, dim3(m), dim3(kAttentionA8Threads), 0, stream_.handle,
+                               d_attn_out, d_sx, d_a8, d_sums);
             project(lw.o_codes, lw.o_meta, reinterpret_cast<const uint32_t *>(d_a8), 4096 / 4,
                     d_sums, 4096 / 256, d_sx, unsigned(m), WorkspacePlan::kHidden, 4096, d_o_out,
                     WorkspacePlan::kHidden);
@@ -671,9 +721,9 @@ public:
                                    lora_scale_);
             }
             if (use_fused) {
-                hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(m), dim3(256), 0,
-                                   stream_.handle, d_o_out, lw.post_attn_norm, d_x, lw.pre_ffn_norm,
-                                   m, 1e-8f, 1e-5f, true, d_sx, d_a8, d_sums);
+                hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(m), dim3(kNormThreads), 0,
+                                   stream_.handle, d_o_out, lw.post_attn_norm, d_x, lw.pre_ffn_norm, m,
+                                   1e-8f, 1e-5f, true, d_sx, d_a8, d_sums);
             } else {
                 hipLaunchKernelGGL(batched_post_norm_residual, dim3(m), dim3(256), 0,
                                    stream_.handle, d_o_out, lw.post_attn_norm, d_x, m,
@@ -729,14 +779,14 @@ public:
             }
 
             if (use_fused && (i + 1 < int(WorkspacePlan::kLayers))) {
-                hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(m), dim3(256), 0,
+                hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(m), dim3(kNormThreads), 0,
                                    stream_.handle, d_down, lw.post_ffn_norm, d_x,
-                                   layers_[size_t(i + 1)].in_norm, m, 1e-8f, 1e-5f, true, d_sx,
-                                   d_a8, d_sums);
+                                   layers_[size_t(i + 1)].in_norm, m, 1e-8f, 1e-5f, true, d_sx, d_a8,
+                                   d_sums);
             } else if (use_fused && (m == 1 || all_logits)) {
-                hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(m), dim3(256), 0,
-                                   stream_.handle, d_down, lw.post_ffn_norm, d_x, final_norm_, m,
-                                   1e-8f, 1e-5f, false, d_sx, d_a8, d_sums);
+                hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(m), dim3(kNormThreads), 0,
+                                   stream_.handle, d_down, lw.post_ffn_norm, d_x, final_norm_, m, 1e-8f,
+                                   1e-5f, false, d_sx, d_a8, d_sums);
             } else {
                 hipLaunchKernelGGL(batched_post_norm_residual, dim3(m), dim3(256), 0,
                                    stream_.handle, d_down, lw.post_ffn_norm, d_x, m,
@@ -768,9 +818,10 @@ public:
             trace->m = m;
             trace->final_norm = copy_vec(d_norm, size_t(lm_m) * WorkspacePlan::kHidden);
         }
-        project(lm_head_codes_, lm_head_meta_, reinterpret_cast<const uint32_t *>(d_a8),
-                WorkspacePlan::kHidden / 4, d_sums, WorkspacePlan::kHidden / 256, d_sx,
-                unsigned(lm_m), vocab, WorkspacePlan::kHidden, d_logits, vocab);
+        launch_projection(stream_.handle, lm_head_codes_, lm_head_meta_,
+                          reinterpret_cast<const uint32_t *>(d_a8), WorkspacePlan::kHidden / 4, d_sums,
+                          WorkspacePlan::kHidden / 256, d_sx, unsigned(lm_m), vocab,
+                          WorkspacePlan::kHidden, d_logits, vocab);
         size_t logit_count = size_t(lm_m) * vocab;
         hipLaunchKernelGGL(apply_softcap, dim3((logit_count + 255) / 256), dim3(256), 0,
                            stream_.handle, d_logits, logit_count);
@@ -889,7 +940,8 @@ public:
     // Enqueue 1 full M=1 decode step + GPU sampling + epilogue using only device-resident buffers.
     // Must contain zero host allocations, zero host-device copies, and zero stream synchronizations
     // so it is safely capturable into a HIP Graph.
-    void enqueue_decode_step(int splits, const SamplerConfig &sampler, bool can_use_fused_greedy) {
+    void enqueue_decode_step(AttentionSplits splits, const SamplerConfig &sampler,
+                             bool can_use_fused_greedy) {
         int32_t *d_decode_pos = scratch_ptr<int32_t>(ws_.off_decode_pos);
         int32_t *d_decode_tok = scratch_ptr<int32_t>(ws_.off_decode_tok);
         const double *d_rope_freq = scratch_ptr<double>(ws_.off_rope_freq);
@@ -929,13 +981,12 @@ public:
                            layers_[0].in_norm, 1, int(WorkspacePlan::kHidden), 1e-5f, true, d_norm,
                            d_sx, d_a8, d_sums);
 
-        constexpr int kHeadsPerBlock = 4;
         const int groups_ffn = int(WorkspacePlan::kFfnHidden) / 256;
         for (int i = 0; i < int(WorkspacePlan::kLayers); ++i) {
             const auto &lw = layers_[size_t(i)];
             bool local = (i % 4) != 3;
             int slots = local ? plan_.ring : plan_.capacity;
-            int layer_splits = local ? 1 : splits;
+            int layer_splits = local ? splits.local : splits.global;
             __half *k_cache = kv_ptr(i, false);
             __half *v_cache = kv_ptr(i, true);
 
@@ -947,29 +998,23 @@ public:
                 KvQ4Group *v_q4 = kv_global_q4_ptr(i, true);
                 hipLaunchKernelGGL(qkv_norm_kv_write_global_q4_devpos, dim3(36, 1), dim3(64), 0,
                                    stream_.handle, d_qkvg, d_q, k_q4, v_q4, d_decode_pos);
-                dim3 attn_grid(kNumQHeads / kGlobalQ4HeadsPerBlock, 1, layer_splits);
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_global_q4_devpos<kGlobalQ4HeadsPerBlock>),
-                                   attn_grid, dim3(kGlobalQ4HeadsPerBlock * 64), 0, stream_.handle,
-                                   d_q, k_q4, v_q4, layer_splits == 1 ? d_qkvg : nullptr,
-                                   d_attn_out, d_pm, d_pl, d_po, d_decode_pos, slots, layer_splits);
+                attend(d_q, k_q4, v_q4, d_qkvg, d_attn_out, d_pm, d_pl, d_po, 0, 1, d_decode_pos, slots,
+                       local, layer_splits);
             } else {
                 hipLaunchKernelGGL(qkv_norm_rope_kv_write_devpos, dim3(36, 1), dim3(64), 0,
                                    stream_.handle, d_qkvg, d_q, k_cache, v_cache, d_decode_pos,
                                    d_rope_freq, slots, local);
-                dim3 attn_grid(kNumQHeads / kHeadsPerBlock, 1, layer_splits);
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_fp16_devpos<kHeadsPerBlock>), attn_grid,
-                                   dim3(kHeadsPerBlock * 64), 0, stream_.handle, d_q, k_cache,
-                                   v_cache, layer_splits == 1 ? d_qkvg : nullptr, d_attn_out, d_pm,
-                                   d_pl, d_po, d_decode_pos, slots, local, layer_splits);
+                attend(d_q, k_cache, v_cache, d_qkvg, d_attn_out, d_pm, d_pl, d_po, 0, 1, d_decode_pos,
+                       slots, local, layer_splits);
             }
             if (layer_splits > 1) {
-                hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, 1), dim3(64), 0,
+                hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, 1), kHeadDim, 0,
                                    stream_.handle, d_pm, d_pl, d_po, d_qkvg, d_attn_out, 1,
                                    layer_splits);
             }
 
-            hipLaunchKernelGGL(batched_a8_only, dim3(1), dim3(256), 0, stream_.handle, d_attn_out,
-                               1, 4096, d_sx, d_a8, d_sums);
+            hipLaunchKernelGGL(attention_a8, dim3(1), dim3(kAttentionA8Threads), 0, stream_.handle,
+                               d_attn_out, d_sx, d_a8, d_sums);
             project(lw.o_codes, lw.o_meta, reinterpret_cast<const uint32_t *>(d_a8), 4096 / 4,
                     d_sums, 4096 / 256, d_sx, 1, WorkspacePlan::kHidden, 4096, d_o_out,
                     WorkspacePlan::kHidden);
@@ -984,7 +1029,7 @@ public:
                                    1u, unsigned(WorkspacePlan::kHidden), lora_->rank(),
                                    lora_scale_);
             }
-            hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(1), dim3(256), 0,
+            hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(1), dim3(kNormThreads), 0,
                                stream_.handle, d_o_out, lw.post_attn_norm, d_x, lw.pre_ffn_norm, 1,
                                1e-8f, 1e-5f, true, d_sx, d_a8, d_sums);
 
@@ -1018,9 +1063,9 @@ public:
                                       ? layers_[size_t(i + 1)].in_norm
                                       : final_norm_;
             bool next_centered = (i + 1 < int(WorkspacePlan::kLayers));
-            hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(1), dim3(256), 0,
-                               stream_.handle, d_down, lw.post_ffn_norm, d_x, next_w, 1, 1e-8f,
-                               1e-5f, next_centered, d_sx, d_a8, d_sums);
+            hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(1), dim3(kNormThreads), 0,
+                               stream_.handle, d_down, lw.post_ffn_norm, d_x, next_w, 1, 1e-8f, 1e-5f,
+                               next_centered, d_sx, d_a8, d_sums);
         }
 
         if (can_use_fused_greedy) {
@@ -1033,9 +1078,10 @@ public:
                                d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>(), num_blocks,
                                d_out_id, nullptr);
         } else {
-            project(lm_head_codes_, lm_head_meta_, reinterpret_cast<const uint32_t *>(d_a8),
-                    WorkspacePlan::kHidden / 4, d_sums, WorkspacePlan::kHidden / 256, d_sx, 1,
-                    vocab, WorkspacePlan::kHidden, d_logits, vocab);
+            launch_projection(stream_.handle, lm_head_codes_, lm_head_meta_,
+                              reinterpret_cast<const uint32_t *>(d_a8), WorkspacePlan::kHidden / 4,
+                              d_sums, WorkspacePlan::kHidden / 256, d_sx, 1, vocab,
+                              WorkspacePlan::kHidden, d_logits, vocab);
             hipLaunchKernelGGL(apply_softcap, dim3((vocab + 255) / 256), dim3(256), 0,
                                stream_.handle, d_logits, size_t(vocab));
             if (sampler.temperature <= 0.0f || sampler.top_k == 1) {
@@ -1063,15 +1109,16 @@ public:
                            d_decode_tok, d_out_id);
     }
 
-    int decode_step_launch_count(int splits, bool can_use_fused_greedy, bool is_greedy) const {
-        int extra_splitk = (splits > 1) ? 13 : 0;
-        int lm_launches = can_use_fused_greedy ? 2 : (is_greedy ? 4 : 4);
+    int decode_step_launch_count(AttentionSplits splits, bool can_use_fused_greedy) const {
+        int extra_splitk = (splits.local > 1 ? int(WorkspacePlan::kLocalLayers) : 0) +
+                           (splits.global > 1 ? int(WorkspacePlan::kGlobalLayers) : 0);
+        int lm_launches = can_use_fused_greedy ? 2 : 4;
         int extra_lora = (lora_ != nullptr) ? (52 * 4) : 0;
         return 2 + 52 * 11 + extra_splitk + lm_launches + extra_lora + 1;
     }
 
     bool run_decode_device_step(int pos, const SamplerConfig &sampler) {
-        int splits = decode_splits(pos);
+        const auto splits = splits_for(pos);
         bool is_greedy = (sampler.temperature <= 0.0f || sampler.top_k == 1);
         bool can_fused_greedy = is_greedy;
         DecodeGraphKey key{kv_mode_,
@@ -1128,8 +1175,44 @@ public:
         return !can_fused_greedy;
     }
 
+    KvTransfer transfer() { return KvTransfer(d_kv_.ptr, ws_, stream_.handle); }
+    const PrefixState &active_prefix() const { return prefix_; }
+    void reset_sampler() { rng_initialized_ = false; }
+
+    SessionCache::State snapshot() {
+        SessionCache::State state{prefix_, {}, 0, rng_seed_, rng_initialized_};
+        if (prefix_.has_logits()) {
+            state.logits.resize(vocab);
+            HIP(hipMemcpyAsync(state.logits.data(), scratch_ptr<float>(ws_.off_logits),
+                               vocab * sizeof(float), hipMemcpyDeviceToHost, stream_.handle));
+        }
+        if (rng_initialized_)
+            HIP(hipMemcpyAsync(&state.rng, scratch_ptr<uint64_t>(ws_.off_rng_state), sizeof(state.rng),
+                               hipMemcpyDeviceToHost, stream_.handle));
+        HIP(hipStreamSynchronize(stream_.handle));
+        return state;
+    }
+
+    void restore_snapshot(const SessionCache::State &state) {
+        if (state.prefix.has_logits()) {
+            if (state.logits.size() != vocab)
+                throw std::invalid_argument("invalid logits");
+            HIP(hipMemcpyAsync(scratch_ptr<float>(ws_.off_logits), state.logits.data(),
+                               vocab * sizeof(float), hipMemcpyHostToDevice, stream_.handle));
+        }
+        if (state.initialized)
+            HIP(hipMemcpyAsync(scratch_ptr<uint64_t>(ws_.off_rng_state), &state.rng, sizeof(state.rng),
+                               hipMemcpyHostToDevice, stream_.handle));
+        HIP(hipStreamSynchronize(stream_.handle));
+        prefix_.restore(state.prefix);
+        rng_initialized_ = state.initialized;
+        rng_seed_ = state.seed;
+    }
+
     std::vector<int> generate_tokens(std::span<const int> prompt, int limit,
-                                     const SamplerConfig &sampler, RunStats *stats = nullptr) {
+                                     const SamplerConfig &sampler, RunStats *stats = nullptr,
+                                     std::function<void(bool)> checkpoint = {},
+                                     std::function<bool(int)> emit = {}) {
         if (limit < 1)
             throw std::invalid_argument("expected positive generation limit");
         if (sampler.temperature < 0.0f || sampler.top_k < 0 || sampler.top_p <= 0.0f ||
@@ -1147,6 +1230,8 @@ public:
             prefix_.forward(sub, [&](int pos, std::span<const int> ids) {
                 return forward_chunk(pos, ids, false, nullptr);
             });
+            if (checkpoint)
+                checkpoint(off + sub.size() == suffix.size());
         }
         int token = sample_token(sampler);
         auto t_first = std::chrono::steady_clock::now();
@@ -1154,12 +1239,13 @@ public:
         std::vector<int> out;
         out.reserve(size_t(limit));
         out.push_back(token);
+        if (emit && !emit(token))
+            limit = int(out.size());
 
         bool is_greedy = (sampler.temperature <= 0.0f || sampler.top_k == 1);
         bool use_gpu_sampler = is_greedy || (sampler.top_k > 1 && sampler.top_k <= 64);
         std::vector<double> step_times_ms;
         step_times_ms.reserve(size_t(limit));
-        int last_splits = decode_splits(std::max(0, prefix_.position()));
 
         if (use_gpu_sampler && token != eos && token != eot && int(out.size()) < limit) {
             int32_t h_pos = int32_t(prefix_.position());
@@ -1173,24 +1259,23 @@ public:
 
             while (token != eos && token != eot && int(out.size()) < limit) {
                 auto s0 = std::chrono::steady_clock::now();
-                last_splits = decode_splits(prefix_.position());
-                prefix_.forward(std::span<const int>(&token, 1),
-                                [&](int pos, std::span<const int>) {
-                                    return run_decode_device_step(pos, sampler);
-                                });
+                prefix_.forward(std::span<const int>(&token, 1), [&](int pos, std::span<const int>) {
+                    return run_decode_device_step(pos, sampler);
+                });
                 int32_t next_tok = -1;
-                HIP(hipMemcpyAsync(&next_tok, scratch_ptr<int32_t>(ws_.off_out_id),
-                                   sizeof(int32_t), hipMemcpyDeviceToHost, stream_.handle));
+                HIP(hipMemcpyAsync(&next_tok, scratch_ptr<int32_t>(ws_.off_out_id), sizeof(int32_t),
+                                   hipMemcpyDeviceToHost, stream_.handle));
                 HIP(hipStreamSynchronize(stream_.handle));
                 auto s1 = std::chrono::steady_clock::now();
                 step_times_ms.push_back(std::chrono::duration<double, std::milli>(s1 - s0).count());
                 token = next_tok;
                 out.push_back(token);
+                if (emit && !emit(token))
+                    limit = int(out.size());
             }
         } else {
             while (token != eos && token != eot && int(out.size()) < limit) {
                 auto s0 = std::chrono::steady_clock::now();
-                last_splits = decode_splits(prefix_.position());
                 prefix_.forward(std::span<const int>(&token, 1),
                                 [&](int pos, std::span<const int> ids) {
                                     return forward_chunk(pos, ids, false, nullptr);
@@ -1199,6 +1284,7 @@ public:
                 auto s1 = std::chrono::steady_clock::now();
                 step_times_ms.push_back(std::chrono::duration<double, std::milli>(s1 - s0).count());
                 out.push_back(token);
+                if (emit && !emit(token)) limit = int(out.size());
             }
         }
         auto t_end = std::chrono::steady_clock::now();
@@ -1228,11 +1314,12 @@ public:
             }
             stats->graph_captures = graph_captures_ - cap0;
             stats->graph_replays = graph_replays_ - rep0;
+            const auto last_splits = splits_for(std::max(0, prefix_.position() - 1));
             stats->launches_per_decode_step =
                 (use_gpu_sampler && hip_graph_enabled_ && !hip_graph_failed_ &&
                  stats->graph_replays > 0)
                     ? 1
-                    : decode_step_launch_count(last_splits, is_greedy, is_greedy);
+                    : decode_step_launch_count(last_splits, is_greedy);
             size_t free_vram = 0, total_vram = 0;
             HIP(hipMemGetInfo(&free_vram, &total_vram));
             peak_vram_bytes_ = std::max(peak_vram_bytes_, total_vram - free_vram);
@@ -1250,8 +1337,9 @@ public:
         prof.fused = true;
         prof.hip_graph = use_graph;
 
-        if (pos < 0 || pos + steps >= plan_.capacity)
-            throw std::invalid_argument("profile_decode pos + steps exceeds capacity");
+        if (pos < 0 || steps <= 0 || pos >= plan_.capacity - steps)
+            throw std::invalid_argument("invalid profile_decode position or step count");
+        prof.op_splits = splits_for(pos);
 
         Event ev0, ev1;
         auto time_op = [&](auto fn) -> double {
@@ -1315,7 +1403,7 @@ public:
             int slots = local ? plan_.ring : plan_.capacity;
             __half *k_cache = kv_ptr(layer_idx, false);
             __half *v_cache = kv_ptr(layer_idx, true);
-            int splits = local ? 1 : decode_splits(pos);
+            int splits = local ? prof.op_splits.local : prof.op_splits.global;
 
             if (layer_idx == 0) {
                 lp.in_norm_us = avg_op([&] {
@@ -1342,31 +1430,23 @@ public:
             });
             lp.attn_us = avg_op([&] {
                 if (!local && kv_mode_ == KvMode::GlobalQ4) {
-                    dim3 attn_grid(kNumQHeads / kGlobalQ4HeadsPerBlock, 1, splits);
-                    hipLaunchKernelGGL(
-                        HIP_KERNEL_NAME(attention_global_q4_devpos<kGlobalQ4HeadsPerBlock>),
-                        attn_grid, dim3(kGlobalQ4HeadsPerBlock * 64), 0, stream_.handle, d_q,
-                        kv_global_q4_ptr(layer_idx, false), kv_global_q4_ptr(layer_idx, true),
-                        splits == 1 ? d_qkvg : nullptr, d_attn_out, d_pm, d_pl, d_po,
-                        d_decode_pos, slots, splits);
+                    attend(d_q, kv_global_q4_ptr(layer_idx, false), kv_global_q4_ptr(layer_idx, true),
+                           d_qkvg, d_attn_out, d_pm, d_pl, d_po, 0, 1, d_decode_pos, slots, local,
+                           splits);
                 } else {
-                    dim3 attn_grid(kNumQHeads / 4, 1, splits);
-                    hipLaunchKernelGGL(HIP_KERNEL_NAME(attention_fp16_devpos<4>), attn_grid,
-                                       dim3(4 * 64), 0, stream_.handle, d_q, k_cache, v_cache,
-                                       splits == 1 ? d_qkvg : nullptr, d_attn_out, d_pm, d_pl,
-                                       d_po, d_decode_pos, slots, local, splits);
+                    attend(d_q, k_cache, v_cache, d_qkvg, d_attn_out, d_pm, d_pl, d_po, 0, 1,
+                           d_decode_pos, slots, local, splits);
                 }
             });
             if (splits > 1) {
                 lp.splitk_us = avg_op([&] {
-                    hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, 1), dim3(64), 0,
-                                       stream_.handle, d_pm, d_pl, d_po, d_qkvg, d_attn_out, 1,
-                                       splits);
+                    hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, 1), kHeadDim, 0,
+                                       stream_.handle, d_pm, d_pl, d_po, d_qkvg, d_attn_out, 1, splits);
                 });
             }
             lp.a8_us = avg_op([&] {
-                hipLaunchKernelGGL(batched_a8_only, dim3(1), dim3(256), 0, stream_.handle,
-                                   d_attn_out, 1, 4096, d_sx, d_a8, d_sums);
+                hipLaunchKernelGGL(attention_a8, dim3(1), dim3(kAttentionA8Threads), 0, stream_.handle,
+                                   d_attn_out, d_sx, d_a8, d_sums);
             });
             lp.o_us = avg_op([&] {
                 project(lw.o_codes, lw.o_meta, reinterpret_cast<const uint32_t *>(d_a8), 4096 / 4,
@@ -1374,9 +1454,9 @@ public:
                         WorkspacePlan::kHidden);
             });
             lp.post_attn_us = avg_op([&] {
-                hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(1), dim3(256), 0,
-                                   stream_.handle, d_o_out, lw.post_attn_norm, d_x, lw.pre_ffn_norm,
-                                   1, 1e-8f, 1e-5f, true, d_sx, d_a8, d_sums);
+                hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(1), dim3(kNormThreads), 0,
+                                   stream_.handle, d_o_out, lw.post_attn_norm, d_x, lw.pre_ffn_norm, 1,
+                                   1e-8f, 1e-5f, true, d_sx, d_a8, d_sums);
             });
             lp.gate_up_us = avg_op([&] {
                 project(lw.gate_up_codes, lw.gate_up_meta,
@@ -1400,10 +1480,10 @@ public:
                         WorkspacePlan::kHidden);
             });
             lp.post_ffn_us = avg_op([&] {
-                hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(1), dim3(256), 0,
+                hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(1), dim3(kNormThreads), 0,
                                    stream_.handle, d_down, lw.post_ffn_norm, d_x,
-                                   layers_[size_t(layer_idx + 1)].in_norm, 1, 1e-8f, 1e-5f, true,
-                                   d_sx, d_a8, d_sums);
+                                   layers_[size_t(layer_idx + 1)].in_norm, 1, 1e-8f, 1e-5f, true, d_sx,
+                                   d_a8, d_sums);
             });
             lp.sum_us = lp.in_norm_us + lp.qkvg_us + lp.qkv_rope_us + lp.attn_us + lp.splitk_us +
                         lp.a8_us + lp.o_us + lp.post_attn_us + lp.pre_ffn_us + lp.gate_up_us +
@@ -1435,9 +1515,6 @@ public:
         bool prev_graph = hip_graph_enabled_;
         set_hip_graph(use_graph);
         SamplerConfig greedy_cfg{};
-        int splits_g = decode_splits(pos + steps - 1);
-        int inner_launches = decode_step_launch_count(splits_g, true, true);
-        prof.launches_per_step = use_graph ? 1 : inner_launches;
 
         // Re-seed device pos/tok and run one warmup step (which captures graph if enabled).
         HIP(hipMemcpyAsync(d_decode_pos, &h_pos, sizeof(int32_t), hipMemcpyHostToDevice,
@@ -1446,7 +1523,6 @@ public:
                            stream_.handle));
         run_decode_device_step(pos, greedy_cfg);
         HIP(hipStreamSynchronize(stream_.handle));
-        prof.hip_graph = use_graph && !hip_graph_failed_;
 
         std::vector<double> gpu_times, wall_times;
         gpu_times.reserve(size_t(steps));
@@ -1467,6 +1543,11 @@ public:
             gpu_times.push_back(double(ms));
             wall_times.push_back(std::chrono::duration<double, std::milli>(w1 - w0).count());
         }
+
+        // The timed steps cover pos+1 through pos+steps, possibly crossing a graph boundary.
+        prof.hip_graph = use_graph && !hip_graph_failed_;
+        prof.launches_per_step =
+            prof.hip_graph ? 1 : decode_step_launch_count(splits_for(pos + steps), true);
 
         auto calc_stats = [](std::vector<double> v, double &mean, double &p50, double &p95) {
             double s = 0.0;
@@ -1489,8 +1570,8 @@ public:
     // context offsets (up to 1M) exercise real HBM KV reads + split-K without multi-hour serial
     // prefill. Returns decode stats over `steps` tokens starting at `target_pos`.
     DecodeProfile bench_decode_at(int target_pos, int token_id, int steps = 8) {
-        if (target_pos < 0 || target_pos + steps >= plan_.capacity)
-            throw std::invalid_argument("bench_decode_at target_pos + steps exceeds capacity");
+        if (target_pos < 0 || steps <= 0 || target_pos >= plan_.capacity - steps)
+            throw std::invalid_argument("invalid bench_decode_at position or step count");
         // Seed KV buffer once with safe non-zero/non-NaN bit pattern:
         // For FP16: 0x3C00 (1.0f) across KV; for Q4: scale=1.0 (0x3C00), offset=0, codes=0 -> 0.0f.
         // Zeroing d_kv_ is valid for FP16 (0.0f) and valid for Q4 (wait: Q4 scale=0 gives 0*0=0,
