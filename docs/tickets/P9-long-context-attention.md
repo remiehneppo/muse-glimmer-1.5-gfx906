@@ -40,11 +40,11 @@ Bằng chứng: 27/12/2026 · [Đo kernel, A/B và phản biện P9-02](../resul
 
 Phụ thuộc: P4-05
 
-- [ ] Mở rộng `src/prefill_attention.hpp` theo nhóm `TileQ = 4, 8` token truy vấn × 16 Q head trong cùng workgroup với `Half2` K/V LDS, `v_dot2_f32_f16` và mặt nạ nhân quả tại tile cuối.
-- [x] Đối chiếu `muse-attn` qua các ca quấn vòng SWA, tile lẻ và kiểm `muse-run --verify-chunking` khớp `rel_l2` trong ngưỡng.
-- [ ] Đo A/B prefill `8.192` token (`chunk=512`) trên MI50 xác nhận tốc độ tăng từ `384,4 tok/s` lên `>= 470 tok/s`.
+- [x] Mở rộng `src/prefill_attention.hpp` với kernel `prefill_attention_fa2_s` opt-in dưới `--adaptive-split-k` (không chạy khi DFlash verify): `TileQ = 4` (`Block=512`, `16 waves/CU`, `62–63 VGPR`, zero spill), `TileK = 64` (`m >= 128`, `32 KiB` LDS) / `TileK = 32` (`16 <= m < 128`, `16 KiB` LDS), `WaveHalf2` K/V LDS, `v_dot2_f32_f16`, `v_exp_f32`, DPP `dpp_sum_8` (zero LDS swizzle) và fast-path không mặt nạ. (Đã thử `TileQ=8` `fa2_2h` và `fa2_4h` 16-lane nhưng chậm hơn do `109–128 VGPR` / `8 waves/CU`; bỏ `v_cvt_pkrtz` vì `rel_l2` tăng gấp >2× mà chỉ nhanh hơn `1,8–2,3%`.)
+- [x] Đối chiếu `muse-attn` (`rel_l2 <= 3,15e-4`, zero spill trên 10/10 đơn vị ISA), `muse-run --verify-chunking` khớp `0,000000e+00`, `--adaptive-split-k --test-dflash` PASS (`ring_wrap_2048_exact=true`), [dist](../results/p9-06-fa2-dist-mi50.json) (`mean_kl=0,000898`, `ppl_delta_pct=-0,365%`, `top1/top5=100%` trên `192/192`), [needle 8K/32K](../results/p9-06-fa2-needle-mi50.json) (`6/6`), [needle 128K](../results/p9-06-fa2-needle-128k-mi50.json) (`1/1`).
+- [x] Đo A/B prefill `8.192` token (`chunk=512`) trên MI50 đạt **`479,00 tok/s`** (`17.102,1 ms`, `1,175×` so với fixed `407,69 tok/s`, vượt mốc `>= 470 tok/s`); `32K` đạt **`413,89 tok/s`** (`79.171,1 ms`, `1,346×` so với fixed `307,41 tok/s`, tiết kiệm `27,4 s`); `128K` full prompt đạt **`278,39 tok/s`** (`470,83 s`, `1,73×` so với `161,1 tok/s` trước FA2).
 
-Bằng chứng: 27/12/2026 · [Đo TileQ, kiểm chunk và phản biện P9-03](../results/p9-03-mi50.md). Runtime chọn TileQ 2 FP32 từ 512 token hoặc từ 128 token khi Global Q4 có ít nhất 16 split. TileQ 4/8 với `fdot2` có bù chỉ thử trên SWA trong `muse-attn`. Chunk 1/4/512 khớp tuyệt đối trên 513 ID. Chưa đạt 470 token/s ở 8K.
+Bằng chứng: 28/12/2026 · [Benchmark & rocprofv3 FA2 final](../results/p9-06-fa2-prefill-mi50.json) · [Dist](../results/p9-06-fa2-dist-mi50.json) · [Needle 8K/32K](../results/p9-06-fa2-needle-mi50.json) · [Needle 128K](../results/p9-06-fa2-needle-128k-mi50.json). Tiến trình microbench `fa2_q4_32k_m512_s16`: fixed `76,85 ms` → v1 `50,15 ms` → v2 (`t2_k16` spill `20 B`) `39,70 ms` → v3 (`t2_k16`, `v_exp_f32` + DPP, zero spill) `34,50 ms` → `t2_k32` `33,36 ms` → `t4_k32` `31,27 ms` → **`t4_k64` `30,83 ms` (`2,49×`)**; `swa_4k_m512_s1`: fixed `5,50 ms` → **`t4_k64` `2,49 ms` (`2,21×`)**. Probe 52 layer `c512_p32768`: fixed `2.011,91 ms` → v1 `1.613,47 ms` → **`1.343,09 ms` (`1,50×`)**; `c512_p131072`: fixed `4.742,09 ms` → v1 `3.401,37 ms` → **`2.417,10 ms` (`1,96×`)**. Trace `rocprofv3` `pos=32256, chunk=512`: Global ×13 **`356,34 ms`** (fixed `975,06 ms`, v1 `605,28 ms`, `VALUBusy=81,76%`, `MemUnitBusy=9,93%`, `SQ_INSTS_VALU` `3,43B → 2,07B`, `SQ_INSTS_VMEM_RD` `100,4M → 13,0M`), SWA ×39 **`95,14 ms`** (fixed `224,92 ms`, v1 `127,07 ms`, `LDSBankConflict=0,00`, `VALUBusy=63,85%`), tổng GPU **`1.357,07 ms`** (nhanh hơn `llama.cpp` `1.735,42 ms` **`1,28×`**; `gemm_prefill` ×208 nay chiếm `61,7%` = `837,16 ms`). (Bằng chứng lịch sử `TileQ=2` FP32: [p9-03-mi50.md](../results/p9-03-mi50.md).)
 
 ## P9-04
 
@@ -79,6 +79,8 @@ Phụ thuộc: P9-05
 - [ ] Đo A/B từng biến thể tái sử dụng K/V với cùng thứ tự FP32. So valu_inst, VGPR, LDS và ms của 13 layer Global.
 - [ ] So chunk 128 ở 2K, 32K và 128K. Đo TTFT toàn prompt 32K và trung bình bốn chunk 512 cuối với mốc 975,06 ms Global và 2.130,14 ms tổng GPU mỗi chunk.
 - [ ] Kiểm tile lẻ, biên split, trace grouped, Wave64 và zero spill. Chỉ giữ biến thể cải thiện thời gian tổng qua các lượt xen kẽ và kiểm hồi quy ngắn.
+
+Ghi chú (28/12/2026): Giữ mở các ô trên vì chưa sửa nhánh **lịch cố định** FP32. Nhánh opt-in `--adaptive-split-k` (`P9-03` FA2 final) đã giải quyết nút thắt thực tế tại `pos=32256, chunk=512`: Global Q4 ×13 **`975,06 → 356,34 ms`** (`2,74×`, `VALUBusy=81,76%`, `MemUnitBusy=9,93%`), SWA ×39 **`224,92 → 95,14 ms`** (`2,36×`), tổng GPU **`2.130,14 → 1.357,07 ms`** (nhanh hơn `llama.cpp` `1.735,42 ms` `1,28×`). Xem [p9-06-fa2-prefill-mi50.json](../results/p9-06-fa2-prefill-mi50.json). Dư địa tối ưu FA2 trên `gfx906` đã chạm trần VALU/LDS; nút thắt prefill mới là `gemm_prefill` (`837,16 ms`, `61,7%`).
 
 ## P9-07
 

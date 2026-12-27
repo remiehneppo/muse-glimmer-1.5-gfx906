@@ -265,10 +265,10 @@ class MuseEngine {
     template <typename KV>
     void attend(const float *q, const KV *k, const KV *v, const float *qkvg, float *out, float *pm,
                 float *pl, float *po, int pos, int m, const int32_t *device_pos, int slots, bool local,
-                int splits) {
+                int splits, bool fast_prefill = false) {
         if (m > 1) {
             launch_prefill_attention(stream_.handle, q, k, v, qkvg, out, pm, pl, po, pos, m, slots,
-                                     local, splits);
+                                     local, splits, fast_prefill);
             return;
         }
         if (adaptive_split_k_ && splits > 1) {
@@ -695,7 +695,8 @@ public:
                     auto *gate = d_qkvg + first * kQkvgCols;
                     auto *out = d_attn_out + first * kNumQHeads * kHeadDim;
                     attend(d_q + first * kNumQHeads * kHeadDim, keys, values, gate, out,
-                           d_pm, d_pl, d_po, pos + first, count, nullptr, slots, local, splits);
+                           d_pm, d_pl, d_po, pos + first, count, nullptr, slots, local, splits,
+                           adaptive_split_k_ && !verify);
                     if (splits > 1) {
                         hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, count), kHeadDim,
                                            0, stream_.handle, d_pm, d_pl, d_po, gate, out, count,

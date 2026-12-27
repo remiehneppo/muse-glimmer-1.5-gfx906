@@ -396,6 +396,135 @@ void verify_and_bench(const char *label, bool local, int capacity, int chunk, in
     test_heads.template operator()<4>();
     test_heads.template operator()<8>();
 }
+
+template <class KV>
+void bench_prefill_fa2(const char *label, int pos, int m, int splits, bool local) {
+    Stream st;
+    auto stream = st.handle;
+    int slots = local ? window + m : pos + m;
+    int count = m * kNumQHeads * splits;
+    uint32_t seed = 906u + uint32_t(pos * 13 + m * 7 + (local ? 1 : 2));
+    auto input = [&](int n) {
+        std::vector<float> x(n);
+        for (float &v : x)
+            v = rand_f32(seed) * 0.5f;
+        return x;
+    };
+    auto cache = [&]() {
+        auto x = input(slots * kNumKVHeads * kHeadDim);
+        if constexpr (std::is_same_v<KV, __half>) {
+            std::vector<__half> h(x.size());
+            std::transform(x.begin(), x.end(), h.begin(), [](float a) { return __float2half(a); });
+            return h;
+        } else {
+            std::vector<KvQ4Group> h(x.size() / kKvQ4GroupSize);
+            for (size_t i = 0; i < h.size(); ++i)
+                kv_q4_quantize_group(x.data() + i * kKvQ4GroupSize, h[i]);
+            return h;
+        }
+    };
+    auto queries = input(m * kNumQHeads * kHeadDim);
+    auto gates = input(m * kQkvgCols);
+    auto keys = cache(), values = cache();
+    Buffer q, g, k, v, d_pm, d_pl, d_po, d_out;
+    upload(q, queries, stream);
+    upload(g, gates, stream);
+    upload(k, keys, stream);
+    upload(v, values, stream);
+    d_pm.allocate(size_t(count) * sizeof(float));
+    d_pl.allocate(size_t(count) * sizeof(float));
+    d_po.allocate(size_t(count) * kHeadDim * sizeof(float));
+    d_out.allocate(size_t(m) * kNumQHeads * kHeadDim * sizeof(float));
+
+    auto run_and_measure = [&](const char *variant, auto launch_attn, const void *fn_ptr,
+                               const std::vector<float> *ref_out) {
+        auto launch = [&]() {
+            launch_attn();
+            if (splits > 1) {
+                hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, m), kHeadDim, 0,
+                                   stream, d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(),
+                                   g.as<float>(), d_out.as<float>(), m, splits);
+            }
+        };
+        launch();
+        HIP(hipGetLastError());
+        HIP(hipStreamSynchronize(stream));
+        std::vector<float> out(size_t(m) * kNumQHeads * kHeadDim);
+        HIP(hipMemcpy(out.data(), d_out.ptr, out.size() * sizeof(float), hipMemcpyDeviceToHost));
+        double rel = 0.0, max_a = 0.0;
+        if (ref_out) {
+            auto err = error(out, *ref_out);
+            rel = err.rel_l2;
+            max_a = err.max_abs;
+            if (!std::isfinite(rel) || rel >= 1e-3)
+                throw std::runtime_error(std::string(label) + " " + variant +
+                                         " rel_l2=" + std::to_string(rel));
+        }
+        double p95 = 0.0;
+        double p50 = measure_us(launch, stream, p95);
+        hipFuncAttributes attr{};
+        HIP(hipFuncGetAttributes(&attr, fn_ptr));
+        std::cout << std::fixed << std::setprecision(4) << "{\"case\":\"" << label
+                  << "\",\"variant\":\"" << variant << "\",\"local\":" << (local ? "true" : "false")
+                  << ",\"pos\":" << pos << ",\"m\":" << m << ",\"splits\":" << splits
+                  << ",\"rel_l2\":" << std::scientific << rel << ",\"max_abs\":" << max_a
+                  << std::fixed << std::setprecision(2) << ",\"gpu_p50_us\":" << p50
+                  << ",\"gpu_p95_us\":" << p95 << ",\"vgpr\":" << attr.numRegs
+                  << ",\"lds\":" << attr.sharedSizeBytes << ",\"local_mem\":" << attr.localSizeBytes
+                  << "}\n";
+        return out;
+    };
+
+    auto ref_out = run_and_measure(
+        "ref_fp32",
+        [&]() {
+            if constexpr (std::is_same_v<KV, __half>)
+                hipLaunchKernelGGL(attention_fp16<4>, dim3(kNumQHeads / 4, m, splits), 256, 0,
+                                   stream, q.as<float>(), k.as<KV>(), v.as<KV>(),
+                                   splits == 1 ? g.as<float>() : nullptr, d_out.as<float>(),
+                                   d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(), pos, m,
+                                   slots, local, splits);
+            else
+                hipLaunchKernelGGL(attention_global_q4<8>, dim3(kNumQHeads / 8, m, splits), 512, 0,
+                                   stream, q.as<float>(), k.as<KV>(), v.as<KV>(),
+                                   splits == 1 ? g.as<float>() : nullptr, d_out.as<float>(),
+                                   d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(), pos, m,
+                                   slots, splits);
+        },
+        std::is_same_v<KV, __half> ? reinterpret_cast<const void *>(attention_fp16<4>)
+                                   : reinterpret_cast<const void *>(attention_global_q4<8>),
+        nullptr);
+
+    auto test_fixed = [&]<int TQ>() {
+        run_and_measure(
+            TQ == 2 ? "fixed_t2" : "fixed_t1",
+            [&]() {
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(prefill_attention<KV, 8, TQ>),
+                                   dim3(kNumKVHeads, (m + TQ - 1) / TQ, splits),
+                                   kHeadsPerKV * 8 * TQ, 0, stream, q.as<float>(), k.as<KV>(),
+                                   v.as<KV>(), g.as<float>(), d_out.as<float>(), d_pm.as<float>(),
+                                   d_pl.as<float>(), d_po.as<float>(), pos, slots, local, splits,
+                                   m);
+            },
+            reinterpret_cast<const void *>(prefill_attention<KV, 8, TQ>), &ref_out);
+    };
+    auto test_fa2_s = [&]<int TK, int BT>(const char *name) {
+        constexpr int TQ = BT / (kHeadsPerKV * 8);
+        run_and_measure(
+            name,
+            [&]() {
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(prefill_attention_fa2_s<KV, TK, BT>),
+                                   dim3(kNumKVHeads, (m + TQ - 1) / TQ, splits), BT, 0,
+                                   stream, q.as<float>(), k.as<KV>(), v.as<KV>(), g.as<float>(),
+                                   d_out.as<float>(), d_pm.as<float>(), d_pl.as<float>(),
+                                   d_po.as<float>(), pos, slots, local, splits, m);
+            },
+            reinterpret_cast<const void *>(prefill_attention_fa2_s<KV, TK, BT>), &ref_out);
+    };
+    test_fixed.template operator()<2>();
+    test_fa2_s.template operator()<32, 512>("fa2_t4_k32");
+    test_fa2_s.template operator()<64, 512>("fa2_t4_k64");
+}
 } // namespace
 
 int main() {
@@ -438,6 +567,13 @@ int main() {
         verify_and_bench("global_8193_s64", false, 32768, 64, 8192, 1, 64);
         verify_and_bench("global_16384_s1", false, 32768, 64, 16383, 1, 1);
         verify_and_bench("global_16384_s8", false, 32768, 64, 16383, 1, 8);
+        // FlashAttention-2 prefill microbenchmarks & accuracy vs FP32 reference.
+        bench_prefill_fa2<KvQ4Group>("fa2_q4_32k_m512_s16", 32256, 512, 16, false);
+        bench_prefill_fa2<KvQ4Group>("fa2_q4_32k_m129_s17", 32768, 129, 17, false);
+        bench_prefill_fa2<KvQ4Group>("fa2_q4_0_m17_s1", 0, 17, 1, false);
+        bench_prefill_fa2<__half>("fa2_swa_4k_m512_s1", 4079, 512, 1, true);
+        bench_prefill_fa2<__half>("fa2_swa_0_m97_s1", 0, 97, 1, true);
+        bench_prefill_fa2<__half>("fa2_swa_4500_m128_s1", 4500, 128, 1, true);
         return 0;
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';

@@ -1,0 +1,65 @@
+{
+  "mode": "needle",
+  "kv_mode": "q4",
+  "chunk": 512,
+  "dist": null,
+  "needle": {
+    "mode": "tokenized_text",
+    "passkey_text": "739154",
+    "expected_ids": [
+      200000,
+      220,
+      47228,
+      15989
+    ],
+    "fixed_sanity_length": 131072,
+    "fixed_sanity_depth": 0.5,
+    "fixed_sanity_found": true,
+    "fixed_sanity_decoded": " 739154.assistant to=userThe secret verification passkey is",
+    "cases": [
+      {
+        "length": 131072,
+        "depth": 0.5,
+        "needle_pos": 65518,
+        "found": true,
+        "prefill_tok_s": 278.39,
+        "decode_tok_s": 30.84,
+        "ttft_ms": 470828.75,
+        "out_ids": [
+          220,
+          47228,
+          15989,
+          26,
+          200007,
+          200022,
+          140680,
+          328,
+          76976,
+          200023,
+          954,
+          11779,
+          34874,
+          2107,
+          1991,
+          373
+        ],
+        "decoded_text": " 739154.assistant to=userThe secret verification passkey is"
+      }
+    ],
+    "hits": 1,
+    "total": 1,
+    "recall_rate": 1.0
+  },
+  "verdict": {
+    "verdict": "limited",
+    "thresholds": {
+      "max_mean_kl": 0.05,
+      "max_ppl_delta_pct": 2.0,
+      "min_needle_recall": 1.0
+    },
+    "checks": {
+      "needle_recall_ok": true
+    },
+    "reasons": []
+  }
+}

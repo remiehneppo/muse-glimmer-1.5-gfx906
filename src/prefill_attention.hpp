@@ -293,10 +293,294 @@ __global__ __launch_bounds__(kHeadsPerKV * Lanes * TileQ) void prefill_attention
     }
 }
 
+__device__ __forceinline__ float fast_exp2f(float x) {
+    float r;
+    asm("v_exp_f32 %0, %1" : "=v"(r) : "v"(x));
+    return r;
+}
+
+__device__ __forceinline__ float dpp_sum_8(float x) {
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0xB1, 0xf, 0xf, true));  // quad_perm:[1,0,3,2]
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4E, 0xf, 0xf, true));  // quad_perm:[2,3,0,1]
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x141, 0xf, 0xf, true)); // row_half_mirror
+    return x;
+}
+
+__device__ __forceinline__ float2 q4_scale_bias(const KvQ4Group &g) {
+    __half2 meta;
+    __builtin_memcpy(&meta, reinterpret_cast<const char *>(&g) + offsetof(KvQ4Group, scale_bits),
+                     sizeof(meta));
+    float2 so = __half22float2(meta);
+    return make_float2(so.x, so.x * so.y);
+}
+
+// Zero-spill, 16-wave/CU FlashAttention-2 prefill kernel (opt-in under --adaptive-split-k).
+// Keeps TileQ=2 (Block=256, minBlocks=4 => <= 64 VGPR on gfx906), SubK=2 matching WaveHalf2,
+// hardware v_exp_f32, zero-LDS DPP reductions, unmasked fast-path, and low-VGPR loaders.
+// Default `prefill_attention` stays untouched for bit-exact fixed-schedule traces.
+template <typename KV, int TileK = 32, int BlockThreads = 512>
+__global__ __launch_bounds__(BlockThreads, 1024 / BlockThreads) void prefill_attention_fa2_s(
+    const float *__restrict__ q, const KV *__restrict__ k_cache, const KV *__restrict__ v_cache,
+    const float *__restrict__ gate, float *__restrict__ out, float *__restrict__ pm,
+    float *__restrict__ pl, float *__restrict__ po, int pos, int slots, bool local, int splits,
+    int m) {
+    constexpr int Lanes = 8;
+    constexpr int TileQ = BlockThreads / (kHeadsPerKV * Lanes);
+    constexpr int width = kHeadDim / Lanes; // 16
+    constexpr float log2e = 1.44269504089f;
+    constexpr float ln2 = 0.69314718056f;
+    static_assert(TileQ == 2 || TileQ == 4);
+    static_assert(BlockThreads == kHeadsPerKV * Lanes * TileQ);
+    static_assert(TileK == 8 || TileK == 16 || TileK == 32 || TileK == 64);
+
+    auto slot_pair = [](int p, int l) { return (p / 2) * 16 + l * 2 + (p % 2); };
+    auto slot_v = [](int d) { return (d / 16) * 16 + (d % 8) * 2 + (d / 8) % 2; };
+
+    int first = blockIdx.y * TileQ;
+    int seg = blockIdx.z;
+    int kv_head = blockIdx.x;
+    int lane = threadIdx.x & (Lanes - 1);
+    int last = min(first + TileQ - 1, m - 1);
+    int begin = key_span(pos + first, local, seg, splits).first;
+    int length = 0;
+    {
+        auto tail = key_span(pos + last, local, seg, splits);
+        length = tail.first + tail.length - begin;
+    }
+    int vis_lo = 0, vis_hi = 0;
+    WaveHalf2 qh[width / 2];
+    {
+        int tok = first + __builtin_amdgcn_readfirstlane(threadIdx.x / (Lanes * kHeadsPerKV));
+        int head = kv_head * kHeadsPerKV + (threadIdx.x / Lanes) % kHeadsPerKV;
+        int tok_clamped = min(tok, last);
+        int idx = tok_clamped * kNumQHeads + head;
+        auto visible = key_span(pos + tok_clamped, local, seg, splits);
+        vis_lo = visible.first - begin;
+        vis_hi = vis_lo + visible.length;
+        const float *qp = q + idx * kHeadDim;
+#pragma unroll
+        for (int p = 0; p < width / 2; ++p) {
+            float q0 = qp[16 * p + lane] * (kInvSqrtHeadDim * log2e);
+            float q1 = qp[16 * p + lane + 8] * (kInvSqrtHeadDim * log2e);
+            qh[p] = WaveHalf2{_Float16(q0), _Float16(q1)};
+        }
+    }
+    int base = local ? begin % slots : begin;
+
+    float acc[width] = {};
+    float peak = -INFINITY;
+    float sum = 0.0f;
+
+    __shared__ WaveHalf2 k_lds[TileK][64];
+    __shared__ WaveHalf2 v_lds[TileK / 2][128];
+
+    auto load_tile = [&](int off, int count) {
+        int tid = threadIdx.x;
+        if constexpr (std::is_same_v<KV, KvQ4Group>)
+            asm volatile("" : "+v"(tid));
+        auto kv_row = [&](int t) {
+            int key = base + off + t;
+            return (key >= slots ? key - slots : key) * kNumKVHeads + kv_head;
+        };
+        if constexpr (std::is_same_v<KV, KvQ4Group>) {
+            // Fast 32-bit WaveHalf2 LDS writes (ds_write_b32), low live VGPRs -> 0 spill.
+            constexpr int k_items = TileK * 16;
+            for (int idx = tid; idx < k_items; idx += BlockThreads) {
+                int t = idx >> 4;
+                if (t < count) {
+                    int rem = idx & 15;
+                    int g = rem >> 2;
+                    int h = (rem >> 1) & 1;
+                    int sub = rem & 1;
+                    int p = g * 2 + h;
+                    const auto &grp = k_cache[kv_row(t) * kKvQ4GroupsPerHead + g];
+                    float2 sb = q4_scale_bias(grp);
+                    uint32_t w0 = grp.codes[2 * h];
+                    uint32_t w1 = grp.codes[2 * h + 1];
+                    int l_base = sub * 4;
+#pragma unroll 1
+                    for (int j = 0; j < 4; ++j) {
+                        int sh = (l_base + j) * 4;
+                        float k0 = fmaf(float((w0 >> sh) & 15u), sb.x, sb.y);
+                        float k1 = fmaf(float((w1 >> sh) & 15u), sb.x, sb.y);
+                        k_lds[t][slot_pair(p, l_base + j)] = WaveHalf2{_Float16(k0), _Float16(k1)};
+                    }
+                }
+            }
+            constexpr int v_items = TileK * 16;
+            for (int vi = tid; vi < v_items; vi += BlockThreads) {
+                int kp = vi >> 5;
+                int g = (vi >> 3) & 3;
+                int w = (vi >> 1) & 3;
+                int sub = vi & 1;
+                int t0 = kp * 2;
+                int d_base = g * 32 + w * 8 + sub * 4;
+                if (t0 < count) {
+                    const auto &grp0 = v_cache[kv_row(t0) * kKvQ4GroupsPerHead + g];
+                    float2 sb0 = q4_scale_bias(grp0);
+                    uint32_t w0 = grp0.codes[w];
+                    float2 sb1 = make_float2(0.0f, 0.0f);
+                    uint32_t w1 = 0u;
+                    if (t0 + 1 < count) {
+                        const auto &grp1 = v_cache[kv_row(t0 + 1) * kKvQ4GroupsPerHead + g];
+                        sb1 = q4_scale_bias(grp1);
+                        w1 = grp1.codes[w];
+                    }
+#pragma unroll 1
+                    for (int j = 0; j < 4; ++j) {
+                        int sh = (sub * 4 + j) * 4;
+                        float v0 = fmaf(float((w0 >> sh) & 15u), sb0.x, sb0.y);
+                        float v1 = fmaf(float((w1 >> sh) & 15u), sb1.x, sb1.y);
+                        v_lds[kp][slot_v(d_base + j)] = WaveHalf2{_Float16(v0), _Float16(v1)};
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        v_lds[kp][slot_v(d_base + j)] = WaveHalf2{_Float16(0), _Float16(0)};
+                }
+            }
+        } else {
+            const auto *kf = reinterpret_cast<const _Float16 *>(k_cache);
+            const auto *vf = reinterpret_cast<const _Float16 *>(v_cache);
+            constexpr int k_pairs = TileK * 64;
+            for (int i = tid; i < k_pairs; i += BlockThreads) {
+                int t = i >> 6;
+                if (t < count) {
+                    int rem = i & 63;
+                    int p = rem >> 3;
+                    int l = rem & 7;
+                    int d0 = 16 * p + l;
+                    int row = kv_row(t) * kHeadDim;
+                    k_lds[t][slot_pair(p, l)] = WaveHalf2{kf[row + d0], kf[row + d0 + 8]};
+                }
+            }
+            constexpr int v_pairs = (TileK / 2) * 128;
+            for (int i = tid; i < v_pairs; i += BlockThreads) {
+                int kp = i >> 7;
+                int d = i & 127;
+                int t0 = kp * 2;
+                _Float16 v0 = (t0 < count) ? vf[kv_row(t0) * kHeadDim + d] : _Float16(0);
+                _Float16 v1 = (t0 + 1 < count) ? vf[kv_row(t0 + 1) * kHeadDim + d] : _Float16(0);
+                v_lds[kp][slot_v(d)] = WaveHalf2{v0, v1};
+            }
+        }
+    };
+
+    auto dot_key = [&](int t) {
+        float d = 0.0f;
+#pragma unroll
+        for (int p = 0; p < width / 2; ++p)
+            d = __builtin_amdgcn_fdot2(qh[p], k_lds[t][slot_pair(p, lane)], d, false);
+        return dpp_sum_8(d);
+    };
+
+    for (int off = 0; off < length; off += TileK) {
+        int count = min(TileK, length - off);
+        load_tile(off, count);
+        __syncthreads();
+        int lo = vis_lo - off;
+        int hi = min(count, vis_hi - off);
+        if (lo <= 0 && hi >= TileK) {
+#pragma unroll 1
+            for (int sb = 0; sb < TileK; sb += 2) {
+                float s0 = dot_key(sb);
+                float s1 = dot_key(sb + 1);
+                float next_peak = fmaxf(peak, fmaxf(s0, s1));
+                if (next_peak > peak) {
+                    float scale = (peak == -INFINITY) ? 0.0f : fast_exp2f(peak - next_peak);
+                    peak = next_peak;
+                    sum *= scale;
+#pragma unroll
+                    for (int i = 0; i < width; ++i)
+                        acc[i] *= scale;
+                }
+                float p0 = fast_exp2f(s0 - peak);
+                float p1 = fast_exp2f(s1 - peak);
+                sum += p0 + p1;
+                WaveHalf2 pp{_Float16(p0), _Float16(p1)};
+#pragma unroll
+                for (int i = 0; i < width; ++i)
+                    acc[i] = __builtin_amdgcn_fdot2(pp, v_lds[sb >> 1][slot_v(i * Lanes + lane)],
+                                                    acc[i], false);
+            }
+        } else {
+            for (int sb = 0; sb < TileK; sb += 2) {
+                int l0 = lo - sb;
+                int h0 = hi - sb;
+                if (l0 >= 2 || h0 <= 0)
+                    continue;
+                float s0 = (0 >= l0 && 0 < h0) ? dot_key(sb) : -INFINITY;
+                float s1 = (1 >= l0 && 1 < h0) ? dot_key(sb + 1) : -INFINITY;
+                float tmax = fmaxf(s0, s1);
+                if (tmax > -INFINITY) {
+                    float next_peak = fmaxf(peak, tmax);
+                    if (next_peak > peak) {
+                        float scale = (peak == -INFINITY) ? 0.0f : fast_exp2f(peak - next_peak);
+                        peak = next_peak;
+                        sum *= scale;
+#pragma unroll
+                        for (int i = 0; i < width; ++i)
+                            acc[i] *= scale;
+                    }
+                    float p0 = (s0 == -INFINITY) ? 0.0f : fast_exp2f(s0 - peak);
+                    float p1 = (s1 == -INFINITY) ? 0.0f : fast_exp2f(s1 - peak);
+                    sum += p0 + p1;
+                    WaveHalf2 pp{_Float16(p0), _Float16(p1)};
+#pragma unroll
+                    for (int i = 0; i < width; ++i)
+                        acc[i] = __builtin_amdgcn_fdot2(
+                            pp, v_lds[sb >> 1][slot_v(i * Lanes + lane)], acc[i], false);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    int tok = first + __builtin_amdgcn_readfirstlane(threadIdx.x / (Lanes * kHeadsPerKV));
+    if (tok >= m)
+        return;
+    int head = kv_head * kHeadsPerKV + (threadIdx.x / Lanes) % kHeadsPerKV;
+    int idx = tok * kNumQHeads + head;
+
+    if (splits == 1) {
+        float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+#pragma unroll
+        for (int i = 0; i < width; ++i) {
+            int d = lane + i * Lanes;
+            float a = acc[i] * inv;
+            if (gate)
+                a *= 1.0f / (1.0f + expf(-gate[tok * kQkvgCols + 4608 + head * kHeadDim + d]));
+            out[idx * kHeadDim + d] = a;
+        }
+    } else {
+        int o = idx * splits + seg;
+        if (!lane) {
+            pm[o] = (peak == -INFINITY) ? -INFINITY : peak * ln2;
+            pl[o] = sum;
+        }
+#pragma unroll
+        for (int i = 0; i < width; ++i)
+            po[o * kHeadDim + lane + i * Lanes] = acc[i];
+    }
+}
+
 template <typename KV>
 inline void launch_prefill_attention(hipStream_t stream, const float *q, const KV *k, const KV *v,
                                      const float *gate, float *out, float *pm, float *pl, float *po,
-                                     int pos, int m, int slots, bool local, int splits) {
+                                     int pos, int m, int slots, bool local, int splits,
+                                     bool fast_fa2 = false) {
+    if (fast_fa2 && m >= 16) {
+        if (m >= 128) {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(prefill_attention_fa2_s<KV, 64, 512>),
+                               dim3(kNumKVHeads, (m + 3) / 4, splits), 512, 0, stream,
+                               q, k, v, gate, out, pm, pl, po, pos, slots, local, splits, m);
+        } else {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(prefill_attention_fa2_s<KV, 32, 512>),
+                               dim3(kNumKVHeads, (m + 3) / 4, splits), 512, 0, stream,
+                               q, k, v, gate, out, pm, pl, po, pos, slots, local, splits, m);
+        }
+        return;
+    }
     // More lanes per head hide latency when there are few query blocks.
     bool small = m * splits < 96;
     // Long Q4 prefixes supply enough independent partitions for paired
