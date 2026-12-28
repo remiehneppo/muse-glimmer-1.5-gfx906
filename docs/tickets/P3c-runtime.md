@@ -23,6 +23,7 @@ Bằng chứng: 26/12/2026 · MI50 32 GiB · [PrefixState](../../src/prefix.hpp)
 Phụ thuộc: P3c-01, P3b-05
 
 - [x] Chạy riêng hậu tố, dùng logits hợp lệ khi trùng. Tính lại khi mất lịch sử SWA.
+- [x] Kiểm [sửa chunk cuối trong một phiên target](../results/mi50-single-agent.md) qua biên vòng SWA, đối chiếu ID greedy với reset và đo TTFT.
 - [x] So logits và ID với chạy từ đầu cho nối, trùng, rút ngắn, phân nhánh và hai vòng ring.
 - [x] Ghi số ID thực sự xử lý, TTFT lạnh/ấm và peak VRAM cho cùng prompt.
 

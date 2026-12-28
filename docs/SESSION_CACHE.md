@@ -1,5 +1,17 @@
 # KV cache nhiều phiên và HTTP trên MI50
 
+## Một coding agent sửa cuối prompt
+
+Khi chỉ dùng target và giữ nguyên `X-Session-Id`, có thể dùng trực tiếp KV đang ở GPU. Cấu hình sau tắt cả hai tầng snapshot cho nhiều phiên và bật attention adaptive. Dùng cùng thiết lập khóa API như phần dưới.
+
+```bash
+unset HSA_OVERRIDE_GFX_VERSION
+.venv/bin/python -m tools.server --capacity 131584 --chunk 512 --adaptive-split-k \
+  --kv-cache-ram-mib 0 --kv-cache-vram-mib 0 --warmup
+```
+
+Nếu phần sửa nằm trong chunk cuối của lịch sử KV đang giữ và các chunk trước đó đủ 512 token, engine có thể quay về biên chunk và chỉ nạp lại phần đuôi. Các ID đã decode cũng tính vào lịch sử. Khi điều kiện không còn đúng, yêu cầu phân nhánh sẽ chạy lạnh. Đổi phiên mất KV trước đó với cấu hình này. Nếu cần chuyển phiên thường xuyên hoặc dùng DFlash-2, xem phần dưới. [Điều kiện và benchmark](results/mi50-single-agent.md).
+
 ## Chạy gateway
 
 Từ thư mục gốc đã build `muse-run`, đặt model ở `.local/glimmer-target.mi50` và hai file Meta `tokenizer.json`, `chat_template.jinja` ở `.local/target`. Gateway kiểm tra SHA-256 theo `tools/target.json`.
@@ -155,3 +167,9 @@ build-native-hip/muse-run --model .local/glimmer-target.mi50 --ids 101,102,103 \
 ```
 
 `--verify-cache` so sánh từng byte KV, logits, trạng thái RNG và kết quả sinh sau khi ghi đè bằng phiên khác. Đã qua trên Q4 với prefill đầy đủ 8K, 32K và FP16 2.049 token bật LZ4. Ở 64K, 128K dùng thêm `--synthetic-cache-prefix` và capacity lớn hơn độ dài ít nhất 9 token. Phần đầu KV tổng hợp, chunk cuối và decode chạy thật. Chưa xác minh prefill đầy đủ hai mốc này. Đối chiếu từng bit áp dụng khi cùng lịch forward. Chia chunk khác có thể thay đổi thứ tự tính.
+
+## Phiên coding agent (P14, thử nghiệm)
+
+Cả `muse-run --serve` và `tools.server` nhận `--agent-checkpoints`. Cờ này đặt chunk và khoảng checkpoint bằng 512 token, yêu cầu capacity ít nhất 512. Engine cấp ngân sách VRAM 512 MiB nếu cả hai ngân sách RAM và VRAM đều bằng 0. Để tái lập phép đo, dùng `--agent-checkpoints --kv-cache-vram-mib 512`, giữ nguyên session và gửi lại toàn bộ prompt đã sửa. Kiểm tra `cached_tokens`, `recomputed_tokens` và `checkpoint_restore_ms` trong JSONL. Checkpoint theo số token có thể lệch biên file hoặc tool.
+
+`--prompt-lookup` dùng lại chuỗi ID đã xuất hiện để đề xuất token khi greedy. Target xác minh từng block. `--draft-policy cost` chọn theo chi phí đo được và cần lookup hoặc assistant. Hai cờ này không dùng cùng adapter. Các cờ P14 mặc định tắt. [Kết quả và giới hạn](results/mi50-p14.md).

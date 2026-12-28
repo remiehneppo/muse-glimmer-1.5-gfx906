@@ -277,6 +277,18 @@ def _parse_sse_lines(raw_text: str) -> list[tuple[str | None, str]]:
     SERVER_DEPS_AVAILABLE, "server deps (fastapi, httpx, jinja2) not installed"
 )
 class ServerUnitTests(unittest.TestCase):
+    def test_p14_flags(self):
+        default = server.EngineConfig().build_command()
+        cfg = server.EngineConfig(prompt_lookup=True, agent_checkpoints=True, draft_policy="cost")
+        cmd = cfg.build_command()
+        for flag in ("--prompt-lookup", "--agent-checkpoints", "--draft-policy"):
+            self.assertNotIn(flag, default)
+            self.assertIn(flag, cmd)
+        self.assertNotIn("--assistant", cmd)
+        self.assertEqual(cmd[cmd.index("--draft-policy") + 1], "cost")
+        self.assertEqual(cmd[cmd.index("--chunk") + 1], "512")
+        self.assertEqual(cmd[cmd.index("--draft-block") + 1], "adaptive")
+
     def test_validate_safe_id(self) -> None:
         self.assertEqual(
             server.validate_safe_id("req_abc-123", "request_id"), "req_abc-123"

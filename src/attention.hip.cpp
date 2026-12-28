@@ -27,6 +27,39 @@ float rand_f32(uint32_t &s) {
     return (float(next_u32(s) & 0xffffu) / 32768.0f - 1.0f) * 2.0f;
 }
 
+void check_long_reduce() {
+    constexpr int states = kNumQHeads * 512, cols = kNumQHeads * kHeadDim;
+    std::vector<float> data(states * (2 + kHeadDim) + kQkvgCols);
+    uint32_t seed = 42;
+    for (float &x : data)
+        x = rand_f32(seed);
+    for (int i = 0; i < states; ++i) {
+        data[states + i] = std::abs(data[states + i]);
+        if (i % 17 == 0) {
+            data[i] = -INFINITY;
+            data[states + i] = 0;
+        }
+    }
+    Buffer buf;
+    buf.allocate((data.size() + 2 * cols) * sizeof(float));
+    HIP(hipMemcpy(buf.ptr, data.data(), data.size() * sizeof(float), hipMemcpyHostToDevice));
+    float *pm = buf.as<float>(), *pl = pm + states, *po = pl + states;
+    float *gate = po + states * kHeadDim, *out = gate + kQkvgCols;
+    std::vector<float> result(2 * cols);
+    for (int splits : {256, 512}) {
+        for (bool gated : {false, true}) {
+            hipLaunchKernelGGL(attention_splitk_reduce, kNumQHeads, kHeadDim, 0, 0,
+                               pm, pl, po, gated ? gate : nullptr, out, 1, splits);
+            hipLaunchKernelGGL(attention_splitk_reduce_long, kNumQHeads, kHeadDim, 0, 0,
+                               pm, pl, po, gated ? gate : nullptr, out + cols, 1, splits);
+            HIP(hipGetLastError());
+            HIP(hipMemcpy(result.data(), out, result.size() * sizeof(float), hipMemcpyDeviceToHost));
+            if (std::memcmp(result.data(), result.data() + cols, cols * sizeof(float)))
+                throw std::runtime_error("long Split-K reduction differs from serial reference");
+        }
+    }
+}
+
 // Check both subgroup widths against the original Wave64 per head. Compare
 // all partials directly so a scaling error cannot cancel during reduction.
 template <class KV> void check_prefill(int pos, int m, int splits, bool local) {
@@ -578,6 +611,8 @@ void bench_fa2_q4_verify_and_prefill(const char *label, int pos, int m, int spli
         HIP(hipStreamSynchronize(stream));
         double rel = 0.0;
         if (ref) {
+            if (!is_verify && std::memcmp(out.data(), ref->data(), out.size() * sizeof(float)))
+                throw std::runtime_error(std::string(label) + " FA2 pair unroll changed output");
             auto e = error(out, *ref);
             rel = e.rel_l2;
             if (!(rel < 1e-3))
@@ -619,16 +654,16 @@ void bench_fa2_q4_verify_and_prefill(const char *label, int pos, int m, int spli
         ref_p50 = r.second;
     } else {
         auto r = run_reduced(
-            "fa2_t4_k64", splits,
+            "fa2_t4_k64_unroll1", splits,
             [&]() {
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(prefill_attention_fa2_s<KvQ4Group, 64, 512>),
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(prefill_attention_fa2_s<KvQ4Group, 64, 512, 1>),
                                    dim3(kNumKVHeads, unsigned((m + 3) / 4), unsigned(splits)), 512,
                                    0, stream, d_q.as<float>(), d_k.as<KvQ4Group>(),
                                    d_v.as<KvQ4Group>(), d_g.as<float>(), d_out.as<float>(),
                                    d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(), pos, slots,
                                    false, splits, m);
             },
-            reinterpret_cast<const void *>(prefill_attention_fa2_s<KvQ4Group, 64, 512>), nullptr,
+            reinterpret_cast<const void *>(prefill_attention_fa2_s<KvQ4Group, 64, 512, 1>), nullptr,
             0.0);
         ref_out = std::move(r.first);
         ref_p50 = r.second;
@@ -682,12 +717,17 @@ void bench_fa2_q4_verify_and_prefill(const char *label, int pos, int m, int spli
 int main(int argc, char **argv) {
     try {
         require_mi50();
+        if (argc == 2 && std::string(argv[1]) == "--check-long-reduce") {
+            check_long_reduce();
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "--bench-verify") {
             bench_fa2_q4_verify_and_prefill("q4_v_8k_m16", 8192, 16, 64, true);
             bench_fa2_q4_verify_and_prefill("q4_v_32k_m16", 32768, 16, 128, true);
             bench_fa2_q4_verify_and_prefill("q4_v_128k_m16", 131072, 16, 256, true);
             bench_fa2_q4_verify_and_prefill("q4_v_128k_m8", 131072, 8, 256, true);
             bench_fa2_q4_verify_and_prefill("q4_v_128k_m4", 131072, 4, 256, true);
+            bench_fa2_q4_verify_and_prefill("q4_p_32k_m129", 32768, 129, 17, false);
             bench_fa2_q4_verify_and_prefill("q4_p_32k_m512", 32256, 512, 16, false);
             bench_fa2_q4_verify_and_prefill("q4_p_128k_m512", 131072, 512, 65, false);
             return 0;

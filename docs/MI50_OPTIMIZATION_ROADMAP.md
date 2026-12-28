@@ -1,4 +1,8 @@
-# Lộ trình Tối ưu Phần cứng AMD Instinct MI50 (`P8`–`P13`)
+# Lộ trình Tối ưu Phần cứng AMD Instinct MI50 (`P8`–`P14`)
+
+## Trụ cột P14 · Một coding agent trên MI50 (T1–T2)
+
+[Kế hoạch và tiêu chí](MI50_SINGLE_AGENT_OPTIMIZATION_PLAN.md) · [Tám ticket](tickets/P14-single-agent-optimization.md). Đo 8K–128K, probe tới 1M, ưu tiên prompt lookup và tái sử dụng KV.
 
 Tài liệu đặc tả kỹ thuật cho giai đoạn tối ưu tiếp theo trên cùng phần cứng **AMD Instinct MI50 32 GiB (`gfx906:sramecc+:xnack-`)**, nối tiếp sau Đợt 7 (commit `4554d40`) và giữ nguyên [ADR-0001](adr/ADR-0001-grouped-only-architecture.md). Từng hạng mục được quản lý qua checklist tại [docs/tickets/README.md](tickets/README.md) và đo đối chứng A/B theo [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md).
 

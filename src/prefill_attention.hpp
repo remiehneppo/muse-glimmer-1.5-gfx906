@@ -315,10 +315,11 @@ __device__ __forceinline__ float2 q4_scale_bias(const KvQ4Group &g) {
 }
 
 // Zero-spill, 16-wave/CU FlashAttention-2 prefill kernel (opt-in under --adaptive-split-k).
-// Keeps TileQ=2 (Block=256, minBlocks=4 => <= 64 VGPR on gfx906), SubK=2 matching WaveHalf2,
+// TileQ=4 (512 threads, <=64 VGPR on gfx906), SubK=2 matching WaveHalf2,
 // hardware v_exp_f32, zero-LDS DPP reductions, unmasked fast-path, and low-VGPR loaders.
 // Default `prefill_attention` stays untouched for bit-exact fixed-schedule traces.
-template <typename KV, int TileK = 32, int BlockThreads = 512>
+template <typename KV, int TileK = 32, int BlockThreads = 512,
+          int PairUnroll = (std::is_same_v<KV, KvQ4Group> && TileK == 64 ? 8 : 1)>
 __global__ __launch_bounds__(BlockThreads, 1024 / BlockThreads) void prefill_attention_fa2_s(
     const float *__restrict__ q, const KV *__restrict__ k_cache, const KV *__restrict__ v_cache,
     const float *__restrict__ gate, float *__restrict__ out, float *__restrict__ pm,
@@ -481,7 +482,9 @@ __global__ __launch_bounds__(BlockThreads, 1024 / BlockThreads) void prefill_att
         int lo = vis_lo - off;
         int hi = min(count, vis_hi - off);
         if (lo <= 0 && hi >= TileK) {
-#pragma unroll 1
+            // Amortize LDS address updates and loop control over eight pairs.
+            // Keep the original two-key peak/rescale order and the short verify loop.
+#pragma unroll PairUnroll
             for (int sb = 0; sb < TileK; sb += 2) {
                 float s0 = dot_key(sb);
                 float s1 = dot_key(sb + 1);

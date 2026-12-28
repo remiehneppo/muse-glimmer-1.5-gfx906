@@ -3,6 +3,7 @@
 import csv
 import math
 import sys
+from itertools import pairwise
 from pathlib import Path
 from statistics import mean
 
@@ -24,7 +25,12 @@ def counters(directory):
     return result
 
 
-def stages(mode):
+def stages(mode, adaptive=False):
+    # Probe positions start at 2048, so all global layers use multiple splits.
+    if mode == "pp":
+        attention = "prefill_attention_fa2_s" if adaptive else "prefill_attention"
+    else:
+        attention = "wave_attention" if adaptive else "ordered_attention"
     yield -1, "embed", "embed_lookup_norm"
     yield 0, "input_norm", "batched_rmsnorm_a8"
     mat = "gemm_prefill" if mode == "pp" else "interleaved_gemv"
@@ -36,12 +42,8 @@ def stages(mode):
             "kv_write",
             "qkv_norm_kv_write_global_q4" if glob else "qkv_norm_rope_kv_write",
         )
-        yield (
-            i,
-            "attention",
-            "prefill_attention" if mode == "pp" else "ordered_attention",
-        )
-        if glob:
+        yield i, "attention", attention
+        if glob or (adaptive and mode == "tg"):
             yield i, "reduce", "attention_splitk_reduce"
         yield i, "a8", "attention_a8"
         yield i, "out", mat
@@ -70,6 +72,34 @@ def read_bytes(p):
     )
 
 
+def trace_samples(trace, schedule, repeats, base):
+    # rocprofv3 can flush adjacent dispatches out of order on this single stream.
+    trace = sorted(trace, key=lambda row: int(row["Dispatch_Id"]))
+    # Skip loader, individual operation probes, graph capture and warmup.
+    starts = [
+        i for i, r in enumerate(trace) if "::embed_lookup_norm(" in r["Kernel_Name"]
+    ][-repeats:]
+    if (
+        len(starts) != repeats
+        or starts[-1] + len(schedule) != len(trace)
+        or any(end - start < len(schedule) for start, end in pairwise(starts))
+    ):
+        raise ValueError(f"{base}: unexpected trace length or missing samples")
+    for j, (layer, stage, expected) in enumerate(schedule):
+        rows = [trace[start + j] for start in starts]
+        for row in rows:
+            name = row["Kernel_Name"]
+            if "::" + expected not in name or (
+                stage == "attention" and "::" + expected + "<" not in name
+            ):
+                raise ValueError((base, row["Dispatch_Id"], expected, name))
+        yield layer, stage, rows
+
+
+def duration_us(row):
+    return (int(row["End_Timestamp"]) - int(row["Start_Timestamp"])) / 1000
+
+
 def profile(root, pos, mode):
     base = str(pos) + mode
     trace = list(read_pass(root / (base + "trace"), "kernel_trace"))
@@ -77,25 +107,17 @@ def profile(root, pos, mode):
     util = counters(root / (base + "ALU"))
     schedule = list(stages(mode))
     repeats = 2 if mode == "pp" else 4
-    # Skip loader, individual operation probes, graph capture and warmup.
-    starts = [
-        i for i, r in enumerate(trace) if "::embed_lookup_norm(" in r["Kernel_Name"]
-    ][-repeats:]
-    if len(starts) != repeats or starts[-1] + len(schedule) != len(trace):
-        raise ValueError(f"{base}: unexpected trace length or missing samples")
-    for j, (layer, stage, expected) in enumerate(schedule):
+    for layer, stage, rows in trace_samples(trace, schedule, repeats, base):
         samples = []
-        for start in starts:
-            row = trace[start + j]
+        for row in rows:
             key = row["Dispatch_Id"]
             name = row["Kernel_Name"]
             p, u = pmc[key], util[key]
-            if "::" + expected not in name or name != p["name"] or name != u["name"]:
-                raise ValueError((base, key, expected, name, p["name"], u["name"]))
+            if name != p["name"] or name != u["name"]:
+                raise ValueError((base, key, name, p["name"], u["name"]))
             samples.append(
                 {
-                    "us": (int(row["End_Timestamp"]) - int(row["Start_Timestamp"]))
-                    / 1000,
+                    "us": duration_us(row),
                     "read_bytes": read_bytes(p),
                     "waves": p["SQ_WAVES_sum"],
                     "valu_inst": p["SQ_INSTS_VALU"],

@@ -10,6 +10,7 @@
 #include "lora_kernels.hpp"
 #include "prefill_attention.hpp"
 #include "prefix.hpp"
+#include "prompt_lookup.hpp"
 #include "wave_attention.hpp"
 #include "weight_upload.hpp"
 #include "workspace.hpp"
@@ -126,7 +127,22 @@ struct DecodeProfile {
     double decode_tok_s = 0.0;
 };
 
+struct SpeculationOptions {
+    bool adaptive_block = false;
+    bool record_gpu_events = true;
+    bool lookup = false;
+    bool cost_policy = false;
+    const std::vector<std::vector<int>> *forced_cycles = nullptr;
+};
+
 struct DFlashStats {
+    int lookup_hits = 0, lookup_accepted = 0;
+    double lookup_ms = 0;
+    const char *source() const {
+        if (!lookup_hits)
+            return cycles ? "dflash" : "target";
+        return cycles == lookup_hits ? "lookup" : "mixed";
+    }
     int block_size = 16;
     int prompt_tokens = 0;
     int generated_tokens = 0;
@@ -270,11 +286,19 @@ class MuseEngine {
     template <typename KV>
     void attend(const float *q, const KV *k, const KV *v, const float *qkvg, float *out, float *pm,
                 float *pl, float *po, int pos, int m, const int32_t *device_pos, int slots, bool local,
-                int splits, bool fast_prefill = false, bool verify_wave = false) {
+                int splits, bool fast_prefill = false, bool verify_wave = false,
+                bool exact_verify = false) {
         if (m > 1) {
             if (verify_wave && adaptive_split_k_ && splits > 1) {
                 launch_wave_attention_verify(stream_.handle, q, k, v, pm, pl, po, pos, m, slots,
                                              local, splits);
+                return;
+            }
+            if (exact_verify) {
+                hipLaunchKernelGGL(ordered_attention<KV>, dim3(kNumQHeads, m, splits),
+                                   kOrderedThreads<KV>, 0, stream_.handle, q, k, v,
+                                   splits == 1 ? qkvg : nullptr, out, pm, pl, po,
+                                   pos, nullptr, slots, local, splits);
                 return;
             }
             launch_prefill_attention(stream_.handle, q, k, v, qkvg, out, pm, pl, po, pos, m, slots,
@@ -297,6 +321,14 @@ class MuseEngine {
         return splits == kFusedSplits && !lora_;
     }
 
+    void reduce_decode_attention(int splits, const float *pm, const float *pl, const float *po,
+                                 const float *qkvg, float *out) {
+        auto kernel = splits >= 256 && splits % 64 == 0 ? attention_splitk_reduce_long
+                                                       : attention_splitk_reduce;
+        hipLaunchKernelGGL(kernel, kNumQHeads, kHeadDim, 0, stream_.handle,
+                           pm, pl, po, qkvg, out, 1, splits);
+    }
+
     void finish_decode_attention(int splits, const float *pm, const float *pl, const float *po,
                                  const float *qkvg, float *out, float *sx, int8_t *a8,
                                  int32_t *sums) {
@@ -306,8 +338,7 @@ class MuseEngine {
             return;
         }
         if (splits > 1)
-            hipLaunchKernelGGL(attention_splitk_reduce, kNumQHeads, kHeadDim, 0, stream_.handle,
-                               pm, pl, po, qkvg, out, 1, splits);
+            reduce_decode_attention(splits, pm, pl, po, qkvg, out);
         hipLaunchKernelGGL(attention_a8, 1, kAttentionA8Threads, 0, stream_.handle,
                            out, sx, a8, sums);
     }
@@ -608,7 +639,7 @@ public:
     bool forward_chunk(int pos, std::span<const int> ids, bool all_logits = false,
                        TraceData *trace = nullptr, uint16_t *d_taps_out = nullptr,
                        int32_t *d_verify_preds_out = nullptr, bool ids_on_device = false,
-                       int device_m = 0) {
+                       int device_m = 0, bool exact_verify = false) {
         int32_t *d_ids = scratch_ptr<int32_t>(ws_.off_ids);
         int m = 0;
         if (ids_on_device) {
@@ -674,7 +705,7 @@ public:
         };
 
         const auto partition = splits_for(pos, m);
-        const bool verify = all_logits && d_taps_out != nullptr;
+        const bool verify = all_logits && d_verify_preds_out != nullptr;
         bool use_fused = (trace == nullptr);
         if (use_fused) {
             hipLaunchKernelGGL(batched_rmsnorm_a8, dim3(m), dim3(256), 0, stream_.handle, d_x,
@@ -718,7 +749,7 @@ public:
                     }
                     auto *gate = d_qkvg + first * kQkvgCols;
                     auto *out = d_attn_out + first * kNumQHeads * kHeadDim;
-                    const bool use_fa2_verify = verify && !local && kv_mode_ == KvMode::GlobalQ4 &&
+                    const bool use_fa2_verify = verify && !exact_verify && !local && kv_mode_ == KvMode::GlobalQ4 &&
                                                 adaptive_split_k_ && (pos + first) >= 8192 &&
                                                 count >= 4;
                     if (use_fa2_verify) {
@@ -728,7 +759,7 @@ public:
                     attend(d_q + first * kNumQHeads * kHeadDim, keys, values, gate, out,
                            d_pm, d_pl, d_po, pos + first, count, nullptr, slots, local, splits,
                            (adaptive_split_k_ && !verify) || use_fa2_verify,
-                           verify && !use_fa2_verify);
+                           verify && !use_fa2_verify, exact_verify && verify);
                     if (splits > 1) {
                         hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, count), kHeadDim,
                                            0, stream_.handle, d_pm, d_pl, d_po, gate, out, count,
@@ -1286,6 +1317,15 @@ public:
                           ws_.kv_cache_vram_bytes, scratch_ptr<float>(ws_.off_logits),
                           pinned_l2_cap_bytes);
     }
+    bool rewind_target_tail(std::span<const int> prompt) {
+        if (!prefix_.rewind_last_chunk(prefix_key(), prompt))
+            return false;
+        // A divergent request used to start with reset(). Preserve its RNG state semantics.
+        reset_sampler();
+        invalidate_graph();
+        return true;
+    }
+
     const PrefixState &active_prefix() const { return prefix_; }
     void reset_sampler() { rng_initialized_ = false; }
 
@@ -1602,8 +1642,7 @@ public:
             } else {
                 if (splits > 1) {
                     lp.splitk_us = avg_op([&] {
-                        hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, 1), kHeadDim, 0,
-                                           stream_.handle, d_pm, d_pl, d_po, d_qkvg, d_attn_out, 1, splits);
+                        reduce_decode_attention(splits, d_pm, d_pl, d_po, d_qkvg, d_attn_out);
                     });
                 }
                 lp.a8_us = avg_op([&] {
@@ -1754,10 +1793,12 @@ public:
         return profile_decode(target_pos, token_id, steps, hip_graph_enabled_);
     }
 
-    void ensure_dflash_buffers() {
-        if (!d_dflash_taps_.ptr) {
+    void ensure_dflash_buffers(bool taps = true) {
+        if (taps && !d_dflash_taps_.ptr) {
             size_t need_taps = size_t(plan_.chunk) * DFlashDrafter::kTapHidden * sizeof(uint16_t);
             d_dflash_taps_.allocate(need_taps);
+        }
+        if (!d_dflash_swa_backup_.ptr) {
             d_dflash_swa_backup_.allocate(WorkspacePlan::kLocalLayers * 2u *
                                           size_t(DFlashDrafter::kMaxBlock) * 512u);
             size_t max_argmax_blocks = verify_argmax_blocks(kPaddedVocab);
@@ -1836,6 +1877,22 @@ public:
         bool adaptive_block = false, RunStats *run_stats = nullptr,
         std::function<void(bool)> checkpoint = {},
         std::function<bool(int)> emit = {}, bool record_gpu_events = true) {
+        return generate_speculative(&drafter, prompt, limit, draft_block, sampler,
+                                    {.adaptive_block = adaptive_block,
+                                     .record_gpu_events = record_gpu_events,
+                                     .forced_cycles = forced_cycles},
+                                    stats, run_stats, checkpoint, emit);
+    }
+
+    std::vector<int> generate_speculative(
+        DFlashDrafter *drafter, std::span<const int> prompt, int limit, int draft_block,
+        const SamplerConfig &sampler, SpeculationOptions options, DFlashStats *stats = nullptr,
+        RunStats *run_stats = nullptr, std::function<void(bool)> checkpoint = {},
+        std::function<bool(int)> emit = {}) {
+        const auto [adaptive_block, record_gpu_events, lookup, cost_policy, forced_cycles] = options;
+        if (sampler.temperature < 0.0f || sampler.top_k < 0 || sampler.top_p <= 0.0f ||
+            sampler.top_p > 1.0f)
+            throw std::invalid_argument("invalid sampler configuration");
         if (limit < 1)
             throw std::invalid_argument("expected positive generation limit");
         if (draft_block != 16 && draft_block != 8 && draft_block != 4)
@@ -1845,22 +1902,24 @@ public:
         bool is_greedy = (sampler.temperature <= 0.0f || sampler.top_k == 1);
         if (!is_greedy)
             throw std::invalid_argument(
-                "DFlash-2 speculative decoding is greedy-only without a distribution audit");
+                "speculative decoding requires greedy sampling");
 
-        ensure_dflash_buffers();
+        if (!drafter && !lookup)
+            throw std::invalid_argument("missing draft source");
+        ensure_dflash_buffers(drafter != nullptr);
         const bool gpu_timing = (stats != nullptr && record_gpu_events);
-        const int dcap0 = drafter.graph_captures();
-        const int drep0 = drafter.graph_replays();
+        const int dcap0 = (drafter ? drafter->graph_captures() : graph_captures_);
+        const int drep0 = (drafter ? drafter->graph_replays() : graph_replays_);
         auto t_start = std::chrono::steady_clock::now();
 
         int reused = prefix_.prepare(prefix_key(), prompt, limit);
-        if (reused != drafter.ctx_len()) {
+        if (drafter && reused != drafter->ctx_len()) {
             prefix_.reset();
-            drafter.reset();
+            drafter->reset();
             reused = prefix_.prepare(prefix_key(), prompt, limit);
         }
         auto suffix = prompt.subspan(size_t(reused));
-        uint16_t *d_taps = d_dflash_taps_.as<uint16_t>();
+        uint16_t *d_taps = drafter ? d_dflash_taps_.as<uint16_t>() : nullptr;
         double total_commit_ms = 0.0;
         for (size_t off = 0; off < suffix.size(); off += size_t(plan_.chunk)) {
             auto sub = suffix.subspan(off, std::min(size_t(plan_.chunk), suffix.size() - off));
@@ -1868,8 +1927,9 @@ public:
                 return forward_chunk(pos, ids, false, nullptr, d_taps);
             });
             double cm = 0.0;
-            drafter.commit_context(stream_.handle, d_taps, int(sub.size()),
-                                   gpu_timing ? &cm : nullptr);
+            if (drafter)
+                drafter->commit_context(stream_.handle, d_taps, int(sub.size()),
+                                        gpu_timing ? &cm : nullptr);
             total_commit_ms += cm;
             if (checkpoint)
                 checkpoint(off + sub.size() == suffix.size());
@@ -1919,6 +1979,16 @@ public:
             }
         };
 
+        using Clock = std::chrono::steady_clock;
+        auto elapsed_ms = [](auto start) {
+            return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        };
+        DraftCosts costs;
+        std::optional<PromptLookup> index;
+        size_t indexed = 0;
+        int lookup_hits = 0, lookup_accepted = 0;
+        double lookup_ms = 0;
+        bool device_ready = false;
         while (anchor != eos && anchor != eot && int(out.size()) < limit) {
             int verify_pos = prefix_.position();
             int cap_rem = plan_.capacity - verify_pos;
@@ -1927,23 +1997,80 @@ public:
             }
             int rem_out = limit - int(out.size());
             bool is_forced = forced_cycles && size_t(cycles) < forced_cycles->size();
-            const bool bypass = adaptive_block && policy.in_bypass();
-            if (bypass || (!is_forced && rem_out <= 2)) {
+            auto c0 = Clock::now();
+            const bool bypass = adaptive_block && !cost_policy && policy.in_bypass();
+            const bool cost_bypass = cost_policy && costs.bypassing(verify_pos);
+            if (cost_bypass)
+                ++total_bypass_steps;
+            std::span<const int> copy;
+            if (lookup && !bypass && !cost_bypass && rem_out > 2 && !is_forced) {
+                if (!index) {
+                    index.emplace(int(prompt.size()) + limit);
+                    index->append(prompt);
+                }
+                index->append(std::span(out).subspan(indexed));
+                indexed = out.size();
+                copy = index->draft();
+                lookup_ms += elapsed_ms(c0);
+            }
+            int max_block = !adaptive_block || cost_policy ? draft_block : policy.current_block();
+            if (!is_forced && !lookup && !cost_policy) {
+                // Preserve the original DFlash tail and capacity guards.
+                if (rem_out <= 3)
+                    max_block = std::min(max_block, 4);
+                else if (rem_out <= 7)
+                    max_block = std::min(max_block, 8);
+                if (cap_rem < max_block)
+                    max_block = adaptive_block && cap_rem >= 8 ? 8 :
+                                adaptive_block && cap_rem >= 4 ? 4 : 1;
+            } else if (!is_forced) {
+                while (max_block > 1 && (max_block > cap_rem || max_block > rem_out + 1))
+                    max_block /= 2;
+            }
+            DraftChoice choice{};
+            if (!bypass && (is_forced || rem_out > 2)) {
+                if (cost_policy)
+                    choice = costs.choose(verify_pos, int(copy.size()), drafter != nullptr, max_block);
+                else if (!copy.empty()) {
+                    int block = max_block;
+                    while (block > int(copy.size()) + 1)
+                        block /= 2;
+                    choice = {DraftSource::Lookup, block};
+                } else if (drafter)
+                    choice = {DraftSource::Assistant, max_block};
+            }
+            if (choice.block < 4) {
                 if (pending_rb_ev || pending_cm_ev) {
                     HIP(hipStreamSynchronize(stream_.handle));
                     harvest_deferred();
                 }
                 int done = 0;
-                const int step_cap = std::min(bypass ? policy.bypass_remaining : rem_out, plan_.chunk);
+                const int step_cap = bypass ? std::min(policy.bypass_remaining, plan_.chunk)
+                                            : (drafter && rem_out <= 2 && !cost_policy ? rem_out : 1);
                 while (done < step_cap && anchor != eos && anchor != eot &&
                        int(out.size()) < limit && prefix_.position() < plan_.capacity) {
                     auto s0 = std::chrono::steady_clock::now();
-                    uint16_t *tap_dst = d_taps + size_t(done) * DFlashDrafter::kTapHidden;
-                    prefix_.forward(std::span<const int>(&anchor, 1),
-                                    [&](int pos, std::span<const int> ids) {
-                                        return forward_chunk(pos, ids, false, nullptr, tap_dst);
-                                    });
-                    anchor = sample_token(sampler);
+                    if (drafter) {
+                        auto *tap_dst = d_taps + size_t(done) * DFlashDrafter::kTapHidden;
+                        prefix_.forward(std::span<const int>(&anchor, 1),
+                                        [&](int pos, std::span<const int> ids) {
+                                            return forward_chunk(pos, ids, false, nullptr, tap_dst);
+                                        });
+                        anchor = sample_token(sampler);
+                    } else {
+                        if (!device_ready) {
+                            HIP(hipMemcpyAsync(scratch_ptr<int32_t>(ws_.off_decode_pos), &verify_pos,
+                                               sizeof(int), hipMemcpyHostToDevice, stream_.handle));
+                            HIP(hipMemcpyAsync(scratch_ptr<int32_t>(ws_.off_decode_tok), &anchor,
+                                               sizeof(int), hipMemcpyHostToDevice, stream_.handle));
+                            device_ready = true;
+                        }
+                        prefix_.forward(std::span<const int>(&anchor, 1), [&](int pos, auto) {
+                            return run_decode_device_step(pos, sampler);
+                        });
+                        HIP(hipStreamSynchronize(stream_.handle));
+                        anchor = *host_token_;
+                    }
                     auto s1 = std::chrono::steady_clock::now();
                     step_times_ms.push_back(
                         std::chrono::duration<double, std::milli>(s1 - s0).count());
@@ -1956,137 +2083,85 @@ public:
                     if (emit && !emit(anchor))
                         limit = int(out.size());
                 }
-                if (done > 0) {
+                if (done > 0 && drafter) {
                     if (gpu_timing)
                         HIP(hipEventRecord(ev_cm0.handle, stream_.handle));
-                    drafter.commit_context(stream_.handle, d_taps, done, nullptr);
+                    drafter->commit_context(stream_.handle, d_taps, done, nullptr);
                     if (gpu_timing) {
                         HIP(hipEventRecord(ev_cm1.handle, stream_.handle));
                         pending_cm_ev = true;
                     }
                 }
+                if (cost_policy) {
+                    if (drafter)
+                        HIP(hipStreamSynchronize(stream_.handle));
+                    costs.observe(verify_pos, {}, elapsed_ms(c0));
+                }
                 continue;
             }
-            int cur_block = adaptive_block ? policy.current_block() : draft_block;
-            if (!is_forced) {
-                if (rem_out <= 3)
-                    cur_block = std::min(cur_block, 4);
-                else if (rem_out <= 7)
-                    cur_block = std::min(cur_block, 8);
-            }
-            if (adaptive_block && cap_rem < cur_block) {
-                if (cap_rem >= 8)
-                    cur_block = 8;
-                else if (cap_rem >= 4)
-                    cur_block = 4;
-            }
-            if (cap_rem < cur_block) {
-                if (pending_rb_ev || pending_cm_ev) {
-                    HIP(hipStreamSynchronize(stream_.handle));
-                    harvest_deferred();
-                }
-                // Near exact context capacity boundary: fall back cleanly to 1-token steps.
-                while (anchor != eos && anchor != eot && int(out.size()) < limit) {
-                    auto s0 = std::chrono::steady_clock::now();
-                    prefix_.forward(std::span<const int>(&anchor, 1),
-                                    [&](int pos, std::span<const int> ids) {
-                                        return forward_chunk(pos, ids, false, nullptr, d_taps);
-                                    });
-                    double cm = 0.0;
-                    drafter.commit_context(stream_.handle, d_taps, 1, gpu_timing ? &cm : nullptr);
-                    total_commit_ms += cm;
-                    anchor = sample_token(sampler);
-                    auto s1 = std::chrono::steady_clock::now();
-                    step_times_ms.push_back(
-                        std::chrono::duration<double, std::milli>(s1 - s0).count());
-                    out.push_back(anchor);
-                    if (emit && !emit(anchor))
-                        limit = int(out.size());
-                }
-                break;
-            }
-
-            auto c0 = std::chrono::steady_clock::now();
+            device_ready = false;
+            const int cur_block = choice.block;
+            const bool from_lookup = choice.source == DraftSource::Lookup;
             bool need_swa_backup = (verify_pos + cur_block > plan_.ring);
             std::vector<int> verify_ids(static_cast<size_t>(cur_block));
             verify_ids[0] = anchor;
             int32_t *preds = h_dflash_preds_.as<int32_t>();
 
-            if (is_forced) {
-                const auto &drafts = (*forced_cycles)[size_t(cycles)];
+            const bool device_draft = !is_forced && !from_lookup;
+            if (device_draft) {
+                drafter->draft_block_async(stream_.handle, anchor, cur_block,
+                                           gpu_timing ? &dev_ev : nullptr);
+                hipLaunchKernelGGL(dflash_pack_verify_ids_kernel, dim3(1), dim3(64), 0,
+                                   stream_.handle, int32_t(anchor), drafter->draft_out_dev(),
+                                   cur_block, scratch_ptr<int32_t>(ws_.off_ids));
+            } else {
+                auto drafts = from_lookup ? copy.first(cur_block - 1)
+                                          : std::span<const int>((*forced_cycles)[size_t(cycles)]);
                 if (int(drafts.size()) != cur_block - 1)
                     throw std::invalid_argument("forced_cycles entry size mismatch");
-                for (int j = 0; j < cur_block - 1; ++j)
-                    verify_ids[size_t(j + 1)] = drafts[size_t(j)];
-                if (need_swa_backup) {
-                    hipLaunchKernelGGL(dflash_backup_swa_slots_kernel,
-                                       dim3(unsigned(cur_block),
-                                            unsigned(WorkspacePlan::kLocalLayers * 2)),
-                                       dim3(128), 0, stream_.handle, kv_local, layer_stride_u32,
-                                       verify_pos, plan_.ring, d_dflash_swa_backup_.as<uint32_t>());
-                }
-                if (gpu_timing)
-                    HIP(hipEventRecord(ev_v0.handle, stream_.handle));
-                prefix_.forward(verify_ids, [&](int p, std::span<const int> ids) {
-                    return forward_chunk(p, ids, true, nullptr, d_taps,
-                                         d_dflash_batch_preds_.as<int32_t>());
-                });
+                std::copy(drafts.begin(), drafts.end(), verify_ids.begin() + 1);
+            }
+
+            // Both sources use the same target pass. Publish prefix metadata only after
+            // the predictions and (for device drafts) the actual token IDs are available.
+            if (need_swa_backup) {
+                hipLaunchKernelGGL(dflash_backup_swa_slots_kernel,
+                                   dim3(unsigned(cur_block), unsigned(WorkspacePlan::kLocalLayers * 2)),
+                                   dim3(128), 0, stream_.handle, kv_local, layer_stride_u32,
+                                   verify_pos, plan_.ring, d_dflash_swa_backup_.as<uint32_t>());
+            }
+            if (gpu_timing)
+                HIP(hipEventRecord(ev_v0.handle, stream_.handle));
+            try {
+                auto host_ids = device_draft ? std::span<const int>{} : std::span<const int>(verify_ids);
+                bool logits = forward_chunk(verify_pos, host_ids, true, nullptr, d_taps,
+                                            d_dflash_batch_preds_.as<int32_t>(), device_draft,
+                                            cur_block, lookup || cost_policy);
                 if (gpu_timing)
                     HIP(hipEventRecord(ev_v1.handle, stream_.handle));
+                if (device_draft)
+                    HIP(hipMemcpyAsync(h_dflash_drafts_.ptr, drafter->draft_out_dev(),
+                                       size_t(cur_block - 1) * sizeof(int32_t), hipMemcpyDeviceToHost,
+                                       stream_.handle));
                 HIP(hipMemcpyAsync(preds, d_dflash_batch_preds_.ptr,
                                    size_t(cur_block) * sizeof(int32_t), hipMemcpyDeviceToHost,
                                    stream_.handle));
                 HIP(hipStreamSynchronize(stream_.handle));
-                if (gpu_timing) {
-                    harvest_deferred();
-                    sum_verify_ms += event_ms(ev_v0.handle, ev_v1.handle);
-                }
-            } else {
-                drafter.draft_block_async(stream_.handle, anchor, cur_block,
-                                          gpu_timing ? &dev_ev : nullptr);
-                hipLaunchKernelGGL(dflash_pack_verify_ids_kernel, dim3(1), dim3(64), 0,
-                                   stream_.handle, int32_t(anchor), drafter.draft_out_dev(),
-                                   cur_block, scratch_ptr<int32_t>(ws_.off_ids));
-                if (need_swa_backup) {
-                    hipLaunchKernelGGL(dflash_backup_swa_slots_kernel,
-                                       dim3(unsigned(cur_block),
-                                            unsigned(WorkspacePlan::kLocalLayers * 2)),
-                                       dim3(128), 0, stream_.handle, kv_local, layer_stride_u32,
-                                       verify_pos, plan_.ring, d_dflash_swa_backup_.as<uint32_t>());
-                }
-                if (gpu_timing)
-                    HIP(hipEventRecord(ev_v0.handle, stream_.handle));
-                bool verify_ok = false;
-                try {
-                    verify_ok = forward_chunk(verify_pos, {}, true, nullptr, d_taps,
-                                              d_dflash_batch_preds_.as<int32_t>(), true,
-                                              cur_block);
-                } catch (...) {
-                    prefix_.reset();
-                    throw;
-                }
-                if (gpu_timing)
-                    HIP(hipEventRecord(ev_v1.handle, stream_.handle));
-                HIP(hipMemcpyAsync(h_dflash_drafts_.ptr, drafter.draft_out_dev(),
-                                   size_t(cur_block - 1) * sizeof(int32_t), hipMemcpyDeviceToHost,
-                                   stream_.handle));
-                HIP(hipMemcpyAsync(preds, d_dflash_batch_preds_.ptr,
-                                   size_t(cur_block) * sizeof(int32_t), hipMemcpyDeviceToHost,
-                                   stream_.handle));
-                HIP(hipStreamSynchronize(stream_.handle));
-
-                const int32_t *h_drafts = h_dflash_drafts_.as<int32_t>();
-                for (int j = 0; j < cur_block - 1; ++j)
-                    verify_ids[size_t(j + 1)] = int(h_drafts[j]);
-                prefix_.forward(verify_ids, [&](int, std::span<const int>) { return verify_ok; });
-
-                if (gpu_timing) {
-                    harvest_deferred();
+                if (device_draft)
+                    std::copy_n(h_dflash_drafts_.as<int32_t>(), cur_block - 1, verify_ids.begin() + 1);
+                prefix_.forward(verify_ids, [&](int, std::span<const int>) { return logits; });
+            } catch (...) {
+                prefix_.reset();
+                throw;
+            }
+            if (gpu_timing) {
+                harvest_deferred();
+                if (device_draft) {
                     sum_fwd_ms += event_ms(dev_ev.ev_start.handle, dev_ev.ev_fwd.handle);
                     sum_head_ms += event_ms(dev_ev.ev_fwd.handle, dev_ev.ev_head.handle);
                     sum_sel_ms += event_ms(dev_ev.ev_head.handle, dev_ev.ev_sel.handle);
-                    sum_verify_ms += event_ms(ev_v0.handle, ev_v1.handle);
                 }
+                sum_verify_ms += event_ms(ev_v0.handle, ev_v1.handle);
             }
 
             int n_match = 0;
@@ -2112,6 +2187,10 @@ public:
             }
             int kv_commit = emitted;
             int accepted = std::max(0, kv_commit - 1);
+            if (from_lookup) {
+                ++lookup_hits;
+                lookup_accepted += std::min(n_match, emitted);
+            }
             total_proposed += (cur_block - 1);
             total_accepted += accepted;
 
@@ -2132,15 +2211,21 @@ public:
                     pending_rb_ev = true;
                 }
             }
-            if (gpu_timing)
-                HIP(hipEventRecord(ev_cm0.handle, stream_.handle));
-            drafter.commit_context(stream_.handle, d_taps, kv_commit, nullptr);
-            if (gpu_timing) {
-                HIP(hipEventRecord(ev_cm1.handle, stream_.handle));
-                pending_cm_ev = true;
+            if (drafter) {
+                if (gpu_timing)
+                    HIP(hipEventRecord(ev_cm0.handle, stream_.handle));
+                drafter->commit_context(stream_.handle, d_taps, kv_commit, nullptr);
+                if (gpu_timing) {
+                    HIP(hipEventRecord(ev_cm1.handle, stream_.handle));
+                    pending_cm_ev = true;
+                }
             }
-            if (adaptive_block)
+            if (adaptive_block && !cost_policy && !from_lookup)
                 policy.observe(accepted);
+            if (cost_policy) {
+                HIP(hipStreamSynchronize(stream_.handle));
+                costs.observe(verify_pos, choice, elapsed_ms(c0) / emitted);
+            }
 
             auto c1 = std::chrono::steady_clock::now();
             double cycle_ms = std::chrono::duration<double, std::milli>(c1 - c0).count();
@@ -2164,6 +2249,9 @@ public:
             peak_vram_bytes_ = std::max(peak_vram_bytes_, total_vram - free_vram);
         }
         if (stats) {
+            stats->lookup_hits = lookup_hits;
+            stats->lookup_accepted = lookup_accepted;
+            stats->lookup_ms = lookup_ms;
             stats->block_size = adaptive_block ? 0 : draft_block;
             stats->bypass_steps = total_bypass_steps;
             stats->block_transitions = adaptive_block ? policy.transitions : 0;
@@ -2221,8 +2309,8 @@ public:
                     step_times_ms[std::min(step_times_ms.size() - 1,
                                            (step_times_ms.size() * 95) / 100)];
             }
-            run_stats->graph_captures = drafter.graph_captures() - dcap0;
-            run_stats->graph_replays = drafter.graph_replays() - drep0;
+            run_stats->graph_captures = (drafter ? drafter->graph_captures() : graph_captures_) - dcap0;
+            run_stats->graph_replays = (drafter ? drafter->graph_replays() : graph_replays_) - drep0;
             run_stats->launches_per_decode_step = (run_stats->graph_replays > 0) ? 1 : 0;
             run_stats->peak_vram_bytes = peak_vram_bytes_;
             run_stats->total_vram_bytes = total_vram;

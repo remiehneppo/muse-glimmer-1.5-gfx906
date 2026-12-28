@@ -71,6 +71,24 @@ class PrefixState {
         logits = false;
     }
 
+    // Only for live, continuous target KV. The ring has window + chunk
+    // slots (or the entire capacity), so the preceding SWA window survives
+    // the last chunk. Never chain rewinds without forwarding the new suffix.
+    // A cold prefill must have used exactly the same full chunks up to keep.
+    bool rewind_last_chunk(const PrefixKey &requested, std::span<const int> prompt) {
+        if (key != requested || position() <= plan.chunk)
+            return false;
+        int full = (position() - 1) / plan.chunk;
+        int keep = full * plan.chunk;
+        if (prompt.size() <= size_t(keep) ||
+            !std::all_of(chunks.begin(), chunks.begin() + full,
+                         [&](int n) { return n == plan.chunk; }) ||
+            !std::equal(history.begin(), history.begin() + keep, prompt.begin()))
+            return false;
+        rollback(size_t(keep));
+        return true;
+    }
+
     // Return the number of reusable tokens. Only a complete prefix can be
     // extended: a shorter common prefix may have already fallen out of SWA.
     int prepare(const PrefixKey &requested, std::span<const int> prompt, int reserve = 0) {

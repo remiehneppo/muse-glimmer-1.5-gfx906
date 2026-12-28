@@ -201,7 +201,7 @@ int main() {
 
         // Compare all split states before reduction, including short tails.
         for (int pos : {4096, 8191, 8192, 65535, 65536, kSampleTokens - 1,
-                        kSampleTokens, max_context - 2, max_context - 1}) {
+                        kSampleTokens, 262143, 262144, max_context - 2, max_context - 1}) {
             int sp = adaptive_splits(pos, true).global;
             size_t count = size_t(kNumQHeads) * sp;
             auto partials = [&](auto kernel, int heads) {

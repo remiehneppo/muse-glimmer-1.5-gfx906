@@ -46,6 +46,8 @@ Phụ thuộc: P4-05
 
 Bằng chứng: 28/12/2026 · [Benchmark & rocprofv3 FA2 final](../results/p9-06-fa2-prefill-mi50.json) · [Dist](../results/p9-06-fa2-dist-mi50.json) · [Needle 8K/32K](../results/p9-06-fa2-needle-mi50.json) · [Needle 128K](../results/p9-06-fa2-needle-128k-mi50.json). Tiến trình microbench `fa2_q4_32k_m512_s16`: fixed `76,85 ms` → v1 `50,15 ms` → v2 (`t2_k16` spill `20 B`) `39,70 ms` → v3 (`t2_k16`, `v_exp_f32` + DPP, zero spill) `34,50 ms` → `t2_k32` `33,36 ms` → `t4_k32` `31,27 ms` → **`t4_k64` `30,83 ms` (`2,49×`)**; `swa_4k_m512_s1`: fixed `5,50 ms` → **`t4_k64` `2,49 ms` (`2,21×`)**. Probe 52 layer `c512_p32768`: fixed `2.011,91 ms` → v1 `1.613,47 ms` → **`1.343,09 ms` (`1,50×`)**; `c512_p131072`: fixed `4.742,09 ms` → v1 `3.401,37 ms` → **`2.417,10 ms` (`1,96×`)**. Trace `rocprofv3` `pos=32256, chunk=512`: Global ×13 **`356,34 ms`** (fixed `975,06 ms`, v1 `605,28 ms`, `VALUBusy=81,76%`, `MemUnitBusy=9,93%`, `SQ_INSTS_VALU` `3,43B → 2,07B`, `SQ_INSTS_VMEM_RD` `100,4M → 13,0M`), SWA ×39 **`95,14 ms`** (fixed `224,92 ms`, v1 `127,07 ms`, `LDSBankConflict=0,00`, `VALUBusy=63,85%`), tổng GPU **`1.357,07 ms`** (nhanh hơn `llama.cpp` `1.735,42 ms` **`1,28×`**; `gemm_prefill` ×208 nay chiếm `61,7%` = `837,16 ms`). (Bằng chứng lịch sử `TileQ=2` FP32: [p9-03-mi50.md](../results/p9-03-mi50.md).)
 
+[Bổ sung 28/12 · một coding agent](../results/mi50-single-agent.md). FA2 Q4 mở tám cặp khóa trên tile đầy đủ. Wave Q4 hai head tách nibble bằng bốn vị trí byte. Vẫn giới hạn ở adaptive, giữ nguyên mục tiêu P9-02 và P9-06.
+
 ## P9-04
 
 **Kiểm định sai số phân phối, recall và tốc độ 8K-1M**
@@ -65,6 +67,7 @@ Bằng chứng: 27/12/2026 · **Phán quyết: `established`**. Đã sửa phư�
 Phụ thuộc: P4-05
 
 - [x] Thu trace và bộ đếm riêng cho prefill và decode cố định ở 2K, 32K, 128K.
+- [x] Đối chiếu [hai lịch fixed và adaptive trên 52 layer](../results/mi50-layers-ab.md) ở 2K, 32K, 128K và đo decode không profiler.
 - [x] Lưu [CSV 3.384 dòng](../results/mi50-layers.csv) và [hướng dẫn tái lập](../MI50_LAYER_TRACE.md) kèm truy vấn theo layer.
 - [x] [Đối chiếu llama.cpp ở 32K](../results/mi50-layers.md) và phân biệt prompt nạp đủ với KV trung tính.
 

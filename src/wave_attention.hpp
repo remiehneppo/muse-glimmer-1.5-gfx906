@@ -65,7 +65,7 @@ struct WaveHalf {
     }
 };
 
-struct WaveQ4 {
+template <bool Packed> struct WaveQ4 {
     uint32_t codes[2];
     __half2 meta;
 
@@ -76,7 +76,21 @@ struct WaveQ4 {
                          sizeof(meta));
     }
 
-    __device__ float code(int i) const { return float((codes[i / 8] >> (4 * (i % 8))) & 15u); }
+    __device__ float code(int i) const {
+        if constexpr (!Packed)
+            return float((codes[i / 8] >> (4 * (i % 8))) & 15u);
+        // Unpack four nibbles at once into byte lanes. gfx906 converts any byte
+        // directly to FP32, so all four conversions share one masked word.
+        uint32_t bytes = (codes[i / 8] >> ((i & 1) * 4)) & 0x0f0f0f0fu;
+        float x;
+        switch ((i / 2) & 3) {
+        case 0: asm("v_cvt_f32_ubyte0 %0, %1" : "=v"(x) : "v"(bytes)); break;
+        case 1: asm("v_cvt_f32_ubyte1 %0, %1" : "=v"(x) : "v"(bytes)); break;
+        case 2: asm("v_cvt_f32_ubyte2 %0, %1" : "=v"(x) : "v"(bytes)); break;
+        default: asm("v_cvt_f32_ubyte3 %0, %1" : "=v"(x) : "v"(bytes)); break;
+        }
+        return x;
+    }
 
     __device__ float dot(const float *q, float q_sum) const {
         float s = 0;
@@ -119,7 +133,7 @@ __global__ __launch_bounds__(64, 2) void wave_attention(
     const int32_t *device_pos, int slots, bool local, int splits) {
     constexpr float log2e = 1.44269504089f, ln2 = 0.69314718056f;
     constexpr bool q4 = std::is_same_v<KV, KvQ4Group>;
-    using Vector = std::conditional_t<q4, WaveQ4, WaveHalf>;
+    using Vector = std::conditional_t<q4, WaveQ4<Heads == 2>, WaveHalf>;
     constexpr int lanes = q4 ? 8 : 16, width = kHeadDim / lanes, stride = 64 / lanes;
     static_assert(Heads == 1 || Heads == 2 || (!q4 && Heads == 4));
     static_assert((kNumQHeads / kNumKVHeads) % Heads == 0);
@@ -279,7 +293,7 @@ __global__ __launch_bounds__(64, 2) void wave_attention_verify(
     int slots, bool local, int splits) {
     constexpr float log2e = 1.44269504089f, ln2 = 0.69314718056f;
     constexpr bool q4 = std::is_same_v<KV, KvQ4Group>;
-    using Vector = std::conditional_t<q4, WaveQ4, WaveHalf>;
+    using Vector = std::conditional_t<q4, WaveQ4<Heads == 2>, WaveHalf>;
     constexpr int lanes = q4 ? 8 : 16, width = kHeadDim / lanes, stride = 64 / lanes;
     static_assert(Heads == 1 || Heads == 2);
     static_assert((kNumQHeads / kNumKVHeads) % Heads == 0);

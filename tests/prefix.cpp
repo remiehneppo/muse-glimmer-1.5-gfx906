@@ -94,4 +94,33 @@ int main() {
     assert(session.prepare(base, history) == 5000);
     history.back() = 0;
     assert(session.prepare(base, history) == 0);
+
+    // Full chunks before the edited tail must match a cold prefill schedule.
+    PrefixState ring(Plan(8192, 128));
+    auto seed_ring = [&](int n) {
+        ring.reset();
+        ring.prepare(base, history);
+        for (int i = 0; i < n; i += 128)
+            ring.forward(std::span(history).subspan(i, std::min(128, n - i)), write);
+    };
+    seed_ring(4224);
+    auto edit = history;
+    edit[4096] = 17;
+    assert(!ring.rewind_last_chunk(enabled, edit));
+    assert(!ring.rewind_last_chunk(base, std::span(edit).first(4096)));
+    edit[4095] = 17;
+    assert(!ring.rewind_last_chunk(base, edit));
+    assert(ring.position() == 4224 && ring.has_logits());
+    edit[4095] = history[4095];
+    assert(ring.rewind_last_chunk(base, edit));
+    assert(ring.position() == 4096 && !ring.has_logits());
+    assert(ring.prepare(base, edit) == 4096);
+    ring.forward(std::span(edit).subspan(4096, 1), write);
+    assert(ring.rewind_last_chunk(base, history));
+    assert(ring.position() == 4096);
+    seed_ring(4225);
+    assert(!ring.rewind_last_chunk(base, edit));
+    seed_ring(4095);
+    ring.forward(std::span(history).subspan(4095, 2), write);
+    assert(!ring.rewind_last_chunk(base, edit));
 }

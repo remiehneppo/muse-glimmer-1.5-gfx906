@@ -1,6 +1,6 @@
 # Tiến độ triển khai
 
-Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối để tới thẳng việc có thể làm. Các ô trong file giai đoạn là nguồn tiến độ. Bảng đếm số bước đã kiểm, không ước lượng phần trăm công sức. `P5`–`P7` là phần mở rộng tùy chọn đã kiểm; `P8`–`P13` là 6 trụ cột tối ưu phần cứng MI50 ([lộ trình chi tiết](../MI50_OPTIMIZATION_ROADMAP.md)).
+Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối để tới thẳng việc có thể làm. Các ô trong file giai đoạn là nguồn tiến độ. Bảng đếm số bước đã kiểm, không ước lượng phần trăm công sức. `P5`–`P7` là phần mở rộng tùy chọn đã kiểm; `P8`–`P14` là 7 trụ cột tối ưu phần cứng MI50 ([lộ trình chi tiết](../MI50_OPTIMIZATION_ROADMAP.md)).
 
 <!-- progress -->
 
@@ -13,20 +13,21 @@ Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối đ
 | [P2c · Small-M và prefill](P2c-gemm.md) | 5/5 | 15/15 | — |
 | [P3a · Graph target và attention](P3a-graph.md) | 9/9 | 27/27 | — |
 | [P3b · Sinh token và đối chứng](P3b-generation.md) | 5/5 | 15/15 | — |
-| [P3c · Phiên và điều phối](P3c-runtime.md) | 4/4 | 12/12 | — |
+| [P3c · Phiên và điều phối](P3c-runtime.md) | 4/4 | 13/13 | — |
 | [P4 · KV global và context dài](P4-kv-cache.md) | 5/5 | 15/15 | — |
 | [P5 · DFlash-2 tùy chọn](P5-dflash.md) | 8/8 | 24/24 | — |
 | [P6 · Persistent kernel có điều kiện](P6-persistent.md) | 1/2 | 3/6 | — |
 | [P7 · LoRA tùy chọn cho target](P7-adapters.md) | 5/5 | 15/15 | — |
 | [P8 · Tối ưu trần decode M=1 và LoRA đa-CU](P8-decode-and-lora.md) | 0/4 | 4/12 | [P8-01](P8-decode-and-lora.md#p8-01), [P8-02](P8-decode-and-lora.md#p8-02), [P8-04](P8-decode-and-lora.md#p8-04) |
-| [P9 · Attention ngữ cảnh dài fdot2 và TileQ](P9-long-context-attention.md) | 3/8 | 11/24 | [P9-01](P9-long-context-attention.md#p9-01), [P9-06](P9-long-context-attention.md#p9-06), [P9-07](P9-long-context-attention.md#p9-07), [P9-08](P9-long-context-attention.md#p9-08) |
+| [P9 · Attention ngữ cảnh dài fdot2 và TileQ](P9-long-context-attention.md) | 3/8 | 12/25 | [P9-01](P9-long-context-attention.md#p9-01), [P9-06](P9-long-context-attention.md#p9-06), [P9-07](P9-long-context-attention.md#p9-07), [P9-08](P9-long-context-attention.md#p9-08) |
 | [P10 · Đại tu DFlash-2 v2 và tích hợp serve](P10-dflash-v2.md) | 7/7 | 22/22 | — |
 | [P11 · Cache KV tầng VRAM và batched decode](P11-vram-cache-and-batching.md) | 3/5 | 10/16 | [P11-04](P11-vram-cache-and-batching.md#p11-04) |
 | [P12 · Occupancy GEMM và container v2](P12-gemm-occupancy-and-container-v2.md) | 2/4 | 6/12 | [P12-02](P12-gemm-occupancy-and-container-v2.md#p12-02) |
 | [P13 · Quản lý điện năng 178W và xung nhịp MI50](P13-mi50-power-and-clocks.md) | 1/3 | 3/9 | [P13-02](P13-mi50-power-and-clocks.md#p13-02) |
-| **Target P0–P4** | **55/55** | **165/165** | |
+| [P14 · Tối ưu một coding agent trên MI50](P14-single-agent-optimization.md) | 0/8 | 5/24 | [P14-01](P14-single-agent-optimization.md#p14-01) |
+| **Target P0–P4** | **55/55** | **166/166** | |
 | **Tùy chọn P5–P7** | **14/15** | **42/45** | |
-| **Tối ưu MI50 P8–P13** | **16/31** | **56/95** | |
+| **Tối ưu MI50 P8–P14** | **16/39** | **62/120** | |
 
 - [P6-02](P6-persistent.md#p6-02) · Dừng theo kết quả P6-01 (chi phí điều phối < 9% / ~2,8 ms; ưu tiên P5 DFlash-2).
 

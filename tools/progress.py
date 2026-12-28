@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1] / "docs"
 MARKER = "<!-- progress -->"
 OPTIONAL = {"P5", "P6", "P7"}
-OPTIMIZATION = {"P8", "P9", "P10", "P11", "P12", "P13"}
+OPTIMIZATION = {"P8", "P9", "P10", "P11", "P12", "P13", "P14"}
 
 
 @dataclass
@@ -100,7 +100,7 @@ def dashboard(phases, known):
         rows.append(f"| [{phase} · {title}]({path.name}) | {done} | {steps} | {', '.join(ready) or '—'} |")
     summary_groups = [("target", "Target P0–P4"), ("optional", "Tùy chọn P5–P7")]
     if groups["opt"]:
-        summary_groups.append(("opt", "Tối ưu MI50 P8–P13"))
+        summary_groups.append(("opt", "Tối ưu MI50 P8–P14"))
     for key, label in summary_groups:
         done, steps = totals(groups[key])
         rows.append(f"| **{label}** | **{done}** | **{steps}** | |")

@@ -1278,7 +1278,16 @@ class EngineConfig:
     adapter_strength: float | None = None
     assistant: Path | None = None
     draft_block: str = "adaptive"
+    prompt_lookup: bool = False
+    draft_policy: str | None = None
+    agent_checkpoints: bool = False
     cancel_timeout_s: float = 10.0
+
+    def __post_init__(self):
+        if self.agent_checkpoints:
+            self.chunk = self.kv_cache_checkpoint_tokens = 512
+            if not self.kv_cache_vram_mib and not self.kv_cache_ram_mib:
+                self.kv_cache_vram_mib = 512
 
     def build_command(self) -> list[str]:
         cmd = [
@@ -1323,6 +1332,13 @@ class EngineConfig:
             cmd.extend(["--adapter-strength", str(self.adapter_strength)])
         if self.assistant is not None:
             cmd.extend(["--assistant", str(self.assistant)])
+        if self.prompt_lookup:
+            cmd.append("--prompt-lookup")
+        if self.agent_checkpoints:
+            cmd.append("--agent-checkpoints")
+        if self.draft_policy:
+            cmd.extend(["--draft-policy", self.draft_policy])
+        if self.assistant is not None or self.prompt_lookup:
             cmd.extend(["--draft-block", str(self.draft_block)])
         return cmd
 
@@ -1354,6 +1370,7 @@ class MetricsSnapshot:
     last_evictions: int = 0
     last_save_ms: float = 0.0
     last_restore_ms: float = 0.0
+    last_speculation: dict = dataclasses.field(default_factory=dict)
     last_dflash_active: bool = False
     last_dflash_cycles: int = 0
     last_dflash_accept_rate: float = 0.0
@@ -1543,6 +1560,12 @@ class MuseServeBackend:
         if "restore_ms" in stats:
             m.last_restore_ms = float(stats["restore_ms"])
         dflash_active = bool(stats.get("dflash", False))
+        m.last_speculation = {
+            name: stats[name] for name in (
+                "lookup_hits", "lookup_accepted", "lookup_ms", "verify_ms", "draft_source",
+                "recomputed_tokens", "checkpoint_restore_ms", "ms_per_emitted_token",
+            ) if name in stats
+        }
         m.last_dflash_active = dflash_active
         if dflash_active:
             m.last_dflash_cycles = int(stats.get("dflash_cycles", 0))
@@ -2051,7 +2074,11 @@ class MuseServeBackend:
                 "chunk": self.config.chunk,
                 "adaptive_split_k": self.config.adaptive_split_k,
                 "assistant": bool(self.config.assistant is not None),
-                "draft_block": self.config.draft_block if self.config.assistant else None,
+                "prompt_lookup": self.config.prompt_lookup,
+                "draft_policy": self.config.draft_policy,
+                "agent_checkpoints": self.config.agent_checkpoints,
+                "draft_block": self.config.draft_block
+                if self.config.assistant or self.config.prompt_lookup else None,
                 "adapter": self.config.adapter,
                 "restarts": self.metrics.subprocess_restarts_total,
             },
@@ -2092,6 +2119,7 @@ class MuseServeBackend:
             "evictions": m.last_evictions,
             "save_ms": m.last_save_ms,
             "restore_ms": m.last_restore_ms,
+            **m.last_speculation,
             "dflash_active": 1 if m.last_dflash_active else 0,
             "dflash_cycles": m.last_dflash_cycles,
             "dflash_accept_rate": m.last_dflash_accept_rate,
@@ -2140,6 +2168,8 @@ class MuseServeBackend:
             f"muse_kv_cache_ram_mib {d['kv_cache_ram_mib']}",
             f"muse_kv_cache_vram_mib {d['kv_cache_vram_mib']}",
             f"muse_kv_cache_max_sessions {d['kv_cache_max_sessions']}",
+            *(f"muse_{k} {v}" for k, v in self.metrics.last_speculation.items()
+              if isinstance(v, (int, float))),
             f"muse_dflash_active {d['dflash_active']}",
             f"muse_dflash_cycles {d['dflash_cycles']}",
             f"muse_dflash_accept_rate {d['dflash_accept_rate']}",
@@ -3498,6 +3528,9 @@ def make_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--adaptive-split-k", action="store_true")
     parser.add_argument("--adapter", default=None)
     parser.add_argument("--adapter-strength", type=float, default=None)
+    parser.add_argument("--prompt-lookup", action="store_true")
+    parser.add_argument("--draft-policy", choices=["cost"])
+    parser.add_argument("--agent-checkpoints", action="store_true")
     parser.add_argument("--assistant", type=Path, default=None)
     parser.add_argument(
         "--draft-block",
@@ -3568,6 +3601,9 @@ def main(argv: list[str] | None = None) -> None:
         adapter_strength=args.adapter_strength,
         assistant=args.assistant,
         draft_block=args.draft_block,
+        prompt_lookup=args.prompt_lookup,
+        draft_policy=args.draft_policy,
+        agent_checkpoints=args.agent_checkpoints,
         cancel_timeout_s=args.cancel_timeout,
     )
     app = create_app(

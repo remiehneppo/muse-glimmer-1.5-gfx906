@@ -205,9 +205,20 @@ void print_bench_json(std::ostream &os, const std::string &mode_str, int capacit
     os << "]}\n";
 }
 
+std::string speculation_json(const DFlashStats &st) {
+    std::ostringstream os;
+    os << ",\"lookup_hits\":" << st.lookup_hits
+       << ",\"lookup_accepted\":" << st.lookup_accepted
+       << ",\"lookup_ms\":" << st.lookup_ms
+       << ",\"verify_ms\":" << st.target_verify_ms
+       << ",\"draft_source\":\"" << st.source() << "\""
+       << ",\"ms_per_emitted_token\":" << st.decode_ms / std::max(1, st.generated_tokens - 1);
+    return os.str();
+}
+
 void print_dflash_stats_json(std::ostream &os, const DFlashStats &st, std::optional<bool> greedy_exact) {
     os << std::fixed << std::setprecision(2)
-       << "{\"block_size\":" << st.block_size
+       << "{\"block_size\":" << st.block_size << speculation_json(st)
        << ",\"prompt_tokens\":" << st.prompt_tokens
        << ",\"generated_tokens\":" << st.generated_tokens
        << ",\"cycles\":" << st.cycles
@@ -252,6 +263,7 @@ int main(int argc, char **argv) {
         bool direct_io = false;
         int draft_block = 16;
         bool draft_adaptive = false;
+        bool prompt_lookup = false, cost_policy = false, agent_checkpoints = false;
         bool draft_block_set = false;
         int max_tokens = 32;
         int capacity = 8192;
@@ -314,7 +326,15 @@ int main(int argc, char **argv) {
                 lz4 = codec == "lz4";
             } else if (arg == "--model")
                 model_path = need("--model");
-            else if (arg == "--assistant")
+            else if (arg == "--prompt-lookup")
+                prompt_lookup = true;
+            else if (arg == "--agent-checkpoints")
+                agent_checkpoints = true;
+            else if (arg == "--draft-policy") {
+                if (need("--draft-policy") != std::string("cost"))
+                    throw std::invalid_argument("expected --draft-policy cost");
+                cost_policy = true;
+            } else if (arg == "--assistant")
                 assistant_path = need("--assistant");
             else if (arg == "--adapter")
                 adapter_name = need("--adapter");
@@ -445,6 +465,18 @@ int main(int argc, char **argv) {
             return 0;
         }
 
+        if (agent_checkpoints) {
+            if (!serve || capacity < 512)
+                throw std::invalid_argument("--agent-checkpoints requires --serve and capacity >= 512");
+            chunk = 512;
+            checkpoint_tokens = 512;
+            if (!vram_mib && !ram_mib)
+                vram_mib = 512;
+        }
+        if (cost_policy && !prompt_lookup && assistant_path.empty())
+            throw std::invalid_argument("cost policy requires a draft source");
+        if ((prompt_lookup || cost_policy) && !adapter_name.empty())
+            throw std::invalid_argument("speculation unavailable with adapters");
         if (ram_mib < 0 || vram_mib < 0 || max_sessions < 1 || block_tokens < 1 ||
             block_tokens > window || checkpoint_tokens < 1 || min_tokens < 1)
             throw std::invalid_argument("invalid KV cache settings");
@@ -464,6 +496,12 @@ int main(int argc, char **argv) {
         KvMode kv_mode = parse_kv_mode(kv_mode_str);
         std::vector<int> ids = ids_str.empty() ? std::vector<int>{200000} : parse_ids(ids_str);
         SamplerConfig sampler{temp, top_k, top_p, seed};
+        const SpeculationOptions speculation{
+            .adaptive_block = serve && !draft_block_set ? true : draft_adaptive,
+            .record_gpu_events = !serve || prompt_lookup || cost_policy,
+            .lookup = prompt_lookup,
+            .cost_policy = cost_policy,
+        };
 
         if (serve)
             std::signal(SIGUSR1, [](int) { cancelled = 1; });
@@ -1275,6 +1313,11 @@ int main(int argc, char **argv) {
                     bool compatible = ws == active_ws && session == active_session &&
                                       extends(req_ids, current.ids()) &&
                                       (req_ids.size() != current.ids().size() || current.has_logits());
+                    // A single local agent can revise the final prompt chunk in place.
+                    // Restored snapshots and speculative KV have different lifetimes.
+                    if (!compatible && !reset && !cache_enabled && !drafter &&
+                        ws == active_ws && session == active_session)
+                        compatible = engine.rewind_target_tail(req_ids);
                     if (compatible && cache_enabled && current.position() < int(req_ids.size()))
                         compatible = cache.matched(ws, key, req_ids) <= current.position();
                     if (!compatible || reset) {
@@ -1326,10 +1369,12 @@ int main(int argc, char **argv) {
                     RunStats st{};
                     DFlashStats df_st{};
                     std::vector<int> out_ids;
-                    if (use_dflash) {
-                        out_ids = engine.generate_tokens_dflash(
-                            *drafter, req_ids, req_max, serve_draft_block, req_sampler, &df_st,
-                            nullptr, serve_draft_adaptive, &st, checkpoint_cb, emit_cb, false);
+                    const bool speculate = use_dflash ||
+                        (prompt_lookup && !drafter && req_greedy && chunk >= needed_chunk);
+                    if (speculate) {
+                        out_ids = engine.generate_speculative(
+                            drafter.get(), req_ids, req_max, serve_draft_block, req_sampler,
+                            speculation, &df_st, &st, checkpoint_cb, emit_cb);
                     } else {
                         if (drafter)
                             drafter->reset();
@@ -1349,6 +1394,14 @@ int main(int argc, char **argv) {
                               << ",\"evictions\":" << cache.evictions() << ",\"save_ms\":" << save_ms
                               << ",\"suffix_ms\":" << suffix_ms << ",\"restore_ms\":" << restore_ms
                               << ",\"cached_tokens\":" << st.prompt_tokens - st.prefill_tokens_run;
+                    if (!speculate) {
+                        df_st.decode_ms = st.decode_ms;
+                        df_st.generated_tokens = st.generated_tokens;
+                    }
+                    if (prompt_lookup || cost_policy || agent_checkpoints)
+                        extra << speculation_json(df_st)
+                              << ",\"recomputed_tokens\":" << st.prefill_tokens_run
+                              << ",\"checkpoint_restore_ms\":" << restore_ms;
                     if (use_dflash)
                         extra << ",\"dflash\":true,\"dflash_cycles\":" << df_st.cycles
                               << ",\"dflash_accept_rate\":" << df_st.accept_rate
@@ -1561,8 +1614,8 @@ int main(int argc, char **argv) {
             }
 
             DFlashStats dstats{};
-            out_ids = engine.generate_tokens_dflash(drafter, ids, max_tokens, draft_block, sampler,
-                                                    &dstats, nullptr, draft_adaptive);
+            out_ids = engine.generate_speculative(&drafter, ids, max_tokens, draft_block, sampler,
+                                                 speculation, &dstats);
             if (bench) {
                 print_dflash_stats_json(std::cout, dstats, std::nullopt);
                 std::cout << "\n";
@@ -1577,7 +1630,18 @@ int main(int argc, char **argv) {
             return 0;
         }
 
-        out_ids = engine.generate_tokens(ids, max_tokens, sampler, &stats);
+        if (prompt_lookup && (sampler.temperature <= 0 || sampler.top_k == 1)) {
+            DFlashStats spec{};
+            out_ids = engine.generate_speculative(nullptr, ids, max_tokens, draft_block, sampler,
+                                                 speculation, &spec, &stats);
+            if (bench) {
+                print_bench_json(std::cout, mode_str, capacity, chunk, stats, out_ids,
+                                 speculation_json(spec));
+                return 0;
+            }
+        } else {
+            out_ids = engine.generate_tokens(ids, max_tokens, sampler, &stats);
+        }
 
         if (bench) {
             std::string extra =

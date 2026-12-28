@@ -1,0 +1,122 @@
+--- a/wave_attention.hpp
++++ b/wave_attention.hpp
+@@ -127,7 +127,7 @@
+
+ // A Wave64 processes one partition. Adjacent heads reuse K/V within a KV head.
+ template <typename KV, int Heads = 1, bool Paired = false>
+-__global__ __launch_bounds__(64, 2) void wave_attention(
++__global__ __launch_bounds__(128, 2) void wave_attention(
+     const float *__restrict__ q, const KV *__restrict__ keys, const KV *__restrict__ values,
+     float *__restrict__ pm, float *__restrict__ pl, float *__restrict__ po, int pos,
+     const int32_t *device_pos, int slots, bool local, int splits) {
+@@ -137,7 +137,9 @@
+     constexpr int lanes = q4 ? 8 : 16, width = kHeadDim / lanes, stride = 64 / lanes;
+     static_assert(Heads == 1 || Heads == 2 || (!q4 && Heads == 4));
+     static_assert((kNumQHeads / kNumKVHeads) % Heads == 0);
+-    int head_base = blockIdx.x * Heads, seg = blockIdx.z, lane = threadIdx.x % lanes;
++    constexpr bool share = q4 && Heads == 2;
++    int tid = threadIdx.x % 64;
++    int head_base = (share ? blockIdx.x * 2 + threadIdx.x / 64 : blockIdx.x) * Heads, seg = blockIdx.z, lane = tid % lanes;
+     int kv_head = head_base / (kNumQHeads / kNumKVHeads);
+     auto ranges = key_ranges(device_pos ? *device_pos : pos, slots, local, seg, splits);
+
+@@ -170,8 +172,20 @@
+ #pragma unroll
+         for (int u = 0; u < Tile; ++u) {
+             int row = (slot + u * stride) * kNumKVHeads + kv_head;
+-            k[u].load(keys, row, lane);
+-            v[u].load(values, row, lane);
++            if constexpr (share && Tile == 2) {
++                __shared__ Vector tile[2][128];
++                if (threadIdx.x < 64)
++                    tile[u][tid].load(keys, row, lane);
++                else
++                    tile[u][tid + 64].load(values, row, lane);
++                __syncthreads();
++                k[u] = tile[u][tid];
++                v[u] = tile[u][tid + 64];
++                __syncthreads();
++            } else {
++                k[u].load(keys, row, lane);
++                v[u].load(values, row, lane);
++            }
+         }
+ #pragma unroll
+         for (int u = 0; u < Tile; ++u) {
+@@ -229,8 +243,8 @@
+         // Full tiles keep the wave active. In the tail, complete subgroups participate.
+         constexpr int tile = Paired && Heads == 2 ? 4 : 2;
+         for (; t + tile * stride <= span.length; t += tile * stride)
+-            update.template operator()<tile>(span.first + t + threadIdx.x / lanes);
+-        for (t += threadIdx.x / lanes; t < span.length; t += stride)
++            update.template operator()<tile>(span.first + t + tid / lanes);
++        for (t += tid / lanes; t < span.length; t += stride)
+             update.template operator()<1>(span.first + t);
+     }
+
+@@ -253,11 +267,11 @@
+                 acc[g][i] += __shfl_xor(acc[g][i], d);
+         }
+         int idx = (head_base + g) * splits + seg;
+-        if (threadIdx.x == 0) {
++        if (tid == 0) {
+             pm[idx] = max_all * ln2;
+             pl[idx] = sum[g];
+         }
+-        if (threadIdx.x < lanes)
++        if (tid < lanes)
+             __builtin_memcpy(po + idx * kHeadDim + lane * width, acc[g], sizeof(acc[g]));
+     }
+ }
+@@ -274,8 +288,8 @@
+     // At eight SWA splits a pair underfills the MI50. Use the FP32
+     // query pair from 16 splits on, keeping the original two-key tile.
+     if (q4 ? q4_heads_per_wave(splits) == 2 : local && splits >= 16) {
+-        hipLaunchKernelGGL(HIP_KERNEL_NAME(wave_attention<KV, 2>), dim3(kNumQHeads / 2, 1, splits),
+-                           64, 0, stream, q, k, v, pm, pl, po, pos, device_pos, slots, local, splits);
++        hipLaunchKernelGGL(HIP_KERNEL_NAME(wave_attention<KV, 2>), dim3(kNumQHeads / (q4 ? 4 : 2), 1, splits),
++                           q4 ? 128 : 64, 0, stream, q, k, v, pm, pl, po, pos, device_pos, slots, local, splits);
+         return;
+     }
+     hipLaunchKernelGGL(wave_attention<KV>, dim3(kNumQHeads, 1, splits), 64, 0, stream, q, k, v, pm, pl,
+--- a/kv_q4.hip.cpp
++++ b/kv_q4.hip.cpp
+@@ -206,7 +206,7 @@
+             size_t count = size_t(kNumQHeads) * sp;
+             auto partials = [&](auto kernel, int heads) {
+                 std::vector<float> result(count * (2 + kHeadDim));
+-                hipLaunchKernelGGL(kernel, dim3(kNumQHeads / heads, 1, sp), 64, 0, stream.handle,
++                hipLaunchKernelGGL(kernel, dim3(kNumQHeads / heads, 1, sp), heads == 4 ? 128 : 64, 0, stream.handle,
+                                    d_bq.as<float>(), d_bk.as<KvQ4Group>(), d_bv.as<KvQ4Group>(),
+                                    d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(), pos, nullptr,
+                                    max_context, false, sp);
+@@ -222,7 +222,7 @@
+                 return result;
+             };
+             auto one = partials(wave_attention<KvQ4Group>, 1);
+-            auto pair = partials(wave_attention<KvQ4Group, 2>, 2);
++            auto pair = partials(wave_attention<KvQ4Group, 2>, 4);
+             if (std::memcmp(one.data(), pair.data(), one.size() * sizeof(float)))
+                 throw std::runtime_error("paired Q4 attention differs at pos " + std::to_string(pos));
+         }
+@@ -372,18 +372,8 @@
+                       << ",\"p95_us\":" << st.p95 << ",\"gb_s\":" << gbps << "}\n";
+         };
+
+-        for (int ctx : {2048, 8192, 65536, 65537, 131072, max_context}) {
+-            run_bench(q4_heads_per_wave(adaptive_splits(ctx - 1, true).global), ctx, Mode::Wave);
+-            if (ctx != 65537)
+-                for (int hpb : {1, 2, 4, 8})
+-                    run_bench(hpb, ctx, Mode::Legacy);
+-            if (ctx >= 8192) {
+-                run_bench(8, ctx, Mode::Half);
+-                run_bench(16, ctx, Mode::Half);
+-            }
+-            if (ctx >= 65536)
+-                run_bench(16, ctx, Mode::Int8);
+-        }
++        for (int ctx : {32768, 65536, 131072, 262144, max_context})
++            run_bench(4, ctx, Mode::Wave);
+         return 0;
+     } catch (const std::exception &e) {
+         std::cerr << "muse-kv-q4 error: " << e.what() << '\n';

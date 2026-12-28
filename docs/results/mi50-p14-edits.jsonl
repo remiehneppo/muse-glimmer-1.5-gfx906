@@ -1,0 +1,8 @@
+{"job": "edit-4096", "budget": 0, "cached": 0, "ttft_ms": 72955.53, "saved_pct": -0.8}
+{"job": "edit-4096", "budget": 512, "cached": 28672, "ttft_ms": 10559.87, "saved_pct": 85.41}
+{"job": "edit-4096", "budget": 1024, "cached": 28672, "ttft_ms": 10597.49, "saved_pct": 85.36}
+{"job": "edit-4096", "budget": 2048, "cached": 28672, "ttft_ms": 10577.52, "saved_pct": 85.39}
+{"job": "edit-512", "budget": 0, "cached": 0, "ttft_ms": 73739.88, "saved_pct": -0.15}
+{"job": "edit-512", "budget": 512, "cached": 32256, "ttft_ms": 1348.92, "saved_pct": 98.17}
+{"job": "edit-512", "budget": 1024, "cached": 32256, "ttft_ms": 1349.73, "saved_pct": 98.17}
+{"job": "edit-512", "budget": 2048, "cached": 32256, "ttft_ms": 1348.58, "saved_pct": 98.17}

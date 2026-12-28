@@ -252,6 +252,57 @@ __global__ void attention_fp16_devpos(const float *q, const __half *k_cache, con
 // Combine split-K partial softmax states (m, l, o) across `splits` segments and apply sigmoid(gate).
 // Grid: (32, M), Block: one lane per output component.
 // Each wave computes the same maximum and denominator independently.
+// Keep long decode separate: a shared runtime branch penalizes SWA, and
+// a shared templated body regressed long reductions on gfx906.
+// The caller guarantees a whole number of Wave64 tiles.
+__global__ __launch_bounds__(kHeadDim, 1) void attention_splitk_reduce_long(const float *partial_m,
+                                                                       const float *partial_l,
+                                                                       const float *partial_o,
+                                                                       const float *qkvg_for_gate,
+                                                                       float *out, int m, int splits) {
+    int head = blockIdx.x;
+    int tok = blockIdx.y;
+    int j = threadIdx.x;
+    if (tok >= m || head >= kNumQHeads || j >= kHeadDim)
+        return;
+
+    size_t base = (size_t(tok) * kNumQHeads + head) * splits;
+    // Empty partitions store (-inf, 0, 0). Every query sees at least
+    // its own key, so the block maximum is finite and their weight is zero.
+    // Avoid a branch per partition so the compiler can overlap loads.
+    float global_m = -INFINITY;
+    for (int s = j % 64; s < splits; s += 64)
+        global_m = fmaxf(global_m, partial_m[base + s]);
+#pragma unroll
+    for (int d = 32; d; d >>= 1)
+        global_m = fmaxf(global_m, __shfl_xor(global_m, d, 64));
+
+    float total_l = 0.0f;
+    float acc = 0.0f;
+    // A full wave computes 64 softmax factors once. Broadcast each pair
+    // in partition order to preserve the serial FP32 sums for every column.
+    for (int first = 0; first < splits; first += 64) {
+        const size_t idx = base + first + j % 64;
+        float weight = expf(partial_m[idx] - global_m);
+        float norm = partial_l[idx] * weight;
+#pragma unroll
+        for (int lane = 0; lane < 64; ++lane) {
+            float w = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(weight), lane));
+            total_l += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(norm), lane));
+            acc += partial_o[(base + first + lane) * kHeadDim + j] * w;
+        }
+    }
+
+    float inv_l = (total_l > 0.0f) ? (1.0f / total_l) : 0.0f;
+    float value = acc * inv_l;
+    if (qkvg_for_gate) {
+        const float *gate = qkvg_for_gate + size_t(tok) * kQkvgCols + 4096 + 512 + head * kHeadDim;
+        value *= 1.0f / (1.0f + expf(-gate[j]));
+    }
+    float *dst = out + (size_t(tok) * kNumQHeads + head) * kHeadDim;
+    dst[j] = value;
+}
+
 __global__ __launch_bounds__(kHeadDim, 1) void attention_splitk_reduce(const float *partial_m,
                                                                        const float *partial_l,
                                                                        const float *partial_o,

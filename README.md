@@ -28,8 +28,9 @@ Các hạng mục đã xong: hoàn thành **Target P0–P4 (55/55 ticket)** theo
 | Build, chạy test hoặc kiểm mẫu thật | [Hướng dẫn chạy](docs/BUILD.md) |
 | Xem code hiện có và thiết kế dự kiến | [Kiến trúc](docs/ARCHITECTURE.md) |
 | Chọn việc tiếp theo và ghi bằng chứng | [Bảng tiến độ](docs/tickets/README.md) |
-| Xem thứ tự triển khai và cách đo | [Kế hoạch P0–P13](docs/IMPLEMENTATION_PLAN.md) |
+| Xem thứ tự triển khai và cách đo | [Kế hoạch P0–P14](docs/IMPLEMENTATION_PLAN.md) |
 | Lộ trình tối ưu phần cứng MI50 (`P8`–`P13`) | [Tối ưu MI50 P8–P13](docs/MI50_OPTIMIZATION_ROADMAP.md) |
+| Tối ưu một coding agent, đo sửa prompt và decode 128K–256K | [P14](docs/MI50_SINGLE_AGENT_OPTIMIZATION_PLAN.md) · [Kết quả MI50](docs/results/mi50-p14.md) |
 | Quyết định kiến trúc (`ADR-0001`..`ADR-0003`) | [Chỉ mục ADR](docs/adr/README.md) |
 | Đối chiếu tốc độ & điểm nghẽn với `llama.cpp` | [Benchmark vs llama.cpp](docs/BENCHMARK_VS_LLAMACPP.md) |
 

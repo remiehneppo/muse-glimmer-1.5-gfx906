@@ -2,6 +2,8 @@
 
 Dùng hướng dẫn này khi tốc độ giảm theo độ dài prompt hoặc sau khi thay kernel. [Báo cáo gốc](results/mi50-layers.md) và [CSV](results/mi50-layers.csv) cho phép phân tích ngay mà không cần GPU. Mốc đo là `58bc374`, công cụ ở `c4fdc38`.
 
+[So sánh fixed và adaptive trên 52 layer](results/mi50-layers-ab.md) · [CSV](results/mi50-layers-ab.csv) · [Script đo hai lịch](../tools/compare-layers.sh).
+
 ## 1. Chọn đúng phép đo
 
 | Câu hỏi | Phép đo |
