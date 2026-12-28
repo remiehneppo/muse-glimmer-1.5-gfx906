@@ -952,6 +952,8 @@ class EngineConfig:
     adaptive_split_k: bool = False
     adapter: str | None = None
     adapter_strength: float | None = None
+    assistant: Path | None = None
+    draft_block: str = "adaptive"
     cancel_timeout_s: float = 10.0
 
     def build_command(self) -> list[str]:
@@ -993,6 +995,9 @@ class EngineConfig:
             cmd.extend(["--adapter", self.adapter])
         if self.adapter_strength is not None:
             cmd.extend(["--adapter-strength", str(self.adapter_strength)])
+        if self.assistant is not None:
+            cmd.extend(["--assistant", str(self.assistant)])
+            cmd.extend(["--draft-block", str(self.draft_block)])
         return cmd
 
 
@@ -2377,6 +2382,12 @@ def make_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--adaptive-split-k", action="store_true")
     parser.add_argument("--adapter", default=None)
     parser.add_argument("--adapter-strength", type=float, default=None)
+    parser.add_argument("--assistant", type=Path, default=None)
+    parser.add_argument(
+        "--draft-block",
+        choices=("adaptive", "16", "8", "4"),
+        default="adaptive",
+    )
     parser.add_argument("--cancel-timeout", type=float, default=10.0)
     parser.add_argument("--lazy-start", action="store_true")
     return parser
@@ -2432,6 +2443,8 @@ def main(argv: list[str] | None = None) -> None:
         adaptive_split_k=args.adaptive_split_k,
         adapter=args.adapter,
         adapter_strength=args.adapter_strength,
+        assistant=args.assistant,
+        draft_block=args.draft_block,
         cancel_timeout_s=args.cancel_timeout,
     )
     app = create_app(

@@ -121,7 +121,7 @@ SessionCache::State make_state(const PrefixKey &key, const std::vector<int> &ids
         off += static_cast<size_t>(s);
     }
     assert(off == ids.size());
-    return SessionCache::State{prefix, std::move(logits), rng, seed, initialized};
+    return SessionCache::State{prefix, std::move(logits), rng, seed, initialized, 0, {}, {}};
 }
 
 void test_validation_and_gating() {
@@ -502,6 +502,64 @@ void test_transfer_exception_safety() {
     assert(!cache.restore("ws", key, ids1, t).has_value());
 }
 
+void test_assistant_ring_snapshot_and_isolation() {
+    const PrefixKey key{"model", "tok", "q4", "grouped", std::nullopt};
+    auto make_assistant_state = [&](const std::vector<int> &ids, uint8_t fill, size_t kv_bytes) {
+        SessionCache::State st = make_state(key, ids, {int(ids.size())}, 7, 13);
+        st.assistant_ctx_len = int(ids.size());
+        st.assistant_revision = "rev-assistant-1";
+        st.assistant_kv.assign(kv_bytes, fill);
+        return st;
+    };
+
+    FakeTransfer t;
+    auto ids_a = make_ids(64, 0);
+    auto ids_b = make_ids(64, 100);
+    t.populate(256, 0x99u);
+
+    SessionCache probe(1 << 20, 4, 64, 1);
+    probe.save("ws", "base", key, make_state(key, ids_a, {64}, 7, 13), t);
+    const size_t base_used = probe.used();
+
+    const size_t ring_bytes = 4096;
+    SessionCache cache(1 << 20, 4, 64, 1);
+    cache.save("ws", "s1", key, make_assistant_state(ids_a, 0xABu, ring_bytes), t);
+    assert(cache.used() >= base_used + ring_bytes);
+
+    auto restored = cache.restore("ws", key, ids_a, t, "s1");
+    assert(restored.has_value());
+    assert(restored->assistant_ctx_len == 64);
+    assert(restored->assistant_revision == "rev-assistant-1");
+    assert(restored->assistant_kv.size() == ring_bytes);
+    assert(restored->assistant_kv.front() == 0xABu && restored->assistant_kv.back() == 0xABu);
+
+    // Adapter PrefixKey change must isolate the assistant ring snapshot.
+    auto adapter_key = key;
+    adapter_key.adapter = AdapterKey{"rev", "sha", "hip-fp32-v1", 1.0f};
+    assert(!cache.restore("ws", adapter_key, ids_a, t, "s1").has_value());
+
+    // Budget charging rejects oversized assistant rings without evicting existing entries.
+    const size_t one_with_ring = cache.used();
+    SessionCache tight(one_with_ring, 4, 64, 1);
+    tight.save("ws", "s1", key, make_assistant_state(ids_a, 0x11u, ring_bytes), t);
+    assert(tight.used() == one_with_ring && tight.evictions() == 0);
+    tight.save("ws", "big", key, make_assistant_state(ids_b, 0x22u, one_with_ring), t);
+    assert(tight.used() == one_with_ring && tight.evictions() == 0);
+    assert(tight.restore("ws", key, ids_a, t, "s1").has_value());
+
+    // Saving a second fitting entry evicts the LRU entry and frees its ring charge.
+    SessionCache pair_budget(one_with_ring, 4, 64, 1);
+    pair_budget.save("ws", "s1", key, make_assistant_state(ids_a, 0x33u, ring_bytes), t);
+    pair_budget.save("ws", "s2", key, make_assistant_state(ids_b, 0x44u, ring_bytes), t);
+    assert(pair_budget.evictions() == 1);
+    assert(pair_budget.used() <= one_with_ring);
+    assert(!pair_budget.restore("ws", key, ids_a, t, "s1").has_value());
+    assert(pair_budget.restore("ws", key, ids_b, t, "s2").has_value());
+
+    pair_budget.clear();
+    assert(pair_budget.used() == 0);
+}
+
 } // namespace
 
 int main() {
@@ -512,5 +570,6 @@ int main() {
     test_radix_longest_prefix_and_multiple_checkpoints();
     test_lru_budget_shared_eviction_and_clear();
     test_transfer_exception_safety();
+    test_assistant_ring_snapshot_and_isolation();
     return 0;
 }

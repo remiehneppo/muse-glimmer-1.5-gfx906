@@ -20,6 +20,9 @@ class SessionCache {
         std::vector<float> logits;
         uint64_t rng, seed;
         bool initialized;
+        int assistant_ctx_len = 0;
+        std::string assistant_revision;
+        std::vector<uint8_t> assistant_kv;
     };
 
   private:
@@ -112,7 +115,8 @@ class SessionCache {
                        key.adapter->implementation.size();
         cp.metadata = sizeof(Checkpoint) + 2048 + 4 * (strings + ws.size() + session.size()) +
                       sizeof(int) * (prefix.ids().capacity() + prefix.schedule().capacity() + 2 * n) +
-                      sizeof(float) * cp.state.logits.capacity();
+                      sizeof(float) * cp.state.logits.capacity() +
+                      cp.state.assistant_revision.size() + cp.state.assistant_kv.capacity();
         int local_start = std::max(0, n - window);
         size_t slots =
             (n - 1) / block_tokens + 1 + (n - 1) / block_tokens - local_start / block_tokens + 1;

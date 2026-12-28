@@ -3,6 +3,7 @@
 Run from the repo with python -m tools.bench_agent. No tools are executed.
 """
 
+import argparse
 import asyncio
 import json
 import math
@@ -13,16 +14,35 @@ from pathlib import Path
 from .server import EngineConfig, MetaAtemTemplate, MuseServeBackend, load_tokenizer
 
 
-async def main():
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--assistant", type=Path, default=None)
+    parser.add_argument(
+        "--draft-block",
+        choices=("adaptive", "16", "8", "4"),
+        default="adaptive",
+    )
+    parser.add_argument("--max-tokens", type=int, default=2)
+    parser.add_argument("--sessions", default="1,4,8,16,32")
+    parser.add_argument("--capacity", type=int, default=8192)
+    return parser.parse_args(argv)
+
+
+async def main(argv: list[str] | None = None):
+    args = parse_args(argv)
+    session_counts = tuple(int(s.strip()) for s in args.sessions.split(",") if s.strip())
     target = Path(".local/target")
     tokenizer = load_tokenizer(target / "tokenizer.json")
     template = MetaAtemTemplate(target / "chat_template.jinja")
     backend = MuseServeBackend(
         EngineConfig(
+            capacity=args.capacity,
             chunk=512,
             adaptive_split_k=True,
             warmup=True,
             kv_cache_checkpoint_tokens=512,
+            assistant=args.assistant,
+            draft_block=args.draft_block,
         )
     )
     tools = [
@@ -75,7 +95,7 @@ async def main():
         first = None
         async for kind, val in backend.stream_generate(
             ids=ids,
-            max_tokens=2,
+            max_tokens=args.max_tokens,
             temp=0,
             top_p=1,
             top_k=0,
@@ -98,7 +118,7 @@ async def main():
 
     try:
         await turn(0, 0, False)
-        for count in (1, 4, 8, 16, 32):
+        for count in session_counts:
             begin = time.perf_counter()
             for i in range(count):
                 await turn(count, i, False)
@@ -121,8 +141,9 @@ async def main():
                 "suffix_ms",
                 "ttft_ms",
                 "wall_ttft_ms",
+                "decode_tok_s",
             ):
-                values = sorted(r[key] for r in rows)
+                values = sorted(float(r.get(key, 0.0)) for r in rows)
                 summary[key] = {
                     "p50": statistics.median(values),
                     "p95": values[math.ceil(0.95 * len(values)) - 1],

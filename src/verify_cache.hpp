@@ -15,7 +15,7 @@ inline void verify_cache(MuseEngine &engine, const std::vector<int> &ids, bool l
         // This exercises the same physical strides, attention and absolute positions.
         auto &ws = engine.workspace();
         Plan plan(ws.capacity, ws.chunk);
-        SessionCache::State seed{PrefixState(plan), {}, 0, 0, false};
+        SessionCache::State seed{PrefixState(plan), {}, 0, 0, false, 0, {}, {}};
         seed.prefix.prepare(engine.prefix_key(), ids);
         int start = std::max(0, n - ws.chunk);
         for (int pos = 0; pos < start; pos += ws.chunk) {

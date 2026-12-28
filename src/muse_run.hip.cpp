@@ -251,6 +251,7 @@ int main(int argc, char **argv) {
         bool direct_io = false;
         int draft_block = 16;
         bool draft_adaptive = false;
+        bool draft_block_set = false;
         int max_tokens = 32;
         int capacity = 8192;
         int chunk = 128;
@@ -318,6 +319,7 @@ int main(int argc, char **argv) {
                 adapter_strength = std::stof(need("--adapter-strength"));
             else if (arg == "--draft-block") {
                 std::string val = need("--draft-block");
+                draft_block_set = true;
                 if (val == "adaptive" || val == "0") {
                     draft_block = 16;
                     draft_adaptive = true;
@@ -1119,6 +1121,22 @@ int main(int argc, char **argv) {
 
             SessionCache cache(size_t(ram_mib) << 20, max_sessions, block_tokens, min_tokens, lz4);
             auto transfer = engine.transfer();
+            std::unique_ptr<DFlashDrafter> drafter;
+            if (!assistant_path.empty()) {
+                drafter = std::make_unique<DFlashDrafter>(
+                    assistant_path, engine.embed_codes(), engine.embed_meta(),
+                    engine.lm_head_codes(), engine.lm_head_meta(), engine.stream_handle(),
+                    verify_sha);
+                drafter->set_graph_enabled(!no_graph);
+                transfer.attach_assistant(drafter->kv_cache_dev(), drafter->kv_cache_bytes());
+            }
+            const bool serve_draft_adaptive = draft_block_set ? draft_adaptive : true;
+            const int serve_draft_block = draft_block_set ? draft_block : 16;
+            auto reset_all = [&] {
+                engine.reset();
+                if (drafter)
+                    drafter->reset();
+            };
             std::string line, active_ws, active_session;
             int saved = 0;
             using Clock = std::chrono::steady_clock;
@@ -1161,7 +1179,7 @@ int main(int argc, char **argv) {
                             throw std::invalid_argument("unknown clear scope");
                         if (clear == "all" ||
                             (ws == active_ws && (clear == "workspace" || session == active_session))) {
-                            engine.reset();
+                            reset_all();
                             saved = 0;
                         }
                         if (!clear.empty()) {
@@ -1197,7 +1215,8 @@ int main(int argc, char **argv) {
                         // Forward enqueues HIP work asynchronously. Attribute the wait to prefill.
                         HIP(hipStreamSynchronize(engine.stream_handle()));
                         auto start = Clock::now();
-                        cache.save(active_ws, active_session, key, engine.snapshot(), transfer);
+                        cache.save(active_ws, active_session, key,
+                                   engine.snapshot(drafter.get(), &transfer), transfer);
                         saved = n;
                         save_ms += elapsed(start);
                     };
@@ -1210,19 +1229,19 @@ int main(int argc, char **argv) {
                         compatible = cache.matched(ws, key, req_ids) <= current.position();
                     if (!compatible || reset) {
                         save();
-                        engine.reset();
+                        reset_all();
                         saved = 0;
                         if (ram_mib && !reset) {
                             auto begin = Clock::now();
                             try {
                                 auto hit = cache.restore(ws, key, req_ids, transfer, session);
                                 if (hit) {
-                                    engine.restore_snapshot(*hit);
+                                    engine.restore_snapshot(*hit, drafter.get(), &transfer);
                                     saved = engine.prefix_position();
                                 }
                             } catch (const std::exception &e) {
                                 std::cerr << "KV restore failed: " << e.what() << '\n';
-                                engine.reset();
+                                reset_all();
                             }
                             restore_ms = elapsed(begin);
                         }
@@ -1232,24 +1251,41 @@ int main(int argc, char **argv) {
                     if (seeded && (ram_mib || !request.empty()))
                         engine.reset_sampler();
                     auto setup_ms = elapsed(start);
+                    auto checkpoint_cb = [&](bool last) {
+                        if (cancelled)
+                            throw std::runtime_error("cancelled");
+                        int n = engine.prefix_position();
+                        if (last ||
+                            n / checkpoint_tokens >
+                                (n - engine.active_prefix().schedule().back()) / checkpoint_tokens)
+                            save();
+                    };
+                    auto emit_cb = [&](int token) {
+                        if (stream)
+                            std::cout << "{\"request_id\":\"" << request << "\",\"token\":" << token
+                                      << "}" << std::endl;
+                        return !cancelled;
+                    };
+                    const bool req_greedy =
+                        (req_sampler.temperature <= 0.0f || req_sampler.top_k == 1);
+                    const int needed_chunk = serve_draft_adaptive ? 16 : serve_draft_block;
+                    const bool use_dflash =
+                        drafter && !engine.lora() && req_greedy && chunk >= needed_chunk &&
+                        (engine.prefix_position() == 0 ||
+                         drafter->ctx_len() == engine.prefix_position());
                     RunStats st{};
-                    auto out_ids = engine.generate_tokens(
-                        req_ids, req_max, req_sampler, &st,
-                        [&](bool last) {
-                            if (cancelled)
-                                throw std::runtime_error("cancelled");
-                            int n = engine.prefix_position();
-                            if (last ||
-                                n / checkpoint_tokens >
-                                    (n - engine.active_prefix().schedule().back()) / checkpoint_tokens)
-                                save();
-                        },
-                        [&](int token) {
-                            if (stream)
-                                std::cout << "{\"request_id\":\"" << request << "\",\"token\":" << token
-                                          << "}" << std::endl;
-                            return !cancelled;
-                        });
+                    DFlashStats df_st{};
+                    std::vector<int> out_ids;
+                    if (use_dflash) {
+                        out_ids = engine.generate_tokens_dflash(
+                            *drafter, req_ids, req_max, serve_draft_block, req_sampler, &df_st,
+                            nullptr, serve_draft_adaptive, &st, checkpoint_cb, emit_cb, false);
+                    } else {
+                        if (drafter)
+                            drafter->reset();
+                        out_ids = engine.generate_tokens(req_ids, req_max, req_sampler, &st,
+                                                         checkpoint_cb, emit_cb);
+                    }
                     st.ttft_ms += setup_ms;
                     double suffix_ms = std::max(0., st.ttft_ms - save_ms - restore_ms);
                     std::ostringstream extra;
@@ -1259,12 +1295,19 @@ int main(int argc, char **argv) {
                               << ",\"evictions\":" << cache.evictions() << ",\"save_ms\":" << save_ms
                               << ",\"suffix_ms\":" << suffix_ms << ",\"restore_ms\":" << restore_ms
                               << ",\"cached_tokens\":" << st.prompt_tokens - st.prefill_tokens_run;
+                    if (use_dflash)
+                        extra << ",\"dflash\":true,\"dflash_cycles\":" << df_st.cycles
+                              << ",\"dflash_accept_rate\":" << df_st.accept_rate
+                              << ",\"dflash_mean_tokens_per_cycle\":"
+                              << df_st.mean_tokens_per_cycle
+                              << ",\"dflash_block_transitions\":" << df_st.block_transitions
+                              << ",\"dflash_bypass_steps\":" << df_st.bypass_steps;
                     if (startup_breakdown)
                         extra << format_startup_json(engine.startup_timing());
                     print_bench_json(std::cout, mode_str, capacity, chunk, st, out_ids, extra.str());
                     std::cout.flush();
                 } catch (const std::exception &e) {
-                    engine.reset();
+                    reset_all();
                     saved = 0;
                     std::cerr << "request failed: " << e.what() << '\n';
                     std::cout << "{\"error\":\""

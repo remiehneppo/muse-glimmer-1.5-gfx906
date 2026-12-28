@@ -231,6 +231,15 @@ public:
 
     void reset() { ctx_len_ = 0; }
     int ctx_len() const { return ctx_len_; }
+    void set_ctx_len(int n) {
+        if (n < 0)
+            throw std::invalid_argument("assistant ctx_len must be non-negative");
+        ctx_len_ = n;
+    }
+    void *kv_cache_dev() { return d_kv_cache_.ptr; }
+    const void *kv_cache_dev() const { return d_kv_cache_.ptr; }
+    size_t kv_cache_bytes() const { return kv_bytes_; }
+    std::string revision() const { return kAssistantRevision; }
     size_t vram_bytes() const { return weights_bytes_ + kv_bytes_ + scratch_bytes_; }
     const int32_t *draft_out_dev() const { return d_draft_out_; }
     int graph_captures() const { return graph_captures_; }

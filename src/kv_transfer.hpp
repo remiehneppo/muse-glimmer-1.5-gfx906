@@ -16,6 +16,11 @@ namespace muse {
 class KvTransfer {
   public:
     static constexpr size_t kMaxStagingBytes = 256ULL << 20; // 256 MiB
+    static constexpr size_t kAssistantPlanes = 5u * 2u;      // 5 layers, K + V
+    static constexpr int kAssistantWindow = 2048;
+    static constexpr size_t kAssistantTokenBytes = 1024u * sizeof(uint16_t); // 2048 B
+    static constexpr size_t kAssistantPlaneBytes = size_t(kAssistantWindow) * kAssistantTokenBytes;
+    static constexpr size_t kAssistantTotalBytes = kAssistantPlanes * kAssistantPlaneBytes; // 40 MiB
 
     KvTransfer(void *device_kv, const WorkspacePlan &ws, hipStream_t stream)
         : device_kv_(device_kv), ws_(ws), stream_(stream) {
@@ -98,6 +103,72 @@ class KvTransfer {
             std::memcpy(host_base, stage, total_bytes);
     }
 
+    void attach_assistant(void *device_kv, size_t kv_bytes) {
+        if (!device_kv || kv_bytes != kAssistantTotalBytes)
+            throw std::invalid_argument("invalid assistant KV ring buffer");
+        assistant_kv_ = device_kv;
+    }
+
+    bool has_assistant() const { return assistant_kv_ != nullptr; }
+
+    size_t assistant_bytes(int ctx_len) const {
+        if (ctx_len < 0)
+            throw std::invalid_argument("assistant ctx_len must be non-negative");
+        if (!assistant_kv_ || ctx_len == 0)
+            return 0;
+        const int kept = std::min(ctx_len, kAssistantWindow);
+        return checked_mul(kAssistantPlanes, checked_mul(size_t(kept), kAssistantTokenBytes));
+    }
+
+    // Copies the valid portion (up to kAssistantWindow tokens) of the DFlash-2 assistant
+    // SWA-2048 BF16 KV ring:
+    //   restore == false: assistant_kv_ -> host (save)
+    //   restore == true:  host -> assistant_kv_ (restore)
+    void copy_assistant(int ctx_len, void *host, bool restore) {
+        if (ctx_len < 0)
+            throw std::invalid_argument("assistant ctx_len must be non-negative");
+        if (!assistant_kv_)
+            throw std::invalid_argument("assistant KV buffer is not attached");
+        if (ctx_len == 0)
+            return;
+        if (!host)
+            throw std::invalid_argument("assistant KV host buffer is null");
+
+        const int kept = std::min(ctx_len, kAssistantWindow);
+        const size_t plane_bytes = checked_mul(size_t(kept), kAssistantTokenBytes);
+        const size_t total_bytes = checked_mul(kAssistantPlanes, plane_bytes);
+        if (total_bytes > kMaxStagingBytes)
+            throw std::invalid_argument("assistant transfer exceeds staging limit");
+
+        uint8_t *dev_base = static_cast<uint8_t *>(assistant_kv_);
+        uint8_t *host_base = static_cast<uint8_t *>(host);
+        uint8_t *stage = ensure_staging(total_bytes);
+        if (restore)
+            std::memcpy(stage, host_base, total_bytes);
+        auto submit = [&](uint8_t *gpu, uint8_t *cpu, size_t len) {
+            if (restore)
+                HIP(hipMemcpyAsync(gpu, cpu, len, hipMemcpyHostToDevice, stream_));
+            else
+                HIP(hipMemcpyAsync(cpu, gpu, len, hipMemcpyDeviceToHost, stream_));
+        };
+        try {
+            if (kept == kAssistantWindow) {
+                submit(dev_base, stage, total_bytes);
+            } else {
+                for (size_t plane = 0; plane < kAssistantPlanes; ++plane) {
+                    submit(dev_base + plane * kAssistantPlaneBytes,
+                           stage + plane * plane_bytes, plane_bytes);
+                }
+            }
+            HIP(hipStreamSynchronize(stream_));
+        } catch (...) {
+            (void)hipStreamSynchronize(stream_);
+            throw;
+        }
+        if (!restore)
+            std::memcpy(host_base, stage, total_bytes);
+    }
+
   private:
     static constexpr size_t kFp16TokenBytes =
         WorkspacePlan::kKVHeads * WorkspacePlan::kHeadDim * sizeof(uint16_t); // 512 B
@@ -153,6 +224,7 @@ class KvTransfer {
     }
 
     void *device_kv_ = nullptr;
+    void *assistant_kv_ = nullptr;
     WorkspacePlan ws_{};
     hipStream_t stream_ = nullptr;
     void *stage_ = nullptr;

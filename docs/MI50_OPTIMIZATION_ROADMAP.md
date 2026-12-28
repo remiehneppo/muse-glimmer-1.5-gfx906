@@ -128,7 +128,7 @@ Tổng hợp từ [mi50-round3-hardware.json](results/mi50-round3-hardware.json)
   2. **`P10-02` Tăng tốc Drafter W4A16**: Upload pinned double-buffer, gộp `qkv` (slice `k/v` khi commit), repack W4 tile 128 hàng đọc `uint4` coalesced, nâng `dflash_attn_bf16_kernel` lên GQA 4 head + split-K (chỉ dùng `fdot2` sau khi qua parity BF16).
   3. **`P10-03` Device-resident Draft-Verify & HIP Graph**: Nối `d_draft_out_` vào `ws_.off_ids`, capture `draft_block` theo `block_size ∈ {4, 8, 16}`.
   4. **`P10-04` `AdaptiveDraftPolicy`**: Theo dõi EMA $\hat{\alpha}_{t+1} = 0,7 \hat{\alpha}_t + 0,3 (\text{accepted} / \text{proposed})$ chọn `block ∈ {16, 8, 4}` hoặc tạm nghỉ `8` bước khi $\hat{\alpha} < 0,18$. Mục tiêu VI/EN **`>= 98%`** tốc độ standalone đo cùng phiên; code hướng tới `85–110+ tok/s`.
-  5. **`P10-05` Tích hợp `--serve` & HTTP**: Mở `--assistant` trong `--serve` và `tools/server.py`, lưu/khôi phục 40 MiB SWA ring của drafter trong `SessionCache` (chỉ bật greedy).
+  5. **`P10-05` Tích hợp `--serve` & HTTP (đã nối & xác minh)**: Mở `--assistant`/`--draft-block` (mặc định `adaptive`) trong `--serve` và `tools/server.py`, lưu/khôi phục 40 MiB SWA-2048 BF16 ring trong `SessionCache`/`KvTransfer` (cô lập LoRA & non-greedy, `all_greedy_exact_match=true`). `bench_agent --sessions 1,4 --max-tokens 64`: `43,21 → 74,93 tok/s` (`1,73×`, `elapsed -27,0%`) và `43,14 → 64,80 p50 / 74,68 p95` (`elapsed -25,6%`); `B1/B2` đạt **`123,61–124,06 tok/s` (`2,89×`)**. Xem [p10-05-serve-dflash-mi50.json](results/p10-05-serve-dflash-mi50.json).
 
 ### Trụ cột `P11`: Tier-1 HBM2 Session Cache, Coalesced DMA & Batched Decode (Tier T3/T2, `ADR-0002`)
 

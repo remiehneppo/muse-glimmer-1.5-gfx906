@@ -290,6 +290,23 @@ class ServerUnitTests(unittest.TestCase):
         self.assertIn("--kv-cache-max-sessions", cmd)
         self.assertIn("32", cmd)
         self.assertIn("--serve", cmd)
+        self.assertNotIn("--assistant", cmd)
+        self.assertIsNone(args.assistant)
+        self.assertEqual(args.draft_block, "adaptive")
+
+        args_df = server.make_arg_parser().parse_args(
+            ["--assistant", "assistant.mi50", "--draft-block", "8"]
+        )
+        self.assertEqual(args_df.assistant, Path("assistant.mi50"))
+        self.assertEqual(args_df.draft_block, "8")
+        cmd_df = server.EngineConfig(
+            assistant=args_df.assistant,
+            draft_block=args_df.draft_block,
+        ).build_command()
+        self.assertIn("--assistant", cmd_df)
+        self.assertIn("assistant.mi50", cmd_df)
+        self.assertIn("--draft-block", cmd_df)
+        self.assertIn("8", cmd_df)
 
     def test_meta_atem_template_renders_official(self) -> None:
         tools = [
@@ -842,6 +859,107 @@ class ServerIntegrationTests(unittest.TestCase):
 
         results = asyncio.run(_run_two())
         self.assertEqual(set(results), {"req_ser_1", "req_ser_2"})
+
+    def test_assistant_flags_streaming_and_tool_calls(self) -> None:
+        assistant_path = self.root / "fake-assistant.mi50"
+        assistant_path.write_bytes(b"placeholder")
+        df_marker = self.root / "df-model.mi50"
+        df_marker.write_bytes(b"placeholder")
+        df_cfg = server.EngineConfig(
+            binary=Path(sys.executable),
+            model=df_marker,
+            assistant=assistant_path,
+            draft_block="adaptive",
+            kv_cache_ram_mib=1024,
+            kv_cache_max_sessions=8,
+            cancel_timeout_s=5.0,
+        )
+        orig_build = df_cfg.build_command
+
+        def _build_df() -> list[str]:
+            cmd = orig_build()
+            return [cmd[0], str(self.fake_bin), *cmd[1:]]
+
+        df_cfg.build_command = _build_df  # type: ignore[method-assign]
+        df_backend = server.MuseServeBackend(df_cfg)
+        official = Path(".local/target/chat_template.jinja")
+        if not official.is_file():
+            official = self.root / "fake.jinja"
+            official.write_text("{{ messages|tojson }}<|start|>assistant")
+        df_app = server.create_app(
+            backend=df_backend,
+            tokenizer=FakeTokenizer(),
+            chat_template=server.MetaAtemTemplate(official),
+            auth=self.auth,
+            response_store=server.ResponseStore(max_entries=16),
+            model_name="muse-test-df",
+        )
+        with TestClient(df_app) as client:
+            with client.stream(
+                "POST",
+                "/v1/chat/completions",
+                headers={**self.headers_a, "X-Request-Id": "req_df_stream"},
+                json={
+                    "messages": [{"role": "user", "content": "say hello"}],
+                    "stream": True,
+                    "max_tokens": 64,
+                    "temperature": 0.0,
+                },
+            ) as resp:
+                self.assertEqual(resp.status_code, 200)
+                body = resp.read().decode("utf-8")
+            deltas = []
+            for _ev, data in _parse_sse_lines(body):
+                if data == "[DONE]":
+                    continue
+                chunk = json.loads(data)
+                content = chunk["choices"][0]["delta"].get("content")
+                if content:
+                    deltas.append(content)
+            joined = "".join(deltas)
+            self.assertEqual(joined, "Hello from Muse!")
+            self.assertNotIn("private reasoning must stay hidden", body)
+
+            tool_resp = client.post(
+                "/v1/chat/completions",
+                headers={**self.headers_a, "X-Request-Id": "req_df_tool"},
+                json={
+                    "messages": [{"role": "user", "content": "TOOL_TEST"}],
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "description": "Get weather",
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {
+                                        "city": {"type": "string"},
+                                        "days": {"type": "integer"},
+                                        "detailed": {"type": "boolean"},
+                                    },
+                                    "required": ["city"],
+                                },
+                            },
+                        }
+                    ],
+                    "max_tokens": 128,
+                    "temperature": 0.0,
+                },
+            )
+            self.assertEqual(tool_resp.status_code, 200)
+            tc = tool_resp.json()["choices"][0]["message"]["tool_calls"][0]
+            self.assertEqual(tc["function"]["name"], "get_weather")
+            self.assertEqual(
+                json.loads(tc["function"]["arguments"]),
+                {"city": "Hanoi", "days": 3, "detailed": True},
+            )
+
+        argv = json.loads(Path(f"{df_marker}.argv.json").read_text(encoding="utf-8"))
+        self.assertIn("--assistant", argv)
+        self.assertIn(str(assistant_path), argv)
+        self.assertIn("--draft-block", argv)
+        self.assertIn("adaptive", argv)
 
 
 if __name__ == "__main__":
