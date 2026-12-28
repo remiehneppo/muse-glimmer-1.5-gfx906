@@ -500,11 +500,13 @@ public:
         hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_topk_stage1_kernel<kSelectorTopK>),
                            dim3(kTopkChunks, slots), dim3(256), 0, stream, d_logits_,
                            unsigned(kVocab), d_topk_vals_, d_topk_ids_);
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_topk_merge_and_select_kernel<kSelectorTopK>),
-                           dim3(1), dim3(256), 0, stream, d_topk_vals_, d_topk_ids_,
-                           unsigned(kTopkChunks), unsigned(slots), int32_t(anchor_token), d_h_sel_,
-                           sel_pred_, sel_succ_, unsigned(kSelectorRank), d_cand_ids_,
-                           d_unary_logits_, d_draft_out_);
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_topk_stage2_merge_kernel<kSelectorTopK>),
+                           dim3(slots), dim3(256), 0, stream, d_topk_vals_, d_topk_ids_,
+                           unsigned(kTopkChunks), d_unary_logits_, d_cand_ids_);
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_selector_walk_kernel<kSelectorTopK>),
+                           dim3(1), dim3(256), 0, stream, d_cand_ids_, d_unary_logits_,
+                           unsigned(slots), int32_t(anchor_token), d_h_sel_, sel_pred_, sel_succ_,
+                           unsigned(kSelectorRank), d_draft_out_);
         if (timing)
             HIP(hipEventRecord(ev_sel.handle, stream));
 
@@ -679,7 +681,7 @@ private:
                                0, stream, d_h_norm_, L.attn_conv_base, d_conv_proj_,
                                unsigned(kHidden), 0u, d_conv_out_);
 
-            launch_w4a16_projection<true, kProjectionRows>(
+            launch_w4a16_projection<true, kProjectionRows, true>(
                 stream, L.qkv_codes, L.qkv_meta, d_conv_out_, kHidden, unsigned(block_size),
                 kQkvDim, kHidden, d_qkv_, kQkvDim);
 
@@ -698,7 +700,7 @@ private:
                                     attn_scale, d_attn_pm_, d_attn_pl_, d_attn_po_, d_attn_,
                                     d_ctx_pos, splits);
 
-            launch_w4a16_projection<true, kProjectionRows>(
+            launch_w4a16_projection<true, kProjectionRows, true>(
                 stream, L.o_codes, L.o_meta, d_attn_, kQDim, unsigned(block_size), kHidden, kQDim,
                 d_delta_, kHidden);
             hipLaunchKernelGGL(dflash_conv2_bf16_kernel, dim3(kHidden / 256, block_size), dim3(256),
@@ -717,12 +719,12 @@ private:
                                0, stream, d_h_norm_, L.mlp_conv_base, d_conv_proj_,
                                unsigned(kHidden), 0u, d_conv_out_);
 
-            launch_w4a16_projection<true, kProjectionRows>(
+            launch_w4a16_projection<true, kProjectionRows, true>(
                 stream, L.gu_codes, L.gu_meta, d_conv_out_, kHidden, unsigned(block_size), kGateUp,
                 kHidden, d_gate_up_, kGateUp);
             hipLaunchKernelGGL(dflash_swiglu_bf16_kernel, dim3((kInter + 255) / 256, block_size),
                                dim3(256), 0, stream, d_gate_up_, unsigned(kInter), d_swiglu_);
-            launch_w4a16_projection<true, kProjectionRows>(
+            launch_w4a16_projection<true, kProjectionRows, true>(
                 stream, L.dn_codes, L.dn_meta, d_swiglu_, kInter, unsigned(block_size), kHidden,
                 kInter, d_delta_, kHidden);
             hipLaunchKernelGGL(dflash_conv2_bf16_kernel, dim3(kHidden / 256, block_size), dim3(256),
@@ -740,7 +742,7 @@ private:
     void enqueue_draft_head(hipStream_t stream, int block_size) {
         int slots = block_size - 1;
         const uint16_t *pred_h = d_h_norm_ + kHidden;
-        launch_w4a16_projection<false, kProjectionRows>(
+        launch_w4a16_projection<false, kProjectionRows, true>(
             stream, lm_head_codes_, lm_head_meta_, pred_h, kHidden, unsigned(slots), kVocab,
             kHidden, d_logits_, kVocab);
     }
@@ -753,11 +755,13 @@ private:
         hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_topk_stage1_kernel<kSelectorTopK>),
                            dim3(kTopkChunks, slots), dim3(256), 0, stream, d_logits_,
                            unsigned(kVocab), d_topk_vals_, d_topk_ids_);
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_topk_merge_and_select_kernel<kSelectorTopK>),
-                           dim3(1), dim3(256), 0, stream, d_topk_vals_, d_topk_ids_,
-                           unsigned(kTopkChunks), unsigned(slots), int32_t(0), d_h_sel_, sel_pred_,
-                           sel_succ_, unsigned(kSelectorRank), nullptr, nullptr, d_draft_out_,
-                           d_state_);
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_topk_stage2_merge_kernel<kSelectorTopK>),
+                           dim3(slots), dim3(256), 0, stream, d_topk_vals_, d_topk_ids_,
+                           unsigned(kTopkChunks), d_unary_logits_, d_cand_ids_);
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_selector_walk_kernel<kSelectorTopK>),
+                           dim3(1), dim3(256), 0, stream, d_cand_ids_, d_unary_logits_,
+                           unsigned(slots), int32_t(0), d_h_sel_, sel_pred_, sel_succ_,
+                           unsigned(kSelectorRank), d_draft_out_, d_state_);
     }
 
     uint16_t *d_h_ = nullptr;

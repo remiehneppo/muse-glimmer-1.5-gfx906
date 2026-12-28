@@ -117,6 +117,16 @@ __device__ __forceinline__ F16x2 deq_bf16_pair_f16x2(uint32_t w, unsigned shift,
                       round_bf16_dev((float(q1) + of) * sc));
 }
 
+// Fast magic-trick FP16 dequant: extracts integer nibbles q in [0..15] via 0x64006400,
+// subtracts 1024.0 FIRST (never fold offset before subtract — ULP at 1024 is 1.0!),
+// then applies q * scale + (offset * scale) in packed FP16.
+__device__ __forceinline__ F16x2 deq_fast_f16_pair(uint32_t w, unsigned shift, F16x2 sc2,
+                                                   F16x2 off_sc2) {
+    uint32_t pair = ((w >> shift) & 0x000F000Fu) | 0x64006400u;
+    F16x2 q = __builtin_bit_cast(F16x2, pair) + F16x2{_Float16(-1024.0f), _Float16(-1024.0f)};
+    return q * sc2 + off_sc2;
+}
+
 // Repack a chunk of `kProjectionRows` (128-row) tiles from row-major [rows, groups]
 // to tile-interleaved weight_group<kProjectionRows>(row, groups, g).
 __global__ __launch_bounds__(256)
@@ -351,7 +361,8 @@ __global__ void w4a16_gemm_small_m(const uint32_t *codes, const Params *params,
 // for normal BF16), halved w_lds (16 waves/CU), paired columns (c0,c2),(c1,c3),(c4,c6),(c5,c7),
 // zero in-loop __syncthreads(), and a single epilogue barrier across SplitG waves.
 template <unsigned TileM, unsigned TileN, unsigned RegM, unsigned RegN,
-          unsigned SplitG, int MinBlocks, bool OutBf16, bool PrefetchW = true>
+          unsigned SplitG, int MinBlocks, bool OutBf16, bool PrefetchW = true,
+          bool FastF16Dequant = false>
 __global__ __launch_bounds__(SplitG * (TileM / RegM) * (TileN / RegN), MinBlocks)
 void w4a16_splitg_fdot2(const uint32_t *__restrict__ codes, const Params *__restrict__ params,
                         const uint16_t *__restrict__ x_bf16, unsigned stride_x,
@@ -485,14 +496,28 @@ void w4a16_splitg_fdot2(const uint32_t *__restrict__ codes, const Params *__rest
                 uint32_t ww1 = (h == 0u) ? w_cur[i].y : w_cur[i].w;
                 unsigned c = w_c[i], r = w_r[i];
 
-                F16x2 d0 = deq_bf16_pair_f16x2(ww0, 0u, of, sc);
-                F16x2 d1 = deq_bf16_pair_f16x2(ww0, 8u, of, sc);
-                F16x2 d2 = deq_bf16_pair_f16x2(ww0, 4u, of, sc);
-                F16x2 d3 = deq_bf16_pair_f16x2(ww0, 12u, of, sc);
-                F16x2 d4 = deq_bf16_pair_f16x2(ww1, 0u, of, sc);
-                F16x2 d5 = deq_bf16_pair_f16x2(ww1, 8u, of, sc);
-                F16x2 d6 = deq_bf16_pair_f16x2(ww1, 4u, of, sc);
-                F16x2 d7 = deq_bf16_pair_f16x2(ww1, 12u, of, sc);
+                F16x2 d0, d1, d2, d3, d4, d5, d6, d7;
+                if constexpr (FastF16Dequant) {
+                    F16x2 sc2 = cvt_pk_f16(sc, sc);
+                    F16x2 osc2 = cvt_pk_f16(of * sc, of * sc);
+                    d0 = deq_fast_f16_pair(ww0, 0u, sc2, osc2);
+                    d1 = deq_fast_f16_pair(ww0, 8u, sc2, osc2);
+                    d2 = deq_fast_f16_pair(ww0, 4u, sc2, osc2);
+                    d3 = deq_fast_f16_pair(ww0, 12u, sc2, osc2);
+                    d4 = deq_fast_f16_pair(ww1, 0u, sc2, osc2);
+                    d5 = deq_fast_f16_pair(ww1, 8u, sc2, osc2);
+                    d6 = deq_fast_f16_pair(ww1, 4u, sc2, osc2);
+                    d7 = deq_fast_f16_pair(ww1, 12u, sc2, osc2);
+                } else {
+                    d0 = deq_bf16_pair_f16x2(ww0, 0u, of, sc);
+                    d1 = deq_bf16_pair_f16x2(ww0, 8u, of, sc);
+                    d2 = deq_bf16_pair_f16x2(ww0, 4u, of, sc);
+                    d3 = deq_bf16_pair_f16x2(ww0, 12u, of, sc);
+                    d4 = deq_bf16_pair_f16x2(ww1, 0u, of, sc);
+                    d5 = deq_bf16_pair_f16x2(ww1, 8u, of, sc);
+                    d6 = deq_bf16_pair_f16x2(ww1, 4u, of, sc);
+                    d7 = deq_bf16_pair_f16x2(ww1, 12u, of, sc);
+                }
 
                 __builtin_memcpy(&w_lds[sub_id][c][0][r], &d0, 4);
                 __builtin_memcpy(&w_lds[sub_id][c][1][r], &d1, 4);
@@ -621,7 +646,7 @@ void w4a16_splitg_fdot2(const uint32_t *__restrict__ codes, const Params *__rest
     }
 }
 
-template <bool OutBf16, unsigned Rows = 1>
+template <bool OutBf16, unsigned Rows = 1, bool FastF16Dequant = false>
 inline void launch_w4a16_projection(hipStream_t stream, const uint32_t *codes, const Params *params,
                                     const uint16_t *x_bf16, unsigned stride_x, unsigned m,
                                     unsigned n, unsigned k, void *out, unsigned stride_out) {
@@ -629,15 +654,15 @@ inline void launch_w4a16_projection(hipStream_t stream, const uint32_t *codes, c
     if constexpr (Rows == kProjectionRows) {
         if (m > 0u && m <= 16u && (n % 32u) == 0u && (k % 256u) == 0u) {
             if (m <= 4u) {
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(w4a16_splitg_fdot2<4, 32, 1, 2, 4, 4, OutBf16, true>),
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(w4a16_splitg_fdot2<4, 32, 1, 2, 4, 4, OutBf16, true, FastF16Dequant>),
                                    dim3(n / 32u), dim3(256), 0, stream, codes, params, x_bf16,
                                    stride_x, m, n, groups, out, stride_out);
             } else if (m <= 8u) {
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(w4a16_splitg_fdot2<8, 32, 1, 4, 4, 2, OutBf16, true>),
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(w4a16_splitg_fdot2<8, 32, 1, 4, 4, 2, OutBf16, true, FastF16Dequant>),
                                    dim3(n / 32u), dim3(256), 0, stream, codes, params, x_bf16,
                                    stride_x, m, n, groups, out, stride_out);
             } else {
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(w4a16_splitg_fdot2<16, 32, 2, 4, 4, 2, OutBf16, true>),
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(w4a16_splitg_fdot2<16, 32, 2, 4, 4, 2, OutBf16, true, FastF16Dequant>),
                                    dim3(n / 32u), dim3(256), 0, stream, codes, params, x_bf16,
                                    stride_x, m, n, groups, out, stride_out);
             }

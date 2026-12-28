@@ -546,7 +546,21 @@ __global__ void dflash_add_bf16_kernel(uint16_t *dst_bf16, const uint16_t *delta
     }
 }
 
+// Wave64 deterministic top-1 reduction (higher logit wins, exact tie prefers lower ID).
+__device__ __forceinline__ void dflash_wave_argmax64(float &val, int32_t &id) {
+#pragma unroll
+    for (int d = 32; d > 0; d >>= 1) {
+        float ov = __shfl_down(val, d, 64);
+        int32_t oi = __shfl_down(id, d, 64);
+        if (dflash_cand_better_dev(ov, oi, val, id)) {
+            val = ov;
+            id = oi;
+        }
+    }
+}
+
 // Stage 1 top-16 candidate extraction over vocab chunks: each block finds top-16 over its slice.
+// Uses Wave64 shuffle reduction + 4-wave LDS merge (2 barriers per k instead of 9).
 // Grid: (kChunks, slots), Block: 256.
 template <int TopK = 16>
 __launch_bounds__(256)
@@ -556,6 +570,8 @@ __global__ void dflash_topk_stage1_kernel(const float *logits, unsigned vocab, f
     unsigned nchunks = gridDim.x;
     unsigned slot = blockIdx.y;
     unsigned tid = threadIdx.x;
+    unsigned wave = tid >> 6;
+    unsigned lane = tid & 63u;
 
     unsigned per_chunk = (vocab + nchunks - 1u) / nchunks;
     unsigned c_beg = chunk * per_chunk;
@@ -572,8 +588,8 @@ __global__ void dflash_topk_stage1_kernel(const float *logits, unsigned vocab, f
         ++n_loc;
     }
 
-    __shared__ float s_val[256];
-    __shared__ int32_t s_id[256];
+    __shared__ float sw_val[4];
+    __shared__ int32_t sw_id[4];
     size_t out_base = (size_t(slot) * nchunks + chunk) * unsigned(TopK);
 
     for (int k = 0; k < TopK; ++k) {
@@ -587,33 +603,168 @@ __global__ void dflash_topk_stage1_kernel(const float *logits, unsigned vocab, f
                 bpos = i;
             }
         }
-        s_val[tid] = bv;
-        s_id[tid] = bi;
+        dflash_wave_argmax64(bv, bi);
+        if (lane == 0u) {
+            sw_val[wave] = bv;
+            sw_id[wave] = bi;
+        }
         __syncthreads();
 
-        for (unsigned stride = 128u; stride > 0u; stride >>= 1u) {
-            if (tid < stride) {
-                float ov = s_val[tid + stride];
-                int32_t oi = s_id[tid + stride];
-                if (dflash_cand_better_dev(ov, oi, s_val[tid], s_id[tid])) {
-                    s_val[tid] = ov;
-                    s_id[tid] = oi;
+        if (tid == 0u) {
+            float fv = sw_val[0];
+            int32_t fi = sw_id[0];
+#pragma unroll
+            for (unsigned w = 1u; w < 4u; ++w) {
+                if (dflash_cand_better_dev(sw_val[w], sw_id[w], fv, fi)) {
+                    fv = sw_val[w];
+                    fi = sw_id[w];
                 }
             }
-            __syncthreads();
+            sw_id[0] = fi;
+            tmp_vals[out_base + k] = fv;
+            tmp_ids[out_base + k] = fi;
         }
-        int32_t winner_id = s_id[0];
-        if (tid == 0) {
-            tmp_vals[out_base + k] = s_val[0];
-            tmp_ids[out_base + k] = winner_id;
-        }
+        __syncthreads();
+        int32_t winner_id = sw_id[0];
         if (bpos >= 0 && local_id[bpos] == winner_id)
             local_v[bpos] = -FLT_MAX;
+    }
+}
+
+// Parallel stage 2 top-16 merge: one block per draft slot using Wave64 shuffle reduction.
+// Grid: (slots), Block: 256.
+template <int TopK = 16>
+__launch_bounds__(256)
+__global__ void dflash_topk_stage2_merge_kernel(const float *tmp_vals, const int32_t *tmp_ids,
+                                                unsigned nchunks, float *out_unary_logits,
+                                                int32_t *out_cand_ids) {
+    unsigned slot = blockIdx.x;
+    unsigned tid = threadIdx.x;
+    unsigned wave = tid >> 6;
+    unsigned lane = tid & 63u;
+    unsigned total = nchunks * unsigned(TopK);
+    size_t base = size_t(slot) * total;
+
+    constexpr int MaxCand = 8;
+    float lv[MaxCand];
+    int32_t li[MaxCand];
+    int n_loc = 0;
+    for (unsigned i = tid; i < total; i += 256u) {
+        lv[n_loc] = tmp_vals[base + i];
+        li[n_loc] = tmp_ids[base + i];
+        ++n_loc;
+    }
+
+    __shared__ float sw_val[4];
+    __shared__ int32_t sw_id[4];
+    size_t out_base = size_t(slot) * unsigned(TopK);
+
+    for (int k = 0; k < TopK; ++k) {
+        float bv = -FLT_MAX;
+        int32_t bi = 0x7fffffff;
+        int bpos = -1;
+        for (int i = 0; i < n_loc; ++i) {
+            if (dflash_cand_better_dev(lv[i], li[i], bv, bi)) {
+                bv = lv[i];
+                bi = li[i];
+                bpos = i;
+            }
+        }
+        dflash_wave_argmax64(bv, bi);
+        if (lane == 0u) {
+            sw_val[wave] = bv;
+            sw_id[wave] = bi;
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            float fv = sw_val[0];
+            int32_t fi = sw_id[0];
+#pragma unroll
+            for (unsigned w = 1u; w < 4u; ++w) {
+                if (dflash_cand_better_dev(sw_val[w], sw_id[w], fv, fi)) {
+                    fv = sw_val[w];
+                    fi = sw_id[w];
+                }
+            }
+            sw_id[0] = fi;
+            out_unary_logits[out_base + k] = fv;
+            out_cand_ids[out_base + k] = fi;
+        }
+        __syncthreads();
+        int32_t win = sw_id[0];
+        if (bpos >= 0 && li[bpos] == win)
+            lv[bpos] = -FLT_MAX;
+    }
+}
+
+// Fast CandidateSelector sequential walk (Rank == 256): computes all TopK Wave64 dot products
+// without inner-loop barriers (only 2 __syncthreads() per slot instead of 144).
+// Grid: (1), Block: 256.
+template <int TopK = 16>
+__launch_bounds__(256)
+__global__ void dflash_selector_walk_kernel(const int32_t *cand_ids, const float *unary_logits,
+                                            unsigned slots, int32_t anchor_token,
+                                            const uint16_t *h_sel_bf16,
+                                            const uint16_t *pred_codebook_bf16,
+                                            const uint16_t *succ_codebook_bf16, unsigned rank,
+                                            int32_t *out_draft_ids,
+                                            const int32_t *d_anchor_ptr = nullptr) {
+    unsigned tid = threadIdx.x;
+    unsigned wave = tid >> 6;
+    unsigned lane = tid & 63u;
+
+    __shared__ float s_wave[TopK][4];
+    __shared__ int32_t prev_token;
+
+    if (tid == 0u)
+        prev_token = d_anchor_ptr ? d_anchor_ptr[0] : anchor_token;
+    __syncthreads();
+
+    for (unsigned s = 0; s < slots; ++s) {
+        size_t sbase = size_t(s) * unsigned(TopK);
+        float pv = bf16_to_f32_dev(pred_codebook_bf16[size_t(prev_token) * rank + tid]) *
+                   bf16_to_f32_dev(h_sel_bf16[size_t(s) * rank + tid]);
+#pragma unroll
+        for (int k = 0; k < TopK; ++k) {
+            int32_t cid = cand_ids[sbase + k];
+            float p = pv * bf16_to_f32_dev(succ_codebook_bf16[size_t(cid) * rank + tid]);
+#pragma unroll
+            for (int d = 32; d > 0; d >>= 1)
+                p += __shfl_down(p, d, 64);
+            if (lane == 0u)
+                s_wave[k][wave] = p;
+        }
+        __syncthreads();
+
+        if (wave == 0u) {
+            float sc = -FLT_MAX;
+            int32_t idx = 0x7fffffff;
+            if (lane < unsigned(TopK)) {
+                sc = unary_logits[sbase + lane] + s_wave[lane][0] + s_wave[lane][1] +
+                     s_wave[lane][2] + s_wave[lane][3];
+                idx = int32_t(lane);
+            }
+#pragma unroll
+            for (int d = 8; d > 0; d >>= 1) {
+                float ov = __shfl_down(sc, d, 64);
+                int32_t oi = __shfl_down(idx, d, 64);
+                if (dflash_cand_better_dev(ov, oi, sc, idx)) {
+                    sc = ov;
+                    idx = oi;
+                }
+            }
+            if (lane == 0u) {
+                int32_t chosen = cand_ids[sbase + idx];
+                prev_token = chosen;
+                out_draft_ids[s] = chosen;
+            }
+        }
         __syncthreads();
     }
 }
 
-// Stage 2 top-16 merge + CandidateSelector sequential walk on GPU (Rank == 256).
+// Legacy combined Stage 2 kernel retained for compatibility.
 // Grid: (1), Block: 256.
 template <int TopK = 16>
 __launch_bounds__(256)

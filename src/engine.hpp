@@ -1954,7 +1954,49 @@ public:
                 }
                 continue;
             }
+            int rem_out = limit - int(out.size());
+            bool is_forced = forced_cycles && size_t(cycles) < forced_cycles->size();
+            if (!is_forced && rem_out <= 2) {
+                if (pending_rb_ev || pending_cm_ev) {
+                    HIP(hipStreamSynchronize(stream_.handle));
+                    harvest_deferred();
+                }
+                int short_done = 0;
+                while (short_done < rem_out && anchor != eos && anchor != eot &&
+                       int(out.size()) < limit && prefix_.position() < plan_.capacity) {
+                    auto s0 = std::chrono::steady_clock::now();
+                    uint16_t *tap_dst = d_taps + size_t(short_done) * DFlashDrafter::kTapHidden;
+                    prefix_.forward(std::span<const int>(&anchor, 1),
+                                    [&](int pos, std::span<const int> ids) {
+                                        return forward_chunk(pos, ids, false, nullptr, tap_dst);
+                                    });
+                    anchor = sample_token(sampler);
+                    auto s1 = std::chrono::steady_clock::now();
+                    step_times_ms.push_back(
+                        std::chrono::duration<double, std::milli>(s1 - s0).count());
+                    out.push_back(anchor);
+                    ++short_done;
+                    if (emit && !emit(anchor))
+                        limit = int(out.size());
+                }
+                if (short_done > 0) {
+                    if (gpu_timing)
+                        HIP(hipEventRecord(ev_cm0.handle, stream_.handle));
+                    drafter.commit_context(stream_.handle, d_taps, short_done, nullptr);
+                    if (gpu_timing) {
+                        HIP(hipEventRecord(ev_cm1.handle, stream_.handle));
+                        pending_cm_ev = true;
+                    }
+                }
+                break;
+            }
             int cur_block = adaptive_block ? policy.current_block() : draft_block;
+            if (!is_forced) {
+                if (rem_out <= 3)
+                    cur_block = std::min(cur_block, 4);
+                else if (rem_out <= 7)
+                    cur_block = std::min(cur_block, 8);
+            }
             if (adaptive_block && cap_rem < cur_block) {
                 if (cap_rem >= 8)
                     cur_block = 8;
@@ -1988,7 +2030,6 @@ public:
             }
 
             auto c0 = std::chrono::steady_clock::now();
-            bool is_forced = forced_cycles && size_t(cycles) < forced_cycles->size();
             bool need_swa_backup = (verify_pos + cur_block > plan_.ring);
             std::vector<int> verify_ids(static_cast<size_t>(cur_block));
             verify_ids[0] = anchor;
