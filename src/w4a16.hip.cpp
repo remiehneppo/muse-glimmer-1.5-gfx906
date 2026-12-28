@@ -75,6 +75,50 @@ int main() {
             }
         }
 
+        // Parity check for repacked (Rows = kProjectionRows) W4A16 SplitG fdot2 path
+        for (const auto &sh : shapes) {
+            unsigned test_n = 128u;
+            unsigned groups = sh.k / 256;
+            std::vector<uint32_t> h_codes(size_t(test_n) * groups * 32);
+            std::vector<Params> h_params(size_t(test_n) * groups);
+            for (auto &w : h_codes)
+                w = u32_dist(rng);
+            for (auto &p : h_params) {
+                p.scale = _Float16(std::fabs(f_dist(rng)) * 0.04f + 0.004f);
+                p.offset = _Float16(f_dist(rng) * 1.5f);
+            }
+            Buffer d_codes, d_params, d_scratch, d_x, d_out;
+            upload(d_codes, h_codes, stream.handle);
+            upload(d_params, h_params, stream.handle);
+            d_scratch.allocate(16u * 1024u * 1024u);
+            HIP(repack_w4a16_projection(stream.handle, d_codes.as<uint32_t>(),
+                                        d_params.as<Params>(), test_n, sh.k, d_scratch.ptr,
+                                        16u * 1024u * 1024u));
+
+            for (unsigned m : {1u, 4u, 7u, 8u, 15u, 16u}) {
+                std::vector<uint16_t> h_x(size_t(m) * sh.k);
+                for (auto &v : h_x)
+                    v = host_f32_to_bf16_rtne(f_dist(rng));
+                upload(d_x, h_x, stream.handle);
+                d_out.allocate(size_t(m) * test_n * sizeof(float));
+                launch_w4a16_projection<false, kProjectionRows>(
+                    stream.handle, d_codes.as<uint32_t>(), d_params.as<Params>(),
+                    d_x.as<uint16_t>(), sh.k, m, test_n, sh.k, d_out.as<float>(), test_n);
+                std::vector<float> h_gpu(size_t(m) * test_n);
+                HIP(hipMemcpyAsync(h_gpu.data(), d_out.ptr, h_gpu.size() * sizeof(float),
+                                   hipMemcpyDeviceToHost, stream.handle));
+                HIP(hipStreamSynchronize(stream.handle));
+
+                auto h_cpu = w4a16_project_cpu(h_codes.data(), h_params.data(), h_x.data(), sh.k,
+                                               m, test_n, sh.k, false);
+                auto err = error(h_gpu, h_cpu);
+                if (err.rel_l2 >= 1e-5)
+                    throw std::runtime_error(std::string("W4A16 repacked mismatch on ") + sh.name +
+                                             " m=" + std::to_string(m) +
+                                             " rel_l2=" + std::to_string(err.rel_l2));
+            }
+        }
+
         // Benchmark real assistant dimensions at M = 16 (lm_head at M = 15) and M = 8 (lm_head at M = 7)
         for (unsigned base_m : {16u, 8u}) {
         for (const auto &sh : shapes) {

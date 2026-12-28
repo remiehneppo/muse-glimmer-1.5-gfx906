@@ -46,10 +46,12 @@ public:
     static constexpr int kHeadDim = 128;
     static constexpr int kQDim = kQHeads * kHeadDim;    // 4096
     static constexpr int kKvDim = kKvHeads * kHeadDim;  // 1024
+    static constexpr int kQkvDim = kQDim + 2 * kKvDim;  // 6144
     static constexpr int kVocab = 202048;
     static constexpr int kConvProjDim = 1664;
     static constexpr int kWindow = 2048;
     static constexpr int kMaxBlock = 16;
+    static constexpr int kAttnMaxSplits = 16;
     static constexpr int kCommitBatch = 64;
     static constexpr int kMaskTokenId = 201818;
     static constexpr int kSelectorRank = 256;
@@ -77,7 +79,14 @@ public:
             size_t dev_off;
             const void **ptr_slot;
         };
+        struct RepackItem {
+            size_t codes_off;
+            size_t meta_off;
+            unsigned n;
+            unsigned k;
+        };
         std::vector<UploadItem> items;
+        std::vector<RepackItem> repacks;
         size_t w_cursor = 0;
 
         auto align_up = [](size_t v, size_t a) {
@@ -94,10 +103,45 @@ public:
 
         auto queue_w4 = [&](const std::string &prefix, uint64_t rows, uint64_t cols,
                             const uint32_t *&c_slot, const Params *&m_slot) {
-            queue_req(prefix + ".codes", DtypeU8, {rows, cols / 2},
-                      reinterpret_cast<const void **>(&c_slot));
-            queue_req(prefix + ".meta", DtypeF16, {rows, cols / 256, 2},
-                      reinterpret_cast<const void **>(&m_slot));
+            const TensorEntry &ec = cnt.require(prefix + ".codes", DtypeU8, {rows, cols / 2});
+            w_cursor = align_up(w_cursor, 256);
+            size_t c_off = w_cursor;
+            items.push_back(UploadItem{&ec, c_off, reinterpret_cast<const void **>(&c_slot)});
+            w_cursor += size_t(ec.nbytes);
+            const TensorEntry &em = cnt.require(prefix + ".meta", DtypeF16, {rows, cols / 256, 2});
+            w_cursor = align_up(w_cursor, 256);
+            size_t m_off = w_cursor;
+            items.push_back(UploadItem{&em, m_off, reinterpret_cast<const void **>(&m_slot)});
+            w_cursor += size_t(em.nbytes);
+            repacks.push_back(RepackItem{c_off, m_off, unsigned(rows), unsigned(cols)});
+        };
+        auto queue_w4_qkv = [&](const std::string &ap, const uint32_t *&c_slot,
+                                const Params *&m_slot) {
+            const TensorEntry &qc = cnt.require(ap + "q_proj.codes", DtypeU8, {kQDim, kHidden / 2});
+            const TensorEntry &kc = cnt.require(ap + "k_proj.codes", DtypeU8, {kKvDim, kHidden / 2});
+            const TensorEntry &vc = cnt.require(ap + "v_proj.codes", DtypeU8, {kKvDim, kHidden / 2});
+            const TensorEntry &qm =
+                cnt.require(ap + "q_proj.meta", DtypeF16, {kQDim, kHidden / 256, 2});
+            const TensorEntry &km =
+                cnt.require(ap + "k_proj.meta", DtypeF16, {kKvDim, kHidden / 256, 2});
+            const TensorEntry &vm =
+                cnt.require(ap + "v_proj.meta", DtypeF16, {kKvDim, kHidden / 256, 2});
+            w_cursor = align_up(w_cursor, 256);
+            size_t c_off = w_cursor;
+            items.push_back(UploadItem{&qc, c_off, reinterpret_cast<const void **>(&c_slot)});
+            items.push_back(UploadItem{&kc, c_off + size_t(qc.nbytes), nullptr});
+            items.push_back(
+                UploadItem{&vc, c_off + size_t(qc.nbytes) + size_t(kc.nbytes), nullptr});
+            w_cursor += size_t(qc.nbytes) + size_t(kc.nbytes) + size_t(vc.nbytes);
+
+            w_cursor = align_up(w_cursor, 256);
+            size_t m_off = w_cursor;
+            items.push_back(UploadItem{&qm, m_off, reinterpret_cast<const void **>(&m_slot)});
+            items.push_back(UploadItem{&km, m_off + size_t(qm.nbytes), nullptr});
+            items.push_back(
+                UploadItem{&vm, m_off + size_t(qm.nbytes) + size_t(km.nbytes), nullptr});
+            w_cursor += size_t(qm.nbytes) + size_t(km.nbytes) + size_t(vm.nbytes);
+            repacks.push_back(RepackItem{c_off, m_off, unsigned(kQkvDim), unsigned(kHidden)});
         };
         auto queue_bf16 = [&](const std::string &name, std::initializer_list<uint64_t> shape,
                               const uint16_t *&slot) {
@@ -127,9 +171,7 @@ public:
                        L.mlp_conv_proj);
             queue_bf16(ap + "q_norm.weight", {kHeadDim}, L.q_norm);
             queue_bf16(ap + "k_norm.weight", {kHeadDim}, L.k_norm);
-            queue_w4(ap + "q_proj", kQDim, kHidden, L.q_codes, L.q_meta);
-            queue_w4(ap + "k_proj", kKvDim, kHidden, L.k_codes, L.k_meta);
-            queue_w4(ap + "v_proj", kKvDim, kHidden, L.v_codes, L.v_meta);
+            queue_w4_qkv(ap, L.qkv_codes, L.qkv_meta);
             queue_w4(ap + "o_proj", kHidden, kQDim, L.o_codes, L.o_meta);
             queue_w4(mp + "gate_up", kGateUp, kHidden, L.gu_codes, L.gu_meta);
             queue_w4(mp + "down_proj", kHidden, kInter, L.dn_codes, L.dn_meta);
@@ -140,16 +182,37 @@ public:
         auto *w_base = static_cast<uint8_t *>(d_weights_.ptr);
         size_t max_nb = 0;
         for (const auto &it : items) {
-            *it.ptr_slot = w_base + it.dev_off;
+            if (it.ptr_slot)
+                *it.ptr_slot = w_base + it.dev_off;
             max_nb = std::max(max_nb, size_t(it.entry->nbytes));
         }
 
-        std::vector<uint8_t> stage(max_nb);
+        struct PinnedStage {
+            void *ptr = nullptr;
+            explicit PinnedStage(size_t nbytes) { HIP(hipHostMalloc(&ptr, nbytes, 0)); }
+            ~PinnedStage() {
+                if (ptr)
+                    (void)hipHostFree(ptr);
+            }
+            PinnedStage(const PinnedStage &) = delete;
+            PinnedStage &operator=(const PinnedStage &) = delete;
+        } stage(max_nb);
         for (const auto &it : items) {
-            cnt.read_tensor(*it.entry, stage.data(), verify_tensor_sha);
-            HIP(hipMemcpyAsync(w_base + it.dev_off, stage.data(), size_t(it.entry->nbytes),
+            cnt.read_tensor(*it.entry, stage.ptr, verify_tensor_sha);
+            HIP(hipMemcpyAsync(w_base + it.dev_off, stage.ptr, size_t(it.entry->nbytes),
                                hipMemcpyHostToDevice, stream));
+            HIP(hipStreamSynchronize(stream));
         }
+
+        constexpr size_t kRepackScratchBytes = 16u * 1024u * 1024u;
+        Buffer d_repack_scratch;
+        d_repack_scratch.allocate(kRepackScratchBytes);
+        for (const auto &rp : repacks) {
+            HIP(repack_w4a16_projection(stream, reinterpret_cast<uint32_t *>(w_base + rp.codes_off),
+                                        reinterpret_cast<Params *>(w_base + rp.meta_off), rp.n,
+                                        rp.k, d_repack_scratch.ptr, kRepackScratchBytes));
+        }
+        HIP(hipStreamSynchronize(stream));
 
         // Allocate SWA-2048 BF16 KV ring cache (40 MB total).
         size_t ring_elems = size_t(kWindow) * kKvDim;
@@ -180,23 +243,26 @@ public:
         for (int off = 0; off < count; off += kCommitBatch) {
             int batch = std::min(kCommitBatch, count - off);
             const uint16_t *taps_ptr = d_taps_bf16 + size_t(off) * kTapHidden;
-            launch_w4a16_projection<true>(stream, fc_codes_, fc_meta_, taps_ptr, kTapHidden,
-                                          unsigned(batch), kHidden, kTapHidden, d_h_, kHidden);
+            launch_w4a16_projection<true, kProjectionRows>(
+                stream, fc_codes_, fc_meta_, taps_ptr, kTapHidden, unsigned(batch), kHidden,
+                kTapHidden, d_h_, kHidden);
             hipLaunchKernelGGL(dflash_rmsnorm_bf16_kernel, dim3(batch), dim3(256), 0, stream, d_h_,
                                hidden_norm_, unsigned(kHidden), kRmsEps, d_ctx_h_);
+            constexpr size_t kGroupsHidden = kHidden / 256;
             for (int i = 0; i < kNumLayers; ++i) {
                 const auto &L = layers_[i];
-                launch_w4a16_projection<true>(stream, L.k_codes, L.k_meta, d_ctx_h_, kHidden,
-                                              unsigned(batch), kKvDim, kHidden, d_k_, kKvDim);
-                launch_w4a16_projection<true>(stream, L.v_codes, L.v_meta, d_ctx_h_, kHidden,
-                                              unsigned(batch), kKvDim, kHidden, d_v_, kKvDim);
+                const uint32_t *kv_codes = L.qkv_codes + size_t(kQDim) * kGroupsHidden * 32u;
+                const Params *kv_meta = L.qkv_meta + size_t(kQDim) * kGroupsHidden;
+                launch_w4a16_projection<true, kProjectionRows>(
+                    stream, kv_codes, kv_meta, d_ctx_h_, kHidden, unsigned(batch), 2u * kKvDim,
+                    kHidden, d_qkv_, 2u * kKvDim);
                 hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_head_norm_rope_bf16_kernel<true>),
-                                   dim3(kKvHeads, batch), dim3(64), 0, stream, d_k_, L.k_norm,
+                                   dim3(kKvHeads, batch), dim3(64), 0, stream, d_qkv_, L.k_norm,
                                    unsigned(kKvHeads), ctx_len_, kWindow, kRmsEps, kRopeTheta,
-                                   L.k_ring);
+                                   L.k_ring, unsigned(2 * kKvDim));
                 hipLaunchKernelGGL(dflash_commit_v_ring_bf16_kernel, dim3(kKvHeads, batch),
-                                   dim3(64), 0, stream, d_v_, unsigned(kKvHeads), ctx_len_, kWindow,
-                                   L.v_ring);
+                                   dim3(64), 0, stream, d_qkv_ + kKvDim, unsigned(kKvHeads),
+                                   ctx_len_, kWindow, L.v_ring, unsigned(2 * kKvDim));
             }
             ctx_len_ += batch;
         }
@@ -244,27 +310,27 @@ public:
                                0, stream, d_h_norm_, L.attn_conv_base, d_conv_proj_,
                                unsigned(kHidden), 0u, d_conv_out_);
 
-            launch_w4a16_projection<true>(stream, L.q_codes, L.q_meta, d_conv_out_, kHidden,
-                                          unsigned(block_size), kQDim, kHidden, d_q_raw_, kQDim);
-            launch_w4a16_projection<true>(stream, L.k_codes, L.k_meta, d_conv_out_, kHidden,
-                                          unsigned(block_size), kKvDim, kHidden, d_k_raw_, kKvDim);
-            launch_w4a16_projection<true>(stream, L.v_codes, L.v_meta, d_conv_out_, kHidden,
-                                          unsigned(block_size), kKvDim, kHidden, d_v_, kKvDim);
+            launch_w4a16_projection<true, kProjectionRows>(
+                stream, L.qkv_codes, L.qkv_meta, d_conv_out_, kHidden, unsigned(block_size),
+                kQkvDim, kHidden, d_qkv_, kQkvDim);
 
             hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_head_norm_rope_bf16_kernel<false>),
-                               dim3(kQHeads, block_size), dim3(64), 0, stream, d_q_raw_, L.q_norm,
-                               unsigned(kQHeads), ctx_len_, kWindow, kRmsEps, kRopeTheta, d_q_);
+                               dim3(kQHeads, block_size), dim3(64), 0, stream, d_qkv_, L.q_norm,
+                               unsigned(kQHeads), ctx_len_, kWindow, kRmsEps, kRopeTheta, d_q_,
+                               unsigned(kQkvDim));
             hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_head_norm_rope_bf16_kernel<false>),
-                               dim3(kKvHeads, block_size), dim3(64), 0, stream, d_k_raw_, L.k_norm,
-                               unsigned(kKvHeads), ctx_len_, kWindow, kRmsEps, kRopeTheta, d_k_);
+                               dim3(kKvHeads, block_size), dim3(64), 0, stream, d_qkv_ + kQDim,
+                               L.k_norm, unsigned(kKvHeads), ctx_len_, kWindow, kRmsEps, kRopeTheta,
+                               d_k_, unsigned(kQkvDim));
 
-            hipLaunchKernelGGL(dflash_attn_bf16_kernel, dim3(kQHeads, block_size), dim3(64), 0,
-                               stream, d_q_, L.k_ring, L.v_ring, d_k_, d_v_, ctx_len_, block_size,
-                               kWindow, unsigned(kQHeads), unsigned(kKvHeads), attn_scale,
-                               d_attn_);
+            launch_dflash_attn_bf16(stream, d_q_, L.k_ring, L.v_ring, d_k_,
+                                    d_qkv_ + kQDim + kKvDim, ctx_len_, block_size, kWindow,
+                                    unsigned(kQHeads), unsigned(kKvHeads), unsigned(kQkvDim),
+                                    attn_scale, d_attn_pm_, d_attn_pl_, d_attn_po_, d_attn_);
 
-            launch_w4a16_projection<true>(stream, L.o_codes, L.o_meta, d_attn_, kQDim,
-                                          unsigned(block_size), kHidden, kQDim, d_delta_, kHidden);
+            launch_w4a16_projection<true, kProjectionRows>(
+                stream, L.o_codes, L.o_meta, d_attn_, kQDim, unsigned(block_size), kHidden, kQDim,
+                d_delta_, kHidden);
             hipLaunchKernelGGL(dflash_conv2_bf16_kernel, dim3(kHidden / 256, block_size), dim3(256),
                                0, stream, d_delta_, L.attn_conv_base, d_conv_proj_,
                                unsigned(kHidden), 1u, d_conv_out_);
@@ -281,13 +347,14 @@ public:
                                0, stream, d_h_norm_, L.mlp_conv_base, d_conv_proj_,
                                unsigned(kHidden), 0u, d_conv_out_);
 
-            launch_w4a16_projection<true>(stream, L.gu_codes, L.gu_meta, d_conv_out_, kHidden,
-                                          unsigned(block_size), kGateUp, kHidden, d_gate_up_,
-                                          kGateUp);
+            launch_w4a16_projection<true, kProjectionRows>(
+                stream, L.gu_codes, L.gu_meta, d_conv_out_, kHidden, unsigned(block_size), kGateUp,
+                kHidden, d_gate_up_, kGateUp);
             hipLaunchKernelGGL(dflash_swiglu_bf16_kernel, dim3((kInter + 255) / 256, block_size),
                                dim3(256), 0, stream, d_gate_up_, unsigned(kInter), d_swiglu_);
-            launch_w4a16_projection<true>(stream, L.dn_codes, L.dn_meta, d_swiglu_, kInter,
-                                          unsigned(block_size), kHidden, kInter, d_delta_, kHidden);
+            launch_w4a16_projection<true, kProjectionRows>(
+                stream, L.dn_codes, L.dn_meta, d_swiglu_, kInter, unsigned(block_size), kHidden,
+                kInter, d_delta_, kHidden);
             hipLaunchKernelGGL(dflash_conv2_bf16_kernel, dim3(kHidden / 256, block_size), dim3(256),
                                0, stream, d_delta_, L.mlp_conv_base, d_conv_proj_,
                                unsigned(kHidden), 1u, d_conv_out_);
@@ -370,12 +437,8 @@ private:
         const uint16_t *mlp_conv_proj = nullptr;
         const uint16_t *q_norm = nullptr;
         const uint16_t *k_norm = nullptr;
-        const uint32_t *q_codes = nullptr;
-        const Params *q_meta = nullptr;
-        const uint32_t *k_codes = nullptr;
-        const Params *k_meta = nullptr;
-        const uint32_t *v_codes = nullptr;
-        const Params *v_meta = nullptr;
+        const uint32_t *qkv_codes = nullptr;
+        const Params *qkv_meta = nullptr;
         const uint32_t *o_codes = nullptr;
         const Params *o_meta = nullptr;
         const uint32_t *gu_codes = nullptr;
@@ -414,12 +477,13 @@ private:
     uint16_t *d_delta_ = nullptr;
     uint16_t *d_conv_proj_ = nullptr;
     uint16_t *d_conv_out_ = nullptr;
-    uint16_t *d_q_raw_ = nullptr;
-    uint16_t *d_k_raw_ = nullptr;
+    uint16_t *d_qkv_ = nullptr;
     uint16_t *d_q_ = nullptr;
     uint16_t *d_k_ = nullptr;
-    uint16_t *d_v_ = nullptr;
     uint16_t *d_attn_ = nullptr;
+    float *d_attn_pm_ = nullptr;
+    float *d_attn_pl_ = nullptr;
+    float *d_attn_po_ = nullptr;
     uint16_t *d_gate_up_ = nullptr;
     uint16_t *d_swiglu_ = nullptr;
     float *d_logits_ = nullptr;
@@ -446,12 +510,16 @@ private:
         size_t o_delta = alloc(size_t(kMaxBlock) * kHidden * sizeof(uint16_t));
         size_t o_cproj = alloc(size_t(kMaxBlock) * kConvProjDim * sizeof(uint16_t));
         size_t o_cout = alloc(size_t(kMaxBlock) * kHidden * sizeof(uint16_t));
-        size_t o_q_raw = alloc(size_t(kMaxBlock) * kQDim * sizeof(uint16_t));
-        size_t o_k_raw = alloc(size_t(kCommitBatch) * kKvDim * sizeof(uint16_t));
+        size_t o_qkv = alloc(std::max(size_t(kMaxBlock) * kQkvDim,
+                                      size_t(kCommitBatch) * 2u * kKvDim) *
+                             sizeof(uint16_t));
         size_t o_q = alloc(size_t(kMaxBlock) * kQDim * sizeof(uint16_t));
-        size_t o_k = alloc(size_t(kCommitBatch) * kKvDim * sizeof(uint16_t));
-        size_t o_v = alloc(size_t(kCommitBatch) * kKvDim * sizeof(uint16_t));
+        size_t o_k = alloc(size_t(kMaxBlock) * kKvDim * sizeof(uint16_t));
         size_t o_attn = alloc(size_t(kMaxBlock) * kQDim * sizeof(uint16_t));
+        size_t attn_splits_total = size_t(kMaxBlock) * kQHeads * kAttnMaxSplits;
+        size_t o_attn_pm = alloc(attn_splits_total * sizeof(float));
+        size_t o_attn_pl = alloc(attn_splits_total * sizeof(float));
+        size_t o_attn_po = alloc(attn_splits_total * kHeadDim * sizeof(float));
         size_t o_gu = alloc(size_t(kMaxBlock) * kGateUp * sizeof(uint16_t));
         size_t o_swiglu = alloc(size_t(kMaxBlock) * kInter * sizeof(uint16_t));
         size_t o_logits = alloc(size_t(kMaxBlock - 1) * kVocab * sizeof(float));
@@ -473,12 +541,13 @@ private:
         d_delta_ = reinterpret_cast<uint16_t *>(ptr(o_delta));
         d_conv_proj_ = reinterpret_cast<uint16_t *>(ptr(o_cproj));
         d_conv_out_ = reinterpret_cast<uint16_t *>(ptr(o_cout));
-        d_q_raw_ = reinterpret_cast<uint16_t *>(ptr(o_q_raw));
-        d_k_raw_ = reinterpret_cast<uint16_t *>(ptr(o_k_raw));
+        d_qkv_ = reinterpret_cast<uint16_t *>(ptr(o_qkv));
         d_q_ = reinterpret_cast<uint16_t *>(ptr(o_q));
         d_k_ = reinterpret_cast<uint16_t *>(ptr(o_k));
-        d_v_ = reinterpret_cast<uint16_t *>(ptr(o_v));
         d_attn_ = reinterpret_cast<uint16_t *>(ptr(o_attn));
+        d_attn_pm_ = reinterpret_cast<float *>(ptr(o_attn_pm));
+        d_attn_pl_ = reinterpret_cast<float *>(ptr(o_attn_pl));
+        d_attn_po_ = reinterpret_cast<float *>(ptr(o_attn_po));
         d_gate_up_ = reinterpret_cast<uint16_t *>(ptr(o_gu));
         d_swiglu_ = reinterpret_cast<uint16_t *>(ptr(o_swiglu));
         d_logits_ = reinterpret_cast<float *>(ptr(o_logits));
