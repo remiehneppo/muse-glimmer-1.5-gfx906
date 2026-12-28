@@ -94,9 +94,28 @@ void check_gemm_case(unsigned m, unsigned n, unsigned k, unsigned pad_a, unsigne
         }
     }
 }
+// Each GPU repack block copies 32 groups. Check the tile boundary and
+// the inverse mapping for both codes and their scale/offset pairs.
+template <unsigned Rows> void check_projection_layout() {
+    for (unsigned groups : {16u, 26u, 78u}) {
+        unsigned per_tile = Rows * groups;
+        assert(per_tile % 32 == 0);
+        for (unsigned row = 0; row < 2 * Rows; ++row) {
+            for (unsigned g = 0; g < groups; ++g) {
+                unsigned packed = weight_group<Rows>(row, groups, g);
+                assert(packed / per_tile == row / Rows);
+                assert(packed % Rows == row % Rows);
+                assert(packed / Rows % groups == g);
+            }
+        }
+    }
+}
 } // namespace
 
 int main() {
+    check_projection_layout<kProjectionRows>();
+    check_projection_layout<64>();
+    check_projection_layout<16>();
     for (unsigned m : {1u, 2u, 4u, 8u, 15u, 16u, 17u}) {
         check_gemm_case(m, 16, 512, 0, 0, 0);
         check_gemm_case(m, 13, 512, 32, 3, 7);
