@@ -122,14 +122,21 @@ build-native-hip/muse-run --model .local/glimmer-target.mi50 --capacity 8192 --i
 .venv/bin/python -m tools.fetch_assistant .local/assistant
 .venv/bin/python -m tools.convert_assistant .local/assistant .local/glimmer-assistant.mi50 --target-config .local/target/config.json
 
-# Đo kernel W4A16/BF16 BF16-exact và kiểm parity greedy + rollback + benchmark DFlash-2
+# Đo kernel W4A16/BF16 BF16-exact, GEMM small-M và verify attention
 unset HSA_OVERRIDE_GFX_VERSION
 build-native-hip/muse-w4a16
-build-native-hip/muse-run --model .local/glimmer-target.mi50 --assistant .local/glimmer-assistant.mi50 --capacity 8192 --max-tokens 64 --ids 200000,40,104,324,10733,159276,1556,198 --test-dflash
-build-native-hip/muse-run --model .local/glimmer-target.mi50 --assistant .local/glimmer-assistant.mi50 --capacity 8192 --max-tokens 128 --ids <ids> --bench-dflash
+build-native-hip/muse-gemm --check-interleaved
+build-native-hip/muse-gemm --bench-smallm
+build-native-hip/muse-attn --bench-verify
+build-native-hip/muse-run --model .local/glimmer-target.mi50 --assistant .local/glimmer-assistant.mi50 --capacity 8192 --max-tokens 64 --adaptive-split-k --ids 200000,40,104,324,10733,159276,1556,198 --test-dflash
+build-native-hip/muse-run --model .local/glimmer-target.mi50 --assistant .local/glimmer-assistant.mi50 --capacity 8192 --chunk 512 --max-tokens 128 --adaptive-split-k --draft-block adaptive --ids <ids> --bench-dflash
+
+# Bật DFlash-2 trực tiếp trong --serve / HTTP gateway (mặc định --draft-block adaptive)
+.venv/bin/python -m tools.server --capacity 32768 --chunk 512 --adaptive-split-k \
+  --assistant .local/glimmer-assistant.mi50 --draft-block adaptive --warmup
 ~~~
 
-Kết quả kiểm chứng được lưu tại [p5-w4a16-mi50.json](results/p5-w4a16-mi50.json), [p5-dflash-parity-mi50.json](results/p5-dflash-parity-mi50.json) và [p5-dflash-bench-mi50.json](results/p5-dflash-bench-mi50.json). Target độc lập giữ làm mặc định (`--assistant` bật opt-in, đạt **56,53 tok/s** ở `block=16` và **54,31 tok/s** ở `block=8` trên sinh mã Python).
+Kết quả nền ban đầu (`P5`) được lưu tại [p5-w4a16-mi50.json](results/p5-w4a16-mi50.json), [p5-dflash-parity-mi50.json](results/p5-dflash-parity-mi50.json) và [p5-dflash-bench-mi50.json](results/p5-dflash-bench-mi50.json). Sau tối ưu `P10-01..P10-06` ([p10-04](results/p10-04-dflash-after-mi50.json), [p10-05](results/p10-05-serve-dflash-mi50.json), [p10-06](results/p10-06-verify-gemm16-fa2v-mi50.json)), DFlash-2 vẫn opt-in qua `--assistant` (hỗ trợ `--draft-block {adaptive,16,8,4}`), đạt **92,31 tok/s** (fixed) / **123,89–135,70 tok/s** (adaptive) trên sinh mã Python ngắn và **159,46 tok/s** (`3,96×` standalone `40,22 tok/s`, `greedy_exact_match=true`) tại ngữ cảnh thực **16K**. Trong `--serve`, `bench_agent.py --max-tokens 64` tăng từ `43,21 → 74,93 tok/s` (`1,73×`, `-27,0%` tổng thời gian).
 
 ## Kiểm và đánh giá LoRA trên MI50 (`--adapter`)
 
