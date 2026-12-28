@@ -269,7 +269,7 @@ int main(int argc, char **argv) {
         int capacity = 8192;
         int chunk = 128;
         int probe_pos = -1;
-        bool probe_prefill = false;
+        bool probe_prefill = false, probe_generation = false;
         float temp = 0.0f;
         int top_k = 0;
         float top_p = 1.0f;
@@ -365,6 +365,8 @@ int main(int argc, char **argv) {
                 capacity = std::stoi(need("--capacity"));
             else if (arg == "--chunk")
                 chunk = std::stoi(need("--chunk"));
+            else if (arg == "--probe-generation")
+                probe_generation = true;
             else if (arg == "--probe-prefill")
                 probe_prefill = true;
             else if (arg == "--probe-pos")
@@ -495,6 +497,12 @@ int main(int argc, char **argv) {
             throw std::invalid_argument("only --mode grouped is supported (ADR-0001)");
         KvMode kv_mode = parse_kv_mode(kv_mode_str);
         std::vector<int> ids = ids_str.empty() ? std::vector<int>{200000} : parse_ids(ids_str);
+        if (probe_generation && (serve || probe_prefill || verify_cache_tokens || temp != 0 ||
+                                 max_tokens < 2 || probe_pos < DFlashDrafter::kWindow ||
+                                 probe_pos > capacity - max_tokens || ids.size() < DFlashDrafter::kWindow ||
+                                 ids.size() > size_t(probe_pos)))
+            throw std::invalid_argument("--probe-generation requires greedy, --probe-pos, at least "
+                                        "2048 suffix IDs and room for generation");
         SamplerConfig sampler{temp, top_k, top_p, seed};
         const SpeculationOptions speculation{
             .adaptive_block = serve && !draft_block_set ? true : draft_adaptive,
@@ -534,6 +542,30 @@ int main(int argc, char **argv) {
                       << ",\"vram_hits\":" << vc.vram_hits
                       << ",\"ram_hits\":" << vc.ram_hits
                       << ",\"vram_demotions\":" << vc.demotions << "}" << std::endl;
+            return 0;
+        }
+        if (probe_generation) {
+            std::unique_ptr<DFlashDrafter> drafter;
+            if (!assistant_path.empty())
+                drafter = std::make_unique<DFlashDrafter>(
+                    assistant_path, engine.embed_codes(), engine.embed_meta(), engine.lm_head_codes(),
+                    engine.lm_head_meta(), engine.stream_handle(), verify_sha);
+            int suffix = int(ids.size());
+            ids.insert(ids.begin(), probe_pos - suffix, 0);
+            engine.seed_generation_probe(ids, suffix, max_tokens, drafter.get());
+            RunStats run{};
+            DFlashStats spec{};
+            std::vector<int> output;
+            if (drafter || prompt_lookup)
+                output = engine.generate_speculative(drafter.get(), ids, max_tokens, draft_block,
+                                                     sampler, speculation, &spec, &run);
+            else
+                output = engine.generate_tokens(ids, max_tokens, sampler, &run);
+            std::string extra = ",\"synthetic_prefix_tokens\":" + std::to_string(probe_pos - suffix);
+            if (drafter || prompt_lookup)
+                extra += speculation_json(spec) + ",\"cycles\":" + std::to_string(spec.cycles) +
+                         ",\"accepted_drafts\":" + std::to_string(spec.total_accepted_drafts);
+            print_bench_json(std::cout, mode_str, capacity, chunk, run, output, extra);
             return 0;
         }
         if (probe_prefill) {

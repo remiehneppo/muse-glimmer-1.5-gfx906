@@ -38,6 +38,8 @@ Phụ thuộc: P14-02
 
 Bằng chứng: `DraftCosts` trong `src/prompt_lookup.hpp` và đo thời gian từng chu kỳ trong `src/engine.hpp`. Khi bypass 16 bước, bỏ qua cả tra cứu CPU và cập nhật chỉ mục bù khi tiếp tục.
 
+Đo bổ sung: [so sánh nguồn draft với KV tổng hợp tại 128K và 256K](../results/mi50-p14.md). Chưa nghiệm thu trên coding hỗn hợp.
+
 ## P14-04
 
 **Checkpoint khi sửa prompt (T2)**

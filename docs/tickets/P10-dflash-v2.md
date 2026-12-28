@@ -67,6 +67,8 @@ Bằng chứng: 28/12/2026 · Sau `P10-04` (`4985f41`), tích hợp `P10-05` ([p
 
 ## P10-06
 
+Cập nhật P14 · Kết quả FA2 verify bên dưới thuộc bản thử trước. [Probe 256K](../results/mi50-p14.md) phát hiện sai khác greedy. Engine hiện giữ FA2 cho prefill và xác minh draft theo lịch decode của target.
+
 **Tối ưu small-M GEMM dispatch (1-barrier + `gate_up` prefetch) và hybrid Global Q4 FA2 verify (`pos >= 8K`)**
 
 Phụ thuộc: P10-05

@@ -227,3 +227,16 @@ python3 -m tools.eval_attention_quality --mode needle --lengths 8192 32768 13107
 # 5. Chụp mốc tham chiếu mới nhất trên HEAD cho DFlash-2 (Q4), LoRA và startup
 python3 -m tools.bench_baselines --suite all --out docs/results/baselines-mi50.json
 ```
+
+### So sánh speculative decode ở 128K và 256K
+
+```bash
+unset HSA_OVERRIDE_GFX_VERSION
+.venv/bin/python -m tools.probe_speculation
+```
+
+Công cụ chạy target, lookup, DFlash adaptive và hybrid (lookup + DFlash với policy cost) mỗi chế độ một lần cho từng độ dài. Dùng `--sizes 131072 --modes hybrid` để chỉ so target với hybrid ở 128K. Mỗi dòng lưu ID đầu ra và SHA-256 của phần cuối prompt. Công cụ dừng khi chuỗi greedy lệch hoặc số token prefill sai.
+
+`muse-run --probe-generation --probe-pos N` nhận phần cuối prompt qua `--ids`. N là số token của toàn prompt trước khi sinh. Engine khởi tạo KV trung tính và ID 0 cho phần đầu, sau đó forward toàn bộ ID đã cung cấp ở vị trí tuyệt đối. Cần ít nhất 2.048 ID để ghi đủ ring của assistant trước khi draft. Chỉ dùng cho CLI greedy, không dùng với `--serve` hay `--probe-prefill`.
+
+Mặc định lấy 2.048 ID cuối của workload `complete` 8K đã ghim. TTFT chỉ bao gồm xử lý phần cuối và lấy token đầu. KV tổng hợp có thể làm đầu ra lặp và tăng tỷ lệ chấp nhận draft. Dùng kết quả để kiểm tra cơ chế và chi phí decode. Đánh giá chất lượng hoặc tốc độ coding thực tế cần prompt nạp đầy đủ.

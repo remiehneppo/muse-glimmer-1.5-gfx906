@@ -286,15 +286,14 @@ class MuseEngine {
     template <typename KV>
     void attend(const float *q, const KV *k, const KV *v, const float *qkvg, float *out, float *pm,
                 float *pl, float *po, int pos, int m, const int32_t *device_pos, int slots, bool local,
-                int splits, bool fast_prefill = false, bool verify_wave = false,
-                bool exact_verify = false) {
+                int splits, bool fast_prefill = false, bool verify = false) {
         if (m > 1) {
-            if (verify_wave && adaptive_split_k_ && splits > 1) {
+            if (verify && adaptive_split_k_ && splits > 1) {
                 launch_wave_attention_verify(stream_.handle, q, k, v, pm, pl, po, pos, m, slots,
                                              local, splits);
                 return;
             }
-            if (exact_verify) {
+            if (verify) {
                 hipLaunchKernelGGL(ordered_attention<KV>, dim3(kNumQHeads, m, splits),
                                    kOrderedThreads<KV>, 0, stream_.handle, q, k, v,
                                    splits == 1 ? qkvg : nullptr, out, pm, pl, po,
@@ -639,7 +638,7 @@ public:
     bool forward_chunk(int pos, std::span<const int> ids, bool all_logits = false,
                        TraceData *trace = nullptr, uint16_t *d_taps_out = nullptr,
                        int32_t *d_verify_preds_out = nullptr, bool ids_on_device = false,
-                       int device_m = 0, bool exact_verify = false) {
+                       int device_m = 0) {
         int32_t *d_ids = scratch_ptr<int32_t>(ws_.off_ids);
         int m = 0;
         if (ids_on_device) {
@@ -749,17 +748,11 @@ public:
                     }
                     auto *gate = d_qkvg + first * kQkvgCols;
                     auto *out = d_attn_out + first * kNumQHeads * kHeadDim;
-                    const bool use_fa2_verify = verify && !exact_verify && !local && kv_mode_ == KvMode::GlobalQ4 &&
-                                                adaptive_split_k_ && (pos + first) >= 8192 &&
-                                                count >= 4;
-                    if (use_fa2_verify) {
-                        int fa2_sp = (count >= 16) ? 64 : ((count >= 8) ? 128 : 256);
-                        splits = std::min(schedule.global, fa2_sp);
-                    }
+                    // FA2 changes the reduction order and can flip greedy argmax.
+                    // All draft sources must use the same partitions as M=1.
                     attend(d_q + first * kNumQHeads * kHeadDim, keys, values, gate, out,
                            d_pm, d_pl, d_po, pos + first, count, nullptr, slots, local, splits,
-                           (adaptive_split_k_ && !verify) || use_fa2_verify,
-                           verify && !use_fa2_verify, exact_verify && verify);
+                           adaptive_split_k_ && !verify, verify);
                     if (splits > 1) {
                         hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, count), kHeadDim,
                                            0, stream_.handle, d_pm, d_pl, d_po, gate, out, count,
@@ -1786,6 +1779,25 @@ public:
         HIP(hipStreamSynchronize(stream_.handle));
     }
 
+    // For a single isolated CLI probe only. The synthetic portion has neutral KV
+    // and no logits. Forward a full real window before any assistant reads it.
+    void seed_generation_probe(std::span<const int> prompt, int suffix, int limit,
+                               DFlashDrafter *drafter) {
+        plan_.validate(0, prompt, limit);
+        if (suffix < DFlashDrafter::kWindow || size_t(suffix) > prompt.size())
+            throw std::invalid_argument("generation probe needs a full assistant window");
+        seed_probe_kv();
+        prefix_.prepare(prefix_key(), prompt, limit);
+        auto synthetic = prompt.first(prompt.size() - suffix);
+        while (!synthetic.empty()) {
+            auto part = synthetic.first(std::min(synthetic.size(), size_t(plan_.chunk)));
+            prefix_.forward(part, [](int, std::span<const int>) { return false; });
+            synthetic = synthetic.subspan(part.size());
+        }
+        if (drafter)
+            drafter->set_ctx_len(prefix_.position());
+    }
+
     DecodeProfile bench_decode_at(int target_pos, int token_id, int steps = 8) {
         if (target_pos < 0 || steps <= 0 || target_pos >= plan_.capacity - steps)
             throw std::invalid_argument("invalid bench_decode_at position or step count");
@@ -2136,7 +2148,7 @@ public:
                 auto host_ids = device_draft ? std::span<const int>{} : std::span<const int>(verify_ids);
                 bool logits = forward_chunk(verify_pos, host_ids, true, nullptr, d_taps,
                                             d_dflash_batch_preds_.as<int32_t>(), device_draft,
-                                            cur_block, lookup || cost_policy);
+                                            cur_block);
                 if (gpu_timing)
                     HIP(hipEventRecord(ev_v1.handle, stream_.handle));
                 if (device_draft)

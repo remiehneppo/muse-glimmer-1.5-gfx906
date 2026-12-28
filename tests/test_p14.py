@@ -56,3 +56,16 @@ class P14Tests(unittest.TestCase):
             self.assertEqual(edit["saved_pct"], -2)
             self.assertEqual(lookup["saved_pct"], 5)
             self.assertEqual(lookup["decode_ratio"], 2)
+
+    def test_speculative_probe_checks_suffix_and_every_output_id(self):
+        from tools.probe_speculation import check_run
+
+        row = dict(prompt_tokens=131072, synthetic_prefix_tokens=129024, prefill_tokens_run=2048,
+                   generated_tokens=3, out_ids=[1, 2, 3])
+        ids = check_run(row, 131072, 2048, None)
+        self.assertEqual(ids, [1, 2, 3])
+        for change in (dict(prefill_tokens_run=131072), dict(synthetic_prefix_tokens=0),
+                       dict(prompt_tokens=262144), dict(out_ids=[1, 4, 3]),
+                       dict(generated_tokens=2), dict(out_ids=[], generated_tokens=0)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check_run({**row, **change}, 131072, 2048, ids)
