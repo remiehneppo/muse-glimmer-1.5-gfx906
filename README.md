@@ -17,9 +17,10 @@ Chạy nhanh trên MI50 (sau khi build `build-native-hip`, mặc định `--mode
 uv run --no-project --with tokenizers==0.23.3 python tools/chat.py --interactive --max-tokens 64
 ~~~
 
-Các hạng mục đã xong: hoàn thành **Target P0–P4 (55/55 ticket)** theo chuẩn Meta QAT gốc (bỏ qua đối chứng Unsloth Q4_K theo chỉ đạo người dùng), **DFlash-2 tùy chọn (`P5`, 8/8 ticket)**, **Profiling (`P6-01`)** và **LoRA tùy chọn trên MI50 (`P7`, 5/5 ticket)** — tổng **69/70 ticket** ở giai đoạn nền tảng (`P6-02` chủ động giữ đóng sau kết luận của `P6-01` rằng chi phí điều phối chỉ còn ~2,8 ms/tok < 9%). **6 trụ cột tối ưu tài nguyên MI50 (`P8`–`P13`, 31 ticket)** được theo dõi trong [Lộ trình tối ưu MI50](docs/MI50_OPTIMIZATION_ROADMAP.md).
+Các hạng mục đã xong: hoàn thành **Target P0–P4 (55/55 ticket)** theo chuẩn Meta QAT gốc (bỏ qua đối chứng Unsloth Q4_K theo chỉ đạo người dùng), **DFlash-2 tùy chọn (`P5`, 8/8 ticket)**, **Profiling (`P6-01`)** và **LoRA tùy chọn trên MI50 (`P7`, 5/5 ticket)** — tổng **69/70 ticket** ở giai đoạn nền tảng (`P6-02` chủ động giữ đóng sau kết luận của `P6-01` rằng chi phí điều phối chỉ còn ~2,8 ms/tok < 9%). **7 trụ cột tối ưu tài nguyên MI50 (`P8`–`P14`, 39 ticket)** được theo dõi trong [Lộ trình tối ưu MI50](docs/MI50_OPTIMIZATION_ROADMAP.md).
 
-- **DFlash-2 W4A16 tùy chọn (`--assistant .local/glimmer-assistant.mi50 --draft-block adaptive`, `P10-01..07`)**: tích hợp vào `--serve` và `tools/server.py`, hỗ trợ LoRA khi chạy greedy, dùng target đơn cho request non-greedy; khớp greedy **100%** qua biên ring SWA-2048. Đạt **`131,66–148,54 tok/s`** (**`2,99–3,37×`**) trên mã Python ngắn, **`159,46 tok/s`** (**`3,96×`**) tại ngữ cảnh thực `16K`; trong `--serve` kết hợp `--kv-cache-vram-mib 4096` đạt **`81,03 tok/s`** (`s=1`, `max_tokens=64`) và **`42,58–42,78 tok/s`** (`max_tokens=2`, short-tail guard) ([p10-06](docs/results/p10-06-verify-gemm16-fa2v-mi50.json), [p10-07](docs/results/p10-07-dflash-quickwins-mi50.json)).
+- **DFlash-2 W4A16** bật bằng `--assistant .local/glimmer-assistant.mi50 --draft-block adaptive`. Gateway hỗ trợ LoRA trên target khi chạy greedy. Với sampling non-greedy, target tự sinh token. Từ `c722bf8`, target xác minh draft theo lịch attention của decode từng token sau khi phát hiện FA2 verify làm lệch token thứ ba ở 256K. FA2 vẫn dùng cho prefill. Các số đo [P10-06](docs/results/p10-06-verify-gemm16-fa2v-mi50.json) và [P10-07](docs/results/p10-07-dflash-quickwins-mi50.json) có trước bản sửa.
+- **[Probe P14 ở 128K và 256K](docs/results/mi50-p14.md)** cho thấy lookup, DFlash-2 và hybrid đều khớp 64 token greedy với target sau sửa. Probe chỉ nạp 2.048 ID cuối trên KV tổng hợp và sinh chuỗi lặp. Chưa đủ dữ liệu để chọn mặc định cho coding thực tế. [Cách đo lại](docs/BUILD.md#so-sánh-speculative-decode-ở-128k-và-256k).
 
 - **Gateway OpenAI-compatible cho coding agent (`tools/server.py`)**: `/v1/chat/completions`, `/v1/responses`, `/v1/models` kiểm chứng bằng `openai` SDK (error envelope chuẩn, `tool_choice`, `stop`, `json_object`/`json_schema`, `prompt_cache_key` tùy ý, `--allow-anonymous`, CORS). Kèm **dashboard giám sát trực tiếp** tại `http://127.0.0.1:8000/dashboard` (request, DFlash-2, KV cache L1/L2, telemetry MI50 và RAS ECC) — xem [SESSION_CACHE.md](docs/SESSION_CACHE.md).
 
@@ -29,7 +30,7 @@ Các hạng mục đã xong: hoàn thành **Target P0–P4 (55/55 ticket)** theo
 | Xem code hiện có và thiết kế dự kiến | [Kiến trúc](docs/ARCHITECTURE.md) |
 | Chọn việc tiếp theo và ghi bằng chứng | [Bảng tiến độ](docs/tickets/README.md) |
 | Xem thứ tự triển khai và cách đo | [Kế hoạch P0–P14](docs/IMPLEMENTATION_PLAN.md) |
-| Lộ trình tối ưu phần cứng MI50 (`P8`–`P13`) | [Tối ưu MI50 P8–P13](docs/MI50_OPTIMIZATION_ROADMAP.md) |
+| Lộ trình tối ưu phần cứng MI50 (`P8`–`P14`) | [Tối ưu MI50 P8–P14](docs/MI50_OPTIMIZATION_ROADMAP.md) |
 | Tối ưu một coding agent, đo sửa prompt và decode 128K–256K | [P14](docs/MI50_SINGLE_AGENT_OPTIMIZATION_PLAN.md) · [Kết quả MI50](docs/results/mi50-p14.md) |
 | Quyết định kiến trúc (`ADR-0001`..`ADR-0003`) | [Chỉ mục ADR](docs/adr/README.md) |
 | Đối chiếu tốc độ & điểm nghẽn với `llama.cpp` | [Benchmark vs llama.cpp](docs/BENCHMARK_VS_LLAMACPP.md) |

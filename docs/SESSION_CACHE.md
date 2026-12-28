@@ -115,6 +115,8 @@ MI50 32 GiB, grouped W4A8 Meta QAT, global Q4, local FP16, chunk 512 và adaptiv
 | 16 | 23,25 | 6.821 | 7.703 |
 | 32 | 45,56 | 14.099 | 14.987 |
 
+Các phép đo P10 dưới đây có trước bản sửa `c722bf8`. Khi so hiệu năng phiên dài, dùng cùng lịch xác minh draft và kiểm tra ID greedy với target. Xem [kết quả P14](results/mi50-p14.md).
+
 ### Tích hợp DFlash-2 trong `--serve` (`P10-05`, 28/12/2026)
 
 [p10-05-serve-dflash-mi50.json](results/p10-05-serve-dflash-mi50.json) xác minh `all_greedy_exact_match=true`, `stream_exact=true`, cô lập hoàn toàn khi request non-greedy (`A3_nongreedy`: `dflash=false`) hoặc gắn LoRA trong phiên bản P10-05 ban đầu. Hiện nay greedy hỗ trợ LoRA trên target và snapshot assistant dùng chung khóa adapter với target. `B1/B2` đạt **`123,61–124,06 tok/s`** (`2,87–2,89×` so với standalone `42,82–43,19 tok/s`). Với `tools/bench_agent.py --max-tokens 64`:

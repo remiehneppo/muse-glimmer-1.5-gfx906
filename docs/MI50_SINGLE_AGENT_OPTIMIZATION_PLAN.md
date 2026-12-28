@@ -18,6 +18,12 @@ Giữ mặc định. Bật riêng `--prompt-lookup`, `--draft-policy cost`, `--a
 
 Giữ SHA-256 Meta QAT, fixed byte-exact, greedy 100% cùng lịch. Kiểm SWA wrap, split, reject/all accept, EOS, stream, cancel và restore. Thay đổi thứ tự FP32 chỉ sau `--adaptive-split-k`, cần KL, PPL, top-1 và needle recall trước khi đổi mặc định. Wave64, zero spill, giữ nguyên xung/VBIOS/178 W, một GPU, một phiên. Chỉ giữ khi tăng ≥2% toàn tác vụ hoặc giảm ≥5% kernel kèm cải thiện toàn tác vụ lặp lại và hồi quy đối chứng ≤2%. Đo tổ hợp trực tiếp.
 
+## Trạng thái sau `c722bf8`
+
+[Probe speculative decode](results/mi50-p14-speculation.jsonl) phát hiện sai lệch greedy ở 256K. Đã chuyển xác minh DFlash-2 sang cùng lịch attention với target. [Báo cáo](results/mi50-p14.md) ghi riêng kết quả trước và sau sửa. Dùng `.venv/bin/python -m tools.probe_speculation` để kiểm tra nhanh hai mốc 128K và 256K.
+
+Ma trận đầy đủ ở P14-01 đã dừng. P14-03 còn cần kiểm tra trên đầu ra ít lặp trước khi quyết định ưu tiên lookup trong hybrid. Giữ các tùy chọn P14 tắt mặc định.
+
 ## P14-01 · Benchmark coding agent (T1)
 
 Cố định ID cho đọc repo, completion, sửa hàm, diff, JSON tool và nhiều lượt có tool result ở 8K, 32K, 64K, 128K. Đo target, DFlash adaptive và từng ứng viên. Chạy ba vòng ABBA ngắn, hai lần nạp đầy đủ mỗi cấu hình dài và probe 256K, 1M. Ghi TTFT, prefill, decode p50/p95, thời gian tác vụ, VRAM, W, token/J, KV reuse, trace 52 layer, VALU, HBM, VGPR, LDS và dispatch.
