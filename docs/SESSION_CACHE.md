@@ -7,9 +7,9 @@ Từ thư mục gốc đã build `muse-run`, đặt model ở `.local/glimmer-ta
 ```bash
 uv pip install -r tools/requirements-server.txt
 export MUSE_API_KEYS="$(.venv/bin/python -c 'import secrets; print(secrets.token_hex(32))')=project_a"
-.venv/bin/python -m tools.server --capacity 32768 --chunk 512 --adaptive-split-k --warmup
+.venv/bin/python -m tools.server --capacity 32768 --chunk 512 --adaptive-split-k --kv-cache-vram-mib 4096 --warmup
 # Bật DFlash-2 tùy chọn (mặc định --draft-block adaptive, chọn {adaptive,16,8,4}):
-.venv/bin/python -m tools.server --capacity 32768 --chunk 512 --adaptive-split-k \
+.venv/bin/python -m tools.server --capacity 32768 --chunk 512 --adaptive-split-k --kv-cache-vram-mib 4096 \
   --assistant .local/glimmer-assistant.mi50 --draft-block adaptive --warmup
 ```
 
@@ -35,7 +35,7 @@ Có thể thay biến môi trường bằng `--api-keys-file keys.json` chứa �
 build-native-hip/muse-run --model .local/glimmer-target.mi50 --serve \
   --capacity 32768 --chunk 512 --adaptive-split-k \
   --assistant .local/glimmer-assistant.mi50 --draft-block adaptive \
-  --kv-cache-ram-mib 16384 --kv-cache-max-sessions 32 \
+  --kv-cache-vram-mib 4096 --kv-cache-ram-mib 16384 --kv-cache-max-sessions 32 \
   --kv-cache-policy lru --kv-cache-compression native \
   --kv-cache-block-tokens 512 --kv-cache-checkpoint-tokens 4096 --kv-cache-min-tokens 512
 ```
@@ -108,6 +108,17 @@ Số liệu [p11-02-03-vram-cache-mi50.json](results/p11-02-03-vram-cache-mi50.j
 | 128K L2 RAM (synthetic) | 627,0 MB | 780 ms* | **53,890 ms** | **11,64 GB/s** |
 | 128K L1 VRAM (synthetic) | 627,0 MB | 2,115 ms | **2,483 ms** | **`505 GB/s` eff. D2D (`21,7×` nhanh hơn L2)** |
 | 4K L1 VRAM (prefill thật) | 98,8 MB | 0,374 ms | **0,732 ms** | `cache_exact=true` |
+
+### Kết hợp DFlash-2 quick-wins + L1 HBM2 Session Pool (`P10-07 + P11-03`, 28/12/2026)
+
+Đo `tools/bench_agent.py --assistant .local/glimmer-assistant.mi50 --vram-mib 4096` ([p10-07-dflash-quickwins-mi50.json](results/p10-07-dflash-quickwins-mi50.json)):
+
+| Kịch bản | Phiên | Elapsed | Restore p50 / p95 | Save p50 / p95 | Decode tok/s p50 / p95 |
+|---|---:|---:|---:|---:|---:|
+| `--max-tokens 64` | 1 | 3,354 s | 0,175 / 0,175 ms | 0,380 / 0,380 ms | **81,03 / 81,03** (`+8,1%` vs `P10-05`) |
+| `--max-tokens 64` | 4 | 11,918 s | 0,172 / 0,176 ms | 0,395 / 0,404 ms | **70,10 / 80,82** (`+8,2%` vs `P10-05`) |
+| `--max-tokens 2` (short-tail guard) | 1 | 2,184 s | 0,000 / 0,000 ms | 0,226 / 0,226 ms | **42,58 / 42,58** (`3,55×` vs `~11,98`) |
+| `--max-tokens 2` (short-tail guard) | 4 | 5,966 s | 0,168 / 0,169 ms | 0,397 / 0,400 ms | **42,63 / 42,78** |
 
 ## Kiểm tra lại
 

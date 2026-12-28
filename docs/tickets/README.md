@@ -20,13 +20,13 @@ Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối đ
 | [P7 · LoRA tùy chọn cho target](P7-adapters.md) | 5/5 | 15/15 | — |
 | [P8 · Tối ưu trần decode M=1 và LoRA đa-CU](P8-decode-and-lora.md) | 0/4 | 4/12 | [P8-01](P8-decode-and-lora.md#p8-01), [P8-02](P8-decode-and-lora.md#p8-02), [P8-04](P8-decode-and-lora.md#p8-04) |
 | [P9 · Attention ngữ cảnh dài fdot2 và TileQ](P9-long-context-attention.md) | 3/8 | 11/24 | [P9-01](P9-long-context-attention.md#p9-01), [P9-06](P9-long-context-attention.md#p9-06), [P9-07](P9-long-context-attention.md#p9-07), [P9-08](P9-long-context-attention.md#p9-08) |
-| [P10 · Đại tu DFlash-2 v2 và tích hợp serve](P10-dflash-v2.md) | 0/6 | 12/18 | [P10-01](P10-dflash-v2.md#p10-01), [P10-02](P10-dflash-v2.md#p10-02) |
+| [P10 · Đại tu DFlash-2 v2 và tích hợp serve](P10-dflash-v2.md) | 7/7 | 21/21 | — |
 | [P11 · Cache KV tầng VRAM và batched decode](P11-vram-cache-and-batching.md) | 3/5 | 9/15 | [P11-04](P11-vram-cache-and-batching.md#p11-04) |
 | [P12 · Occupancy GEMM và container v2](P12-gemm-occupancy-and-container-v2.md) | 2/4 | 6/12 | [P12-02](P12-gemm-occupancy-and-container-v2.md#p12-02) |
 | [P13 · Quản lý điện năng 178W và xung nhịp MI50](P13-mi50-power-and-clocks.md) | 1/3 | 3/9 | [P13-02](P13-mi50-power-and-clocks.md#p13-02) |
 | **Target P0–P4** | **55/55** | **165/165** | |
 | **Tùy chọn P5–P7** | **14/15** | **42/45** | |
-| **Tối ưu MI50 P8–P13** | **9/30** | **45/90** | |
+| **Tối ưu MI50 P8–P13** | **16/31** | **54/93** | |
 
 - [P6-02](P6-persistent.md#p6-02) · Dừng theo kết quả P6-01 (chi phí điều phối < 9% / ~2,8 ms; ưu tiên P5 DFlash-2).
 
