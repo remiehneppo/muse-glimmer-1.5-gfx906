@@ -225,6 +225,8 @@ void print_dflash_stats_json(std::ostream &os, const DFlashStats &st, bool greed
        << ",\"draft_selector_ms\":" << st.draft_selector_ms
        << ",\"target_verify_ms\":" << st.target_verify_ms
        << ",\"rollback_ms\":" << st.rollback_ms
+       << ",\"bypass_steps\":" << st.bypass_steps
+       << ",\"block_transitions\":" << st.block_transitions
        << ",\"peak_vram_mib\":" << (st.peak_vram_bytes >> 20)
        << ",\"greedy_exact_match\":" << (greedy_exact ? "true" : "false") << "}";
 }
@@ -248,6 +250,7 @@ int main(int argc, char **argv) {
         bool startup_breakdown = false;
         bool direct_io = false;
         int draft_block = 16;
+        bool draft_adaptive = false;
         int max_tokens = 32;
         int capacity = 8192;
         int chunk = 128;
@@ -313,8 +316,16 @@ int main(int argc, char **argv) {
                 adapters_dir = need("--adapters-dir");
             else if (arg == "--adapter-strength")
                 adapter_strength = std::stof(need("--adapter-strength"));
-            else if (arg == "--draft-block")
-                draft_block = std::stoi(need("--draft-block"));
+            else if (arg == "--draft-block") {
+                std::string val = need("--draft-block");
+                if (val == "adaptive" || val == "0") {
+                    draft_block = 16;
+                    draft_adaptive = true;
+                } else {
+                    draft_block = std::stoi(val);
+                    draft_adaptive = false;
+                }
+            }
             else if (arg == "--mode")
                 mode_str = need("--mode");
             else if (arg == "--kv-mode")
@@ -1298,8 +1309,8 @@ int main(int argc, char **argv) {
                 engine.reset();
                 auto ref_b16 = engine.generate_tokens(ids, max_tokens, SamplerConfig{});
 
-                // 3. Normal DFlash block=16, block=8, and block=4 parity
-                DFlashStats st16{}, st8{}, st4{};
+                // 3. Normal DFlash block=16, block=8, block=4, and adaptive EMA parity
+                DFlashStats st16{}, st8{}, st4{}, st_adapt{}, st_adapt_forced{};
                 auto out16 =
                     engine.generate_tokens_dflash(drafter, ids, max_tokens, 16, SamplerConfig{}, &st16);
                 if (out16 != ref_b16)
@@ -1312,6 +1323,32 @@ int main(int argc, char **argv) {
                     engine.generate_tokens_dflash(drafter, ids, max_tokens, 4, SamplerConfig{}, &st4);
                 if (out4 != ref_b16)
                     throw std::runtime_error("DFlash block=4 greedy parity mismatch");
+                auto out_adapt = engine.generate_tokens_dflash(drafter, ids, max_tokens, 16,
+                                                               SamplerConfig{}, &st_adapt, nullptr,
+                                                               true);
+                if (out_adapt != ref_b16)
+                    throw std::runtime_error("DFlash adaptive EMA greedy parity mismatch");
+                {
+                    int bad_tok = (ref_b16.size() > 1 && ref_b16[1] == 0) ? 1 : 0;
+                    std::vector<std::vector<int>> adapt_fc{
+                        std::vector<int>(15, bad_tok),
+                        std::vector<int>(15, bad_tok),
+                        std::vector<int>(7, bad_tok),
+                        std::vector<int>(7, bad_tok),
+                        std::vector<int>(3, bad_tok),
+                        std::vector<int>(3, bad_tok),
+                    };
+                    auto out_adapt_fc = engine.generate_tokens_dflash(
+                        drafter, ids, max_tokens, 16, SamplerConfig{}, &st_adapt_forced, &adapt_fc,
+                        true);
+                    if (out_adapt_fc != ref_b16)
+                        throw std::runtime_error(
+                            "DFlash adaptive forced transition parity mismatch");
+                    if (st_adapt_forced.bypass_steps < AdaptiveDraftPolicy::kBypassSteps ||
+                        st_adapt_forced.block_transitions < 4)
+                        throw std::runtime_error(
+                            "DFlash adaptive forced run did not hit bypass transition");
+                }
                 if (drafter.graph_replays() <= 0)
                     throw std::runtime_error("DFlash HIP Graph did not replay");
 
@@ -1374,7 +1411,10 @@ int main(int argc, char **argv) {
                 print_dflash_stats_json(std::cout, st8, true);
                 std::cout << ",\"block4\":";
                 print_dflash_stats_json(std::cout, st4, true);
-                std::cout << ",\"drafter_graph_captures\":" << drafter.graph_captures()
+                std::cout << ",\"adaptive\":";
+                print_dflash_stats_json(std::cout, st_adapt, true);
+                std::cout << ",\"adaptive_transitions_exact\":true"
+                          << ",\"drafter_graph_captures\":" << drafter.graph_captures()
                           << ",\"drafter_graph_replays\":" << drafter.graph_replays()
                           << ",\"ring_wrap_2048_exact\":true"
                           << ",\"ring_wrap_cycles\":" << sr.cycles
@@ -1397,6 +1437,12 @@ int main(int argc, char **argv) {
                     engine.generate_tokens_dflash(drafter, ids, max_tokens, 8, SamplerConfig{}, &df8);
                 bool eq8 = (out8 == base_out);
 
+                DFlashStats df_adapt{};
+                auto out_adapt = engine.generate_tokens_dflash(drafter, ids, max_tokens, 16,
+                                                               SamplerConfig{}, &df_adapt, nullptr,
+                                                               true);
+                bool eq_adapt = (out_adapt == base_out);
+
                 std::cout << std::fixed << std::setprecision(2)
                           << "{\"standalone\":{\"mode\":\"" << mode_str << "\",\"kv_mode\":\""
                           << kv_mode_str << "\",\"prompt_tokens\":" << base_st.prompt_tokens
@@ -1411,13 +1457,15 @@ int main(int argc, char **argv) {
                 print_dflash_stats_json(std::cout, df16, eq16);
                 std::cout << ",\"dflash_8\":";
                 print_dflash_stats_json(std::cout, df8, eq8);
+                std::cout << ",\"dflash_adaptive\":";
+                print_dflash_stats_json(std::cout, df_adapt, eq_adapt);
                 std::cout << "}\n";
-                return (eq16 && eq8) ? 0 : 1;
+                return (eq16 && eq8 && eq_adapt) ? 0 : 1;
             }
 
             DFlashStats dstats{};
             out_ids = engine.generate_tokens_dflash(drafter, ids, max_tokens, draft_block, sampler,
-                                                    &dstats);
+                                                    &dstats, nullptr, draft_adaptive);
             if (bench) {
                 print_dflash_stats_json(std::cout, dstats, true);
                 std::cout << "\n";

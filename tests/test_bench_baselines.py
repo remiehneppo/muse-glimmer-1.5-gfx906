@@ -23,11 +23,21 @@ class BenchBaselinesTests(unittest.TestCase):
                 "draft_head_ms": 60.0,
                 "target_verify_ms": 900.0,
             },
+            "dflash_adaptive": {
+                "decode_tok_s": 46.0,
+                "accept_rate": 0.42,
+                "greedy_exact_match": True,
+                "draft_fwd_ms": 120.0,
+                "draft_head_ms": 48.0,
+                "target_verify_ms": 800.0,
+            },
         }
         summary = bb.compute_dflash_summary(row)
         self.assertAlmostEqual(summary["dflash_16"]["speedup"], 2.0)
         self.assertAlmostEqual(summary["dflash_8"]["speedup"], 0.9091, places=4)
+        self.assertAlmostEqual(summary["dflash_adaptive"]["speedup"], 1.0455, places=4)
         self.assertTrue(summary["dflash_16"]["greedy_exact_match"])
+        self.assertTrue(summary["dflash_adaptive"]["greedy_exact_match"])
 
     def test_compute_lora_summary(self):
         row = {

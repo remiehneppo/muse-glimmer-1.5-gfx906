@@ -231,8 +231,22 @@ inline void launch_projection(hipStream_t stream, const uint32_t *codes, const P
                 vectors.template operator()<2>();
             else if (m == 3)
                 vectors.template operator()<3>();
-            else if (m == 4)
-                vectors.template operator()<4>();
+            else if (m == 4) {
+                if ((n % 32u) == 0u) {
+                    if (groups == 16u || groups == 78u)
+                        hipLaunchKernelGGL(
+                            HIP_KERNEL_NAME(gemm_splitg_smallm<4, 32, 1, 2, 4, 2, 4, true>),
+                            dim3(n / 32u), dim3(256), 0, stream, codes, params, a, stride_a_words,
+                            sums, stride_sums, sx, m, n, groups, out, stride_out);
+                    else
+                        hipLaunchKernelGGL(
+                            HIP_KERNEL_NAME(gemm_splitg_smallm<4, 32, 1, 2, 4, 2, 4, false>),
+                            dim3(n / 32u), dim3(256), 0, stream, codes, params, a, stride_a_words,
+                            sums, stride_sums, sx, m, n, groups, out, stride_out);
+                } else {
+                    vectors.template operator()<4>();
+                }
+            }
             else if (m <= 8) {
                 if ((n % 32u) == 0u) {
                     // In-block Split-K=4 keeps VGPR <= 51 (16 waves/CU) and bit-exact FP32 order.

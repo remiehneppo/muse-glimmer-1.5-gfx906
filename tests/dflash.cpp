@@ -24,6 +24,53 @@ int main() {
     assert(dflash_attn_splits(1025) == 16);
     assert(dflash_attn_splits(2064) == 16);
 
+    // Verify AdaptiveDraftPolicy hysteresis and 16 -> 8 -> 4 -> bypass -> 4 -> 8 -> 16 transitions
+    {
+        AdaptiveDraftPolicy pol(16);
+        assert(pol.current_block() == 16 && !pol.in_bypass());
+        // Hysteresis: single low cycle must not switch immediately.
+        pol.observe(0);
+        assert(pol.current_block() == 16);
+        // Second low cycle triggers 16 -> 8 with rescaled EMA.
+        pol.observe(0);
+        assert(pol.current_block() == 8 && pol.transitions == 1);
+        assert(pol.ema > 0.38f && pol.ema < 0.43f);
+
+        pol.observe(0);
+        assert(pol.current_block() == 8);
+        pol.observe(0);
+        assert(pol.current_block() == 4 && pol.transitions == 2);
+
+        pol.observe(0);
+        assert(pol.current_block() == 4 && !pol.in_bypass());
+        pol.observe(0);
+        assert(pol.in_bypass() && pol.bypass_remaining == AdaptiveDraftPolicy::kBypassSteps);
+        assert(pol.bypass_bursts == 1 && pol.transitions == 3);
+
+        for (int i = 0; i < AdaptiveDraftPolicy::kBypassSteps - 1; ++i) {
+            pol.consume_bypass_step();
+            assert(pol.in_bypass());
+        }
+        pol.consume_bypass_step();
+        assert(!pol.in_bypass() && pol.current_block() == 4 && pol.transitions == 4);
+
+        // High acceptance climbs back 4 -> 8 -> 16.
+        pol.observe(3);
+        assert(pol.current_block() == 4);
+        pol.observe(3);
+        assert(pol.current_block() == 8 && pol.transitions == 5);
+        pol.observe(7);
+        assert(pol.current_block() == 8);
+        pol.observe(7);
+        assert(pol.current_block() == 16 && pol.transitions == 6);
+
+        // Sustained high acceptance stays at 16.
+        pol.observe(12);
+        pol.observe(12);
+        pol.observe(15);
+        assert(pol.current_block() == 16 && !pol.in_bypass());
+    }
+
     std::cout << "dflash host tests PASS\n";
     return 0;
 }

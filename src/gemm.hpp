@@ -533,11 +533,11 @@ void gemm_splitg_smallm(const uint32_t *__restrict__ codes, const Params *__rest
     constexpr unsigned WaveThreads = ThreadsM * ThreadsN;
     static_assert(WaveThreads == 64);
     constexpr unsigned SubsPerWave = 4u / SplitG;
-    constexpr unsigned kASt = (TileM == 16) ? 24u : (TileM == 8) ? 12u : TileM;
+    constexpr unsigned kASt = (TileM == 16) ? 24u : (TileM == 8) ? 12u : 6u;
     constexpr unsigned kWG = kProjectionRows;
     constexpr unsigned kALoads = (TileM * 4u) / WaveThreads;
     constexpr unsigned kWLoads = (TileN * 2u) / WaveThreads;
-    static_assert(TileM * 4u % WaveThreads == 0 || TileM == 8);
+    static_assert(TileM * 4u % WaveThreads == 0 || TileM == 8 || TileM == 4);
     static_assert(TileN * 2u % WaveThreads == 0);
     constexpr unsigned kALoadsEff = (TileM * 4u >= WaveThreads) ? kALoads : 1u;
     constexpr bool kExactA = (TileM * 4u >= WaveThreads);
@@ -557,7 +557,7 @@ void gemm_splitg_smallm(const uint32_t *__restrict__ codes, const Params *__rest
 #pragma unroll
     for (unsigned i = 0; i < kALoadsEff; ++i) {
         unsigned idx = i * WaveThreads + wtid;
-        unsigned cidx = (kExactA || idx < TileM * 4u) ? idx : 0u;
+        unsigned cidx = (TileM == 4) ? (wtid & 15u) : ((kExactA || idx < TileM * 4u) ? idx : 0u);
         a_lm[i] = cidx / 4u;
         a_c[i] = cidx % 4u;
         unsigned gm = (a_lm[i] < m) ? a_lm[i] : (m - 1u);
@@ -582,7 +582,7 @@ void gemm_splitg_smallm(const uint32_t *__restrict__ codes, const Params *__rest
     auto issue_a = [&](uint4 av[kALoadsEff], unsigned sub_off) {
 #pragma unroll
         for (unsigned i = 0; i < kALoadsEff; ++i)
-            if (kExactA || (i * WaveThreads + wtid) < TileM * 4u)
+            if (TileM == 4 || kExactA || (i * WaveThreads + wtid) < TileM * 4u)
                 av[i] = *reinterpret_cast<const uint4 *>(__builtin_assume_aligned(a_ptr[i] + sub_off, 16));
     };
     auto issue_w = [&](uint4 wv[kWLoads], unsigned sub_off) {
@@ -593,7 +593,7 @@ void gemm_splitg_smallm(const uint32_t *__restrict__ codes, const Params *__rest
     auto store_lds = [&](const uint4 av[kALoadsEff], const uint4 wv[kWLoads]) {
 #pragma unroll
         for (unsigned i = 0; i < kALoadsEff; ++i) {
-            if (kExactA || (i * WaveThreads + wtid) < TileM * 4u) {
+            if (TileM == 4 || kExactA || (i * WaveThreads + wtid) < TileM * 4u) {
                 unsigned c = a_c[i], lm = a_lm[i];
                 a_lds[sub_id][c][0][lm] = av[i].x;
                 a_lds[sub_id][c][1][lm] = av[i].y;
@@ -613,6 +613,9 @@ void gemm_splitg_smallm(const uint32_t *__restrict__ codes, const Params *__rest
             w_lds[sub_id][c][6][r] = wv[i].w & 0x0f0f0f0fu;
             w_lds[sub_id][c][7][r] = (wv[i].w >> 4) & 0x0f0f0f0fu;
         }
+        // Prevent Wave64 compiler reordering of wrapped LDS writes past load_dot reads.
+        if constexpr (TileM == 4)
+            asm volatile("" ::: "memory");
     };
 
     auto load_dot = [&](unsigned c, int32_t dot[RegM][RegN]) {

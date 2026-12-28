@@ -146,6 +146,8 @@ struct DFlashStats {
     double draft_selector_ms = 0.0;
     double target_verify_ms = 0.0;
     double rollback_ms = 0.0;
+    int bypass_steps = 0;
+    int block_transitions = 0;
     size_t peak_vram_bytes = 0;
 };
 
@@ -1758,7 +1760,8 @@ public:
     std::vector<int> generate_tokens_dflash(
         DFlashDrafter &drafter, std::span<const int> prompt, int limit, int draft_block,
         const SamplerConfig &sampler, DFlashStats *stats = nullptr,
-        const std::vector<std::vector<int>> *forced_cycles = nullptr) {
+        const std::vector<std::vector<int>> *forced_cycles = nullptr,
+        bool adaptive_block = false) {
         if (limit < 1)
             throw std::invalid_argument("expected positive generation limit");
         if (draft_block != 16 && draft_block != 8 && draft_block != 4)
@@ -1802,6 +1805,8 @@ public:
         int cycles = 0;
         int total_proposed = 0;
         int total_accepted = 0;
+        int total_bypass_steps = 0;
+        AdaptiveDraftPolicy policy(draft_block);
         double sum_fwd_ms = 0.0;
         double sum_head_ms = 0.0;
         double sum_sel_ms = 0.0;
@@ -1837,7 +1842,45 @@ public:
             if (cap_rem <= 0) {
                 plan_.validate(verify_pos, std::span<const int>(&anchor, 1));
             }
-            if (cap_rem < draft_block) {
+            if (adaptive_block && policy.in_bypass()) {
+                if (pending_rb_ev || pending_cm_ev) {
+                    HIP(hipStreamSynchronize(stream_.handle));
+                    harvest_deferred();
+                }
+                int bypass_done = 0;
+                int bypass_cap = std::min(policy.bypass_remaining, plan_.chunk);
+                while (bypass_done < bypass_cap && anchor != eos && anchor != eot &&
+                       int(out.size()) < limit && prefix_.position() < plan_.capacity) {
+                    uint16_t *tap_dst = d_taps + size_t(bypass_done) * DFlashDrafter::kTapHidden;
+                    prefix_.forward(std::span<const int>(&anchor, 1),
+                                    [&](int pos, std::span<const int> ids) {
+                                        return forward_chunk(pos, ids, false, nullptr, tap_dst);
+                                    });
+                    anchor = sample_token(sampler);
+                    out.push_back(anchor);
+                    ++bypass_done;
+                    ++total_bypass_steps;
+                    policy.consume_bypass_step();
+                }
+                if (bypass_done > 0) {
+                    if (stats)
+                        HIP(hipEventRecord(ev_cm0.handle, stream_.handle));
+                    drafter.commit_context(stream_.handle, d_taps, bypass_done, nullptr);
+                    if (stats) {
+                        HIP(hipEventRecord(ev_cm1.handle, stream_.handle));
+                        pending_cm_ev = true;
+                    }
+                }
+                continue;
+            }
+            int cur_block = adaptive_block ? policy.current_block() : draft_block;
+            if (adaptive_block && cap_rem < cur_block) {
+                if (cap_rem >= 8)
+                    cur_block = 8;
+                else if (cap_rem >= 4)
+                    cur_block = 4;
+            }
+            if (cap_rem < cur_block) {
                 if (pending_rb_ev || pending_cm_ev) {
                     HIP(hipStreamSynchronize(stream_.handle));
                     harvest_deferred();
@@ -1859,20 +1902,20 @@ public:
 
             auto c0 = std::chrono::steady_clock::now();
             bool is_forced = forced_cycles && size_t(cycles) < forced_cycles->size();
-            bool need_swa_backup = (verify_pos + draft_block > plan_.ring);
-            std::vector<int> verify_ids(static_cast<size_t>(draft_block));
+            bool need_swa_backup = (verify_pos + cur_block > plan_.ring);
+            std::vector<int> verify_ids(static_cast<size_t>(cur_block));
             verify_ids[0] = anchor;
             int32_t *preds = h_dflash_preds_.as<int32_t>();
 
             if (is_forced) {
                 const auto &drafts = (*forced_cycles)[size_t(cycles)];
-                if (int(drafts.size()) != draft_block - 1)
+                if (int(drafts.size()) != cur_block - 1)
                     throw std::invalid_argument("forced_cycles entry size mismatch");
-                for (int j = 0; j < draft_block - 1; ++j)
+                for (int j = 0; j < cur_block - 1; ++j)
                     verify_ids[size_t(j + 1)] = drafts[size_t(j)];
                 if (need_swa_backup) {
                     hipLaunchKernelGGL(dflash_backup_swa_slots_kernel,
-                                       dim3(unsigned(draft_block),
+                                       dim3(unsigned(cur_block),
                                             unsigned(WorkspacePlan::kLocalLayers * 2)),
                                        dim3(128), 0, stream_.handle, kv_local, layer_stride_u32,
                                        verify_pos, plan_.ring, d_dflash_swa_backup_.as<uint32_t>());
@@ -1886,7 +1929,7 @@ public:
                 if (stats)
                     HIP(hipEventRecord(ev_v1.handle, stream_.handle));
                 HIP(hipMemcpyAsync(preds, d_dflash_batch_preds_.ptr,
-                                   size_t(draft_block) * sizeof(int32_t), hipMemcpyDeviceToHost,
+                                   size_t(cur_block) * sizeof(int32_t), hipMemcpyDeviceToHost,
                                    stream_.handle));
                 HIP(hipStreamSynchronize(stream_.handle));
                 if (stats) {
@@ -1894,14 +1937,14 @@ public:
                     sum_verify_ms += event_ms(ev_v0.handle, ev_v1.handle);
                 }
             } else {
-                drafter.draft_block_async(stream_.handle, anchor, draft_block,
+                drafter.draft_block_async(stream_.handle, anchor, cur_block,
                                           stats ? &dev_ev : nullptr);
                 hipLaunchKernelGGL(dflash_pack_verify_ids_kernel, dim3(1), dim3(64), 0,
                                    stream_.handle, int32_t(anchor), drafter.draft_out_dev(),
-                                   draft_block, scratch_ptr<int32_t>(ws_.off_ids));
+                                   cur_block, scratch_ptr<int32_t>(ws_.off_ids));
                 if (need_swa_backup) {
                     hipLaunchKernelGGL(dflash_backup_swa_slots_kernel,
-                                       dim3(unsigned(draft_block),
+                                       dim3(unsigned(cur_block),
                                             unsigned(WorkspacePlan::kLocalLayers * 2)),
                                        dim3(128), 0, stream_.handle, kv_local, layer_stride_u32,
                                        verify_pos, plan_.ring, d_dflash_swa_backup_.as<uint32_t>());
@@ -1912,7 +1955,7 @@ public:
                 try {
                     verify_ok = forward_chunk(verify_pos, {}, true, nullptr, d_taps,
                                               d_dflash_batch_preds_.as<int32_t>(), true,
-                                              draft_block);
+                                              cur_block);
                 } catch (...) {
                     prefix_.reset();
                     throw;
@@ -1920,15 +1963,15 @@ public:
                 if (stats)
                     HIP(hipEventRecord(ev_v1.handle, stream_.handle));
                 HIP(hipMemcpyAsync(h_dflash_drafts_.ptr, drafter.draft_out_dev(),
-                                   size_t(draft_block - 1) * sizeof(int32_t), hipMemcpyDeviceToHost,
+                                   size_t(cur_block - 1) * sizeof(int32_t), hipMemcpyDeviceToHost,
                                    stream_.handle));
                 HIP(hipMemcpyAsync(preds, d_dflash_batch_preds_.ptr,
-                                   size_t(draft_block) * sizeof(int32_t), hipMemcpyDeviceToHost,
+                                   size_t(cur_block) * sizeof(int32_t), hipMemcpyDeviceToHost,
                                    stream_.handle));
                 HIP(hipStreamSynchronize(stream_.handle));
 
                 const int32_t *h_drafts = h_dflash_drafts_.as<int32_t>();
-                for (int j = 0; j < draft_block - 1; ++j)
+                for (int j = 0; j < cur_block - 1; ++j)
                     verify_ids[size_t(j + 1)] = int(h_drafts[j]);
                 prefix_.forward(verify_ids, [&](int, std::span<const int>) { return verify_ok; });
 
@@ -1942,7 +1985,7 @@ public:
             }
 
             int n_match = 0;
-            while (n_match < draft_block - 1 &&
+            while (n_match < cur_block - 1 &&
                    preds[size_t(n_match)] == verify_ids[size_t(n_match + 1)]) {
                 ++n_match;
             }
@@ -1958,19 +2001,20 @@ public:
                     break;
             }
             int kv_commit = emitted;
-            total_proposed += (draft_block - 1);
-            total_accepted += std::max(0, kv_commit - 1);
+            int accepted = std::max(0, kv_commit - 1);
+            total_proposed += (cur_block - 1);
+            total_accepted += accepted;
 
-            if (kv_commit < draft_block) {
+            if (kv_commit < cur_block) {
                 if (stats)
                     HIP(hipEventRecord(ev_rb0.handle, stream_.handle));
                 prefix_.rollback(size_t(verify_pos + kv_commit));
                 if (need_swa_backup) {
                     hipLaunchKernelGGL(dflash_restore_swa_slots_kernel,
-                                       dim3(unsigned(draft_block - kv_commit),
+                                       dim3(unsigned(cur_block - kv_commit),
                                             unsigned(WorkspacePlan::kLocalLayers * 2)),
                                        dim3(128), 0, stream_.handle, kv_local, layer_stride_u32,
-                                       verify_pos, kv_commit, draft_block, plan_.ring,
+                                       verify_pos, kv_commit, cur_block, plan_.ring,
                                        d_dflash_swa_backup_.as<uint32_t>());
                 }
                 if (stats) {
@@ -1985,6 +2029,8 @@ public:
                 HIP(hipEventRecord(ev_cm1.handle, stream_.handle));
                 pending_cm_ev = true;
             }
+            if (adaptive_block)
+                policy.observe(accepted);
 
             auto c1 = std::chrono::steady_clock::now();
             cycle_times_ms.push_back(std::chrono::duration<double, std::milli>(c1 - c0).count());
@@ -1997,7 +2043,9 @@ public:
         auto t_end = std::chrono::steady_clock::now();
 
         if (stats) {
-            stats->block_size = draft_block;
+            stats->block_size = adaptive_block ? 0 : draft_block;
+            stats->bypass_steps = total_bypass_steps;
+            stats->block_transitions = adaptive_block ? policy.transitions : 0;
             stats->prompt_tokens = int(prompt.size());
             stats->generated_tokens = int(out.size());
             stats->cycles = cycles;

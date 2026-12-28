@@ -22,7 +22,7 @@ def compute_dflash_summary(row: dict[str, Any]) -> dict[str, Any]:
     """Compute speedup relative to same-session standalone decode."""
     base_tps = float(row["standalone"]["decode_tok_s"])
     out: dict[str, Any] = {"standalone_tok_s": base_tps}
-    for key in ("dflash_16", "dflash_8"):
+    for key in ("dflash_16", "dflash_8", "dflash_adaptive"):
         item = row.get(key)
         if not item:
             continue
