@@ -2,10 +2,21 @@
 #include "engine.hpp"
 
 namespace muse {
+struct VerifyCacheResult {
+    size_t kv_bytes = 0;
+    double save_ms = 0.0;
+    double restore_ms = 0.0;
+    size_t vram_hits = 0;
+    size_t ram_hits = 0;
+    size_t demotions = 0;
+};
+
 // Exercise the real cache with a destructive intervening forward. Keep an
 // independent copy for byte comparisons, including positions across ring wrap.
-inline void verify_cache(MuseEngine &engine, const std::vector<int> &ids, bool lz4, bool synthetic) {
-    auto transfer = engine.transfer();
+inline VerifyCacheResult verify_cache(MuseEngine &engine, const std::vector<int> &ids, bool lz4,
+                                      bool synthetic) {
+    using Clock = std::chrono::steady_clock;
+    auto transfer = engine.transfer(lz4 ? 0 : (2ULL << 30));
     int n = int(ids.size());
     int local = std::min(n, window);
     SamplerConfig cfg{0.8f, 32, 0.95f, 1234};
@@ -33,10 +44,30 @@ inline void verify_cache(MuseEngine &engine, const std::vector<int> &ids, bool l
         engine.restore_snapshot(seed);
     }
     engine.generate_tokens(ids, 1, cfg);
+    // Keep a host reference snapshot for byte-exact comparison even when L1 keeps logits on GPU.
     auto before = engine.snapshot();
-    SessionCache cache(4ULL << 30, 2, 512, 1, lz4);
+    SessionCache cache(4ULL << 30, 2, 512, 1, lz4, transfer.vram_capacity());
     auto key = engine.prefix_key();
-    cache.save("test", "a", key, before, transfer);
+    auto s0 = Clock::now();
+    auto snap = engine.snapshot(nullptr, &transfer);
+    cache.save("test", "a", key, std::move(snap), transfer);
+    double save_ms = std::chrono::duration<double, std::milli>(Clock::now() - s0).count();
+    if (transfer.vram_capacity() > 0 &&
+        transfer.vram_capacity() < transfer.bytes(false, n) + transfer.bytes(true, local)) {
+        // Force an intervening checkpoint to exercise L1->L2 demotion during verify_cache.
+        SessionCache::State other = before;
+        auto other_ids = ids;
+        other_ids[0] = (other_ids[0] == 1) ? 2 : 1;
+        other.prefix.prepare(key, other_ids);
+        int step = engine.workspace().chunk;
+        for (int off = 0; off < n; off += step) {
+            auto sub = std::span(other_ids).subspan(off, std::min(step, n - off));
+            other.prefix.forward(sub, [](int, auto) { return true; });
+        }
+        cache.save("test", "b", key, other, transfer);
+        if (cache.demotions() == 0)
+            throw std::runtime_error("expected L1->L2 demotion during verify_cache");
+    }
     auto read = [&](bool swa) {
         int count = swa ? local : n;
         std::vector<unsigned char> data(transfer.bytes(swa, count));
@@ -54,10 +85,12 @@ inline void verify_cache(MuseEngine &engine, const std::vector<int> &ids, bool l
     engine.reset();
     engine.generate_tokens(std::vector<int>(std::min(n, 512), 83), 3, cfg);
     engine.reset();
+    auto r0 = Clock::now();
     auto hit = cache.restore("test", key, ids, transfer);
     if (!hit)
         throw std::runtime_error("missing checkpoint");
-    engine.restore_snapshot(*hit);
+    engine.restore_snapshot(*hit, nullptr, &transfer);
+    double restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
     auto same = [](const auto &a, const auto &b) {
         return a.prefix.ids() == b.prefix.ids() && a.prefix.schedule() == b.prefix.schedule() &&
                a.initialized == b.initialized && a.rng == b.rng && a.seed == b.seed &&
@@ -68,5 +101,11 @@ inline void verify_cache(MuseEngine &engine, const std::vector<int> &ids, bool l
         throw std::runtime_error("KV, logits or sampler state changed on restore");
     if (reference != engine.generate_tokens(suffix, 8, cfg) || !same(expected, engine.snapshot()))
         throw std::runtime_error("continuation differs after restore");
+    return VerifyCacheResult{global_bytes.size() + local_bytes.size(),
+                             save_ms,
+                             restore_ms,
+                             cache.vram_hits(),
+                             cache.ram_hits(),
+                             cache.demotions()};
 }
 } // namespace muse

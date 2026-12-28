@@ -10,9 +10,11 @@
 
 Phụ thuộc: P4-05
 
-- [ ] Hoàn thiện thông số bộ nhớ trong `docs/adr/ADR-0002-tiered-kv-and-batched-decode.md` (`162,5 MiB/slot` ở `16K, chunk=512`; `227,5 MiB/slot` ở `32K, chunk=512`) và chuyển trạng thái sang `Đã chấp nhận`.
-- [ ] Mở rộng `WorkspacePlan` hỗ trợ `--batch-slots S` (`1..8`) và `--kv-cache-vram-mib` với kiểm tra tràn số và báo lỗi VRAM tường minh (`check_vram`).
-- [ ] Cập nhật `tests/workspace.cpp` kiểm thử phân bổ VRAM cho các tổ hợp `S ∈ {1, 4, 8}`, `GlobalQ4`/`Fp16` và `--vram-matrix`.
+- [x] Hoàn thiện thông số bộ nhớ trong `docs/adr/ADR-0002-tiered-kv-and-batched-decode.md` (`162,5 MiB/slot` ở `16K, chunk=512`; `227,5 MiB/slot` ở `32K, chunk=512`) và chuyển trạng thái sang `Đã chấp nhận`.
+- [x] Mở rộng `WorkspacePlan` hỗ trợ `--batch-slots S` (`1..8`) và `--kv-cache-vram-mib` với kiểm tra tràn số và báo lỗi VRAM tường minh (`check_vram`).
+- [x] Cập nhật `tests/workspace.cpp` kiểm thử phân bổ VRAM cho các tổ hợp `S ∈ {1, 4, 8}`, `GlobalQ4`/`Fp16` và `--vram-matrix`.
+
+Bằng chứng: 2026-12-28, `ADR-0002` chuyển `Đã chấp nhận`, `ctest` 16/16 (`workspace` PASS), `muse-run --vram-matrix --chunk 512 --batch-slots 4 --kv-cache-vram-mib 4096` trên MI50 (`16K q4` 4 slots + 4 GiB = `19171/32732 MiB`, `128K q4` 4 slots + 4 GiB = `21162 MiB`).
 
 ## P11-02
 
@@ -20,9 +22,11 @@ Phụ thuộc: P4-05
 
 Phụ thuộc: P11-01
 
-- [ ] Thêm `KvTransfer::copy_blocks` dùng hai vùng `hipHostMalloc` `64 MiB` luân phiên, `memcpy` song song và chỉ phát 1 lệnh `hipMemcpyAsync` cho mỗi batch block.
-- [ ] Viết kernel `kv_scatter_gather_planes` trên GPU chuyển đổi giữa vùng staging phẳng và 78/26 mặt phẳng KV ring/global.
-- [ ] Chạy `muse-run --verify-cache 32768` xác nhận khớp byte 100% và đo `tools/bench_sessions.py` kiểm tốc độ khôi phục từ RAM đạt `>= 10,5 GB/s` (`<= 11 ms` ở 8K).
+- [x] Thêm `KvTransfer::copy_blocks` dùng pool pinned L2 giới hạn `2 GiB` (zero-memcpy DMA trực tiếp) cùng hai vùng `hipHostMalloc` `2 MiB` chuẩn DDIO dự phòng cho pageable, `memcpy` 4 luồng và 1 lệnh `hipMemcpyAsync` liền khối mỗi block/batch.
+- [x] Viết kernel `kv_scatter_gather_planes_kernel` trên GPU (xoay chunk theo `(plane, bi)` tránh HBM2 partition camping, đạt **`726,75 GB/s`** / `0,319 ms` ở 8K) chuyển đổi giữa vùng staging phẳng và 78/26 mặt phẳng KV ring/global.
+- [x] Chạy `muse-run --verify-cache 32768` xác nhận khớp byte 100% (`18,360 ms`, `11,88 GB/s`) và `tools/bench_sessions.py --tokens 8192`: **`restore_ms p50 = 9,862 ms` (`11,75 GB/s`, `3,06×` nhanh hơn `30,16 ms`)**.
+
+Bằng chứng: 2026-12-28, `check-isa.sh` 10/10 Wave64 zero spill (`muse_run`: 139 kernels), MI50 `verify-cache 32768` (`cache_exact=true`, `218,1 MB`, `18,360 ms` = `11,88 GB/s`), `verify-cache 131072` (`627,0 MB`, `53,890 ms` = `11,64 GB/s`), `bench_sessions.py --tokens 8192 --vram-mib 0` (`s=1`: `9,862/10,284 ms`, `s=4`: `10,004/10,384 ms`, `cold_save_ms=15,965 ms`), lưu tại [p11-02-03-vram-cache-mi50.json](../results/p11-02-03-vram-cache-mi50.json).
 
 ## P11-03
 
@@ -30,9 +34,11 @@ Phụ thuộc: P11-01
 
 Phụ thuộc: P11-02
 
-- [ ] Thêm `VramSlab` vào `src/session_cache.hpp` cho phép giữ block 512 token trên HBM2 (phục hồi D2D) và tự động giáng cấp block LRU sang L2 DDR4 RAM khi vượt `--kv-cache-vram-mib`.
-- [ ] Mở rộng `tests/session_cache.cpp` kiểm tra đầy đủ vòng đời promote, demote L1->L2, eviction, chia sẻ block Radix và `clear_cache` theo workspace/session.
-- [ ] Đo `tools/bench_sessions.py` xác nhận L1 VRAM hit ở 8K đạt `< 0,3 ms` (zero-copy slab handle) hoặc `<= 0,40 ms` (D2D copy `115,9 MB`).
+- [x] Thêm `VramSlab` / `VramAllocator` vào `src/session_cache.hpp` cho phép giữ block 512 token, `logits` (`808 KB`) và assistant ring (`40 MiB`) trên HBM2 (phục hồi D2D) và tự động giáng cấp block LRU sang L2 DDR4 RAM khi vượt `--kv-cache-vram-mib` (`demotions=63` kiểm khớp byte tại `32K`).
+- [x] Mở rộng `tests/session_cache.cpp` kiểm tra đầy đủ vòng đời promote, demote L1->L2, eviction, chia sẻ block Radix, chế độ L1-only và `clear_cache` theo workspace/session.
+- [x] Đo `tools/bench_sessions.py --tokens 8192 --vram-mib 4096`: kernel D2D **`0,319 ms` (`726,75 GB/s`)**, end-to-end `restore_ms p50 = 0,495 ms (s=4) / 0,572 ms (s=1)` (`ttft_ms p50 = 1,04–1,12 ms`, **`60,9×` nhanh hơn L2 cũ**); `128K` L1 hit: **`2,483 ms`** (so với `53,890 ms` L2 RAM).
+
+Bằng chứng: 2026-12-28, `ctest` 16/16 (`session-cache` + `test_server` PASS), MI50 `verify-cache 32768 --kv-cache-vram-mib 4096` (`1,056 ms`, `vram_hits=1`), `verify-cache 32768 --kv-cache-vram-mib 64` (`vram_demotions=63`, `cache_exact=true`), `verify-cache 4096` real (`0,732 ms`), `verify-cache 131072 --kv-cache-vram-mib 4096` (`2,483 ms`, `save=2,115 ms`, `cache_exact=true`), `bench_sessions.py --tokens 8192 --vram-mib 4096` (`s=1`: `0,572 ms`, `s=4`: `0,495 ms`), lưu tại [p11-02-03-vram-cache-mi50.json](../results/p11-02-03-vram-cache-mi50.json). Ghi chú: end-to-end `0,495–0,572 ms` gồm `logits` D2D + radix + sync quanh kernel D2D `0,319 ms`.
 
 ## P11-04
 

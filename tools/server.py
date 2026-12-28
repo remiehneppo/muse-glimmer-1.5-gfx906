@@ -48,6 +48,7 @@ DEFAULT_BOS_ID = 200000
 DEFAULT_EOS_ID = 200001
 DEFAULT_EOT_ID = 200008
 DEFAULT_KV_CACHE_RAM_MIB = 16384
+DEFAULT_KV_CACHE_VRAM_MIB = 0
 DEFAULT_KV_CACHE_MAX_SESSIONS = 32
 DEFAULT_MAX_RESPONSES = 1024
 
@@ -942,6 +943,7 @@ class EngineConfig:
     top_p: float = 1.0
     seed: int = 906
     kv_cache_ram_mib: int = DEFAULT_KV_CACHE_RAM_MIB
+    kv_cache_vram_mib: int = DEFAULT_KV_CACHE_VRAM_MIB
     kv_cache_max_sessions: int = DEFAULT_KV_CACHE_MAX_SESSIONS
     kv_cache_min_tokens: int = 512
     kv_cache_block_tokens: int = 512
@@ -973,6 +975,8 @@ class EngineConfig:
             str(self.max_tokens),
             "--kv-cache-ram-mib",
             str(self.kv_cache_ram_mib),
+            "--kv-cache-vram-mib",
+            str(self.kv_cache_vram_mib),
             "--kv-cache-max-sessions",
             str(self.kv_cache_max_sessions),
             "--kv-cache-min-tokens",
@@ -1021,6 +1025,10 @@ class MetricsSnapshot:
     last_peak_vram_mib: int = 0
     last_total_vram_mib: int = 0
     last_cache_bytes: int = 0
+    last_vram_cache_bytes: int = 0
+    last_vram_hits: int = 0
+    last_ram_hits: int = 0
+    last_vram_demotions: int = 0
     last_evictions: int = 0
     last_save_ms: float = 0.0
     last_restore_ms: float = 0.0
@@ -1188,6 +1196,14 @@ class MuseServeBackend:
             m.last_total_vram_mib = int(stats["total_vram_mib"])
         if "cache_bytes" in stats:
             m.last_cache_bytes = int(stats["cache_bytes"])
+        if "vram_cache_bytes" in stats:
+            m.last_vram_cache_bytes = int(stats["vram_cache_bytes"])
+        if "vram_hits" in stats:
+            m.last_vram_hits = int(stats["vram_hits"])
+        if "ram_hits" in stats:
+            m.last_ram_hits = int(stats["ram_hits"])
+        if "vram_demotions" in stats:
+            m.last_vram_demotions = int(stats["vram_demotions"])
         if "evictions" in stats:
             m.last_evictions = int(stats["evictions"])
         if "save_ms" in stats:
@@ -1502,6 +1518,7 @@ class MuseServeBackend:
                 "mode": self.config.mode,
                 "kv_mode": self.config.kv_mode,
                 "kv_cache_ram_mib": self.config.kv_cache_ram_mib,
+                "kv_cache_vram_mib": self.config.kv_cache_vram_mib,
                 "kv_cache_max_sessions": self.config.kv_cache_max_sessions,
                 "restarts": self.metrics.subprocess_restarts_total,
             },
@@ -1532,6 +1549,10 @@ class MuseServeBackend:
             "peak_vram_mib": m.last_peak_vram_mib,
             "total_vram_mib": m.last_total_vram_mib,
             "cache_bytes": m.last_cache_bytes,
+            "vram_cache_bytes": m.last_vram_cache_bytes,
+            "vram_hits": m.last_vram_hits,
+            "ram_hits": m.last_ram_hits,
+            "vram_demotions": m.last_vram_demotions,
             "tokenizer_ms": self.tokenizer_ms,
             "queue_ms": self.queue_ms,
             "suffix_ms": self.suffix_ms,
@@ -1539,6 +1560,7 @@ class MuseServeBackend:
             "save_ms": m.last_save_ms,
             "restore_ms": m.last_restore_ms,
             "kv_cache_ram_mib": self.config.kv_cache_ram_mib,
+            "kv_cache_vram_mib": self.config.kv_cache_vram_mib,
             "kv_cache_max_sessions": self.config.kv_cache_max_sessions,
             "responses_in_ram": responses_in_ram,
         }
@@ -1569,10 +1591,15 @@ class MuseServeBackend:
             f"muse_tokenizer_ms {self.tokenizer_ms}",
             f"muse_suffix_ms {self.suffix_ms}",
             f"muse_kv_cache_bytes {d['cache_bytes']}",
+            f"muse_kv_cache_vram_bytes {d['vram_cache_bytes']}",
+            f"muse_kv_cache_vram_hits {d['vram_hits']}",
+            f"muse_kv_cache_ram_hits {d['ram_hits']}",
+            f"muse_kv_cache_vram_demotions {d['vram_demotions']}",
             f"muse_kv_cache_evictions {d['evictions']}",
             f"muse_kv_cache_save_ms {d['save_ms']}",
             f"muse_kv_cache_restore_ms {d['restore_ms']}",
             f"muse_kv_cache_ram_mib {d['kv_cache_ram_mib']}",
+            f"muse_kv_cache_vram_mib {d['kv_cache_vram_mib']}",
             f"muse_kv_cache_max_sessions {d['kv_cache_max_sessions']}",
             f"muse_responses_in_ram {d['responses_in_ram']}",
         ]
@@ -2356,6 +2383,12 @@ def make_arg_parser() -> argparse.ArgumentParser:
         help="Host RAM budget in MiB for parked KV sessions (default: 16384)",
     )
     parser.add_argument(
+        "--kv-cache-vram-mib",
+        type=int,
+        default=DEFAULT_KV_CACHE_VRAM_MIB,
+        help="L1 HBM2 VRAM pool budget in MiB for hot KV sessions (default: 0)",
+    )
+    parser.add_argument(
         "--kv-cache-max-sessions",
         type=int,
         default=DEFAULT_KV_CACHE_MAX_SESSIONS,
@@ -2433,6 +2466,7 @@ def main(argv: list[str] | None = None) -> None:
         top_p=args.top_p,
         seed=args.seed,
         kv_cache_ram_mib=args.kv_cache_ram_mib,
+        kv_cache_vram_mib=args.kv_cache_vram_mib,
         kv_cache_max_sessions=args.kv_cache_max_sessions,
         kv_cache_min_tokens=args.kv_cache_min_tokens,
         kv_cache_block_tokens=args.kv_cache_block_tokens,

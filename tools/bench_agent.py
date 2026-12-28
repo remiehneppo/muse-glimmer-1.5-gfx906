@@ -25,6 +25,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-tokens", type=int, default=2)
     parser.add_argument("--sessions", default="1,4,8,16,32")
     parser.add_argument("--capacity", type=int, default=8192)
+    parser.add_argument("--vram-mib", type=int, default=0)
     return parser.parse_args(argv)
 
 
@@ -41,6 +42,7 @@ async def main(argv: list[str] | None = None):
             adaptive_split_k=True,
             warmup=True,
             kv_cache_checkpoint_tokens=512,
+            kv_cache_vram_mib=args.vram_mib,
             assistant=args.assistant,
             draft_block=args.draft_block,
         )

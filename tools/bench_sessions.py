@@ -18,6 +18,8 @@ def main():
     parser.add_argument("--compression", choices=["native", "lz4"], default="native")
     parser.add_argument("--baseline", action="store_true")
     parser.add_argument("--kv-mode", default="q4")
+    parser.add_argument("--vram-mib", type=int, default=0)
+    parser.add_argument("--ram-mib", type=int, default=16384)
     args = parser.parse_args()
     cmd = [
         args.binary,
@@ -36,7 +38,9 @@ def main():
     if not args.baseline:
         cmd += [
             "--kv-cache-ram-mib",
-            "16384",
+            str(args.ram_mib),
+            "--kv-cache-vram-mib",
+            str(args.vram_mib),
             "--kv-cache-compression",
             args.compression,
         ]
@@ -88,6 +92,10 @@ def main():
                 "seconds": time.monotonic() - begin,
                 "cold_tok_s": statistics.median(r["prefill_tok_s"] for r in cold),
                 "cache_bytes": hits[-1]["cache_bytes"],
+                "vram_cache_bytes": hits[-1].get("vram_cache_bytes", 0),
+                "vram_hits": hits[-1].get("vram_hits", 0),
+                "ram_hits": hits[-1].get("ram_hits", 0),
+                "vram_demotions": hits[-1].get("vram_demotions", 0),
             }
             for k in ("ttft_ms", "restore_ms", "save_ms"):
                 values = sorted(r[k] for r in hits)

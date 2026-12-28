@@ -115,6 +115,66 @@ int main() {
         assert(w1m_q4.total_required_bytes() < (20ULL << 30));
     }
 
+    // Multi-slot KV and L1 VRAM session pool planning (ADR-0002 / P11-01)
+    {
+        auto w16k_1 = WorkspacePlan::create(Plan(16384, 512), weights, KvMode::GlobalQ4,
+                                            256ULL << 20, 1, 0);
+        // 16K, chunk=512 (ring=2560): 97.5 MiB local + 65.0 MiB global = 162.5 MiB/slot
+        assert(w16k_1.kv_local_bytes == 102236160ULL);
+        assert(w16k_1.kv_global_bytes == 68157440ULL);
+        assert(w16k_1.kv_total_bytes == 170393600ULL);
+        assert(w16k_1.batch_slots == 1);
+        assert(w16k_1.kv_cache_vram_bytes == 0);
+
+        auto w32k_1 = WorkspacePlan::create(Plan(32768, 512), weights, KvMode::GlobalQ4,
+                                            256ULL << 20, 1, 0);
+        // 32K, chunk=512: 97.5 MiB local + 130.0 MiB global = 227.5 MiB/slot
+        assert(w32k_1.kv_total_bytes == 238551040ULL);
+
+        for (int slots : {4, 8}) {
+            size_t pool = 8192ULL << 20;
+            auto wq4 = WorkspacePlan::create(Plan(16384, 512), weights, KvMode::GlobalQ4,
+                                             256ULL << 20, slots, pool);
+            assert(wq4.batch_slots == slots);
+            assert(wq4.kv_total_bytes == size_t(slots) * w16k_1.kv_total_bytes);
+            assert(wq4.kv_cache_vram_bytes == pool);
+            assert(wq4.total_allocated_bytes() ==
+                   wq4.weights_bytes + wq4.kv_total_bytes + pool + wq4.scratch_bytes);
+            wq4.check_vram(31ULL << 30);
+
+            auto wfp16 = WorkspacePlan::create(Plan(16384, 512), weights, KvMode::Fp16,
+                                               256ULL << 20, slots, 0);
+            assert(wfp16.batch_slots == slots);
+            assert(wfp16.kv_local_bytes == wq4.kv_local_bytes);
+            assert(wfp16.kv_global_bytes > wq4.kv_global_bytes);
+        }
+
+        // Reject invalid batch_slots
+        for (int bad : {0, -1, 9}) {
+            bool threw = false;
+            try {
+                (void)WorkspacePlan::create(Plan(8192, 512), weights, KvMode::GlobalQ4,
+                                            256ULL << 20, bad, 0);
+            } catch (const std::invalid_argument &) {
+                threw = true;
+            }
+            assert(threw);
+        }
+
+        // VRAM pool too large triggers check_vram error
+        auto w_big_pool = WorkspacePlan::create(Plan(8192, 512), weights, KvMode::GlobalQ4,
+                                                256ULL << 20, 1, 20ULL << 30);
+        bool pool_oom = false;
+        try {
+            w_big_pool.check_vram(31ULL << 30);
+        } catch (const std::runtime_error &e) {
+            std::string msg = e.what();
+            pool_oom = msg.find("vram_cache=") != std::string::npos &&
+                       msg.find("batch_slots=1") != std::string::npos;
+        }
+        assert(pool_oom);
+    }
+
     // Overflow arithmetic rejection
     bool overflow_caught = false;
     try {

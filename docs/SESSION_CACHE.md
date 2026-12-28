@@ -91,6 +91,24 @@ MI50 32 GiB, grouped W4A8 Meta QAT, global Q4, local FP16, chunk 512 và adaptiv
 | 1 | 4,96 s / 43,21 tok/s | 3,62 s / 74,93 / 74,93 tok/s | **-27,0%** |
 | 4 | 17,28 s / 43,14 tok/s | 12,85 s / 64,80 / 74,68 tok/s | **-25,6%** |
 
+### Tầng L1 HBM2 Session Pool & Coalesced PCIe DMA (`P11-01..03`, 28/12/2026)
+
+Bật bằng `--kv-cache-vram-mib <MiB>` (mặc định `0` cho CLI, hỗ trợ ở cả `muse-run --serve`, `tools/server.py`, `tools/bench_sessions.py` và `tools/bench_agent.py`). Các trường JSONL mới: `vram_cache_bytes`, `vram_hits`, `ram_hits`, `vram_demotions`. `KvTransfer` dùng kernel `kv_scatter_gather_planes_kernel` xoay chunk tránh HBM2 partition camping (`726,75 GB/s` / `0,319 ms` ở 8K), pool pinned L2 tối đa `2 GiB` (`hipHostMalloc`, zero-memcpy DMA, tự dự phòng về pageable `std::vector` qua buffer `2 MiB` DDIO khi đầy) và lưu/khôi phục trực tiếp `logits` + assistant ring (`40 MiB`) trên L1 VRAM.
+
+Số liệu [p11-02-03-vram-cache-mi50.json](results/p11-02-03-vram-cache-mi50.json) (toàn bộ `cache_exact=true`):
+
+| Cấu hình | Kích thước KV | Save (steady) | Restore p50 / p95 | Băng thông / Ghi chú |
+|---|---:|---:|---:|---|
+| 8K L2 RAM (`--vram-mib 0`, `s=1`) | 115,9 MB | 15,97 ms | **9,86 / 10,28 ms** | **11,75 GB/s** (`3,06×` so với `30,16 ms` cũ) |
+| 8K L2 RAM (`--vram-mib 0`, `s=4`) | 115,9 MB | 18,41 ms | **10,00 / 10,38 ms** | **11,58 GB/s** |
+| 8K L1 VRAM (`--vram-mib 4096`, `s=1/4`) | 115,9 MB | 1,22–1,39 ms | **0,572 / 0,495 ms** | Kernel D2D `0,319 ms` (`726,75 GB/s`); `ttft p50 = 1,04–1,12 ms` |
+| 32K L2 RAM (synthetic) | 218,1 MB | 739 ms* | **18,360 ms** | **11,88 GB/s** (*gồm khởi tạo lười `hipHostMalloc 2 GiB` lần đầu) |
+| 32K L1 VRAM (synthetic) | 218,1 MB | 0,811 ms | **1,056 ms** | `vram_hits=1`, `cache_exact=true` |
+| 32K L1→L2 Demote (`64 MiB` pool) | 218,1 MB | 735 ms* | **24,606 ms** | `vram_demotions=63`, `cache_exact=true` |
+| 128K L2 RAM (synthetic) | 627,0 MB | 780 ms* | **53,890 ms** | **11,64 GB/s** |
+| 128K L1 VRAM (synthetic) | 627,0 MB | 2,115 ms | **2,483 ms** | **`505 GB/s` eff. D2D (`21,7×` nhanh hơn L2)** |
+| 4K L1 VRAM (prefill thật) | 98,8 MB | 0,374 ms | **0,732 ms** | `cache_exact=true` |
+
 ## Kiểm tra lại
 
 ```bash

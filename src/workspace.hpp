@@ -56,10 +56,12 @@ struct WorkspacePlan {
     int capacity = 0;
     int chunk = 0;
     int ring = 0;
+    int batch_slots = 1;
     size_t split_states = 0;
     KvMode kv_mode = KvMode::Fp16;
 
     size_t weights_bytes = 0;
+    size_t kv_cache_vram_bytes = 0;
     size_t headroom_bytes = 256ULL << 20;
 
     size_t kv_local_per_layer_kv_bytes = 0;
@@ -104,13 +106,19 @@ struct WorkspacePlan {
 
     static WorkspacePlan create(const Plan &plan, size_t weights_bytes,
                                 KvMode kv_mode = KvMode::Fp16,
-                                size_t headroom_bytes = 256ULL << 20) {
+                                size_t headroom_bytes = 256ULL << 20,
+                                int batch_slots = 1,
+                                size_t kv_cache_vram_bytes = 0) {
+        if (batch_slots < 1 || batch_slots > 8)
+            throw std::invalid_argument("batch_slots must be in [1, 8]");
         WorkspacePlan w;
         w.capacity = plan.capacity;
         w.chunk = plan.chunk;
         w.ring = plan.ring;
+        w.batch_slots = batch_slots;
         w.kv_mode = kv_mode;
         w.weights_bytes = align_up(weights_bytes, kAlign);
+        w.kv_cache_vram_bytes = align_up(kv_cache_vram_bytes, kAlign);
         w.headroom_bytes = headroom_bytes;
 
         // Local SWA layers stay FP16; global layers use FP16 (512 B/tok) or Q4 (160 B/tok).
@@ -122,8 +130,12 @@ struct WorkspacePlan {
                                           : checked_mul(kKVHeads * kHeadDim, sizeof(uint16_t));
         w.kv_global_per_layer_kv_bytes =
             align_up(checked_mul(size_t(w.capacity), global_bytes_per_tok), kAlign);
-        w.kv_local_bytes = checked_mul(kLocalLayers * 2, w.kv_local_per_layer_kv_bytes);
-        w.kv_global_bytes = checked_mul(kGlobalLayers * 2, w.kv_global_per_layer_kv_bytes);
+        w.kv_local_bytes =
+            checked_mul(size_t(batch_slots),
+                        checked_mul(kLocalLayers * 2, w.kv_local_per_layer_kv_bytes));
+        w.kv_global_bytes =
+            checked_mul(size_t(batch_slots),
+                        checked_mul(kGlobalLayers * 2, w.kv_global_per_layer_kv_bytes));
         w.kv_total_bytes = checked_add(w.kv_local_bytes, w.kv_global_bytes);
 
         size_t m = size_t(w.chunk);
@@ -193,7 +205,9 @@ struct WorkspacePlan {
     }
 
     size_t total_allocated_bytes() const {
-        return checked_add(weights_bytes, checked_add(kv_total_bytes, scratch_bytes));
+        return checked_add(weights_bytes,
+                           checked_add(kv_total_bytes,
+                                       checked_add(kv_cache_vram_bytes, scratch_bytes)));
     }
 
     size_t total_required_bytes() const {
@@ -207,8 +221,10 @@ struct WorkspacePlan {
                 "insufficient VRAM: required " + std::to_string(req >> 20) +
                 " MiB (weights=" + std::to_string(weights_bytes >> 20) +
                 " MiB, kv=" + std::to_string(kv_total_bytes >> 20) +
+                " MiB, vram_cache=" + std::to_string(kv_cache_vram_bytes >> 20) +
                 " MiB, scratch=" + std::to_string(scratch_bytes >> 20) +
-                " MiB, headroom=" + std::to_string(headroom_bytes >> 20) + " MiB), available " +
+                " MiB, headroom=" + std::to_string(headroom_bytes >> 20) +
+                " MiB, batch_slots=" + std::to_string(batch_slots) + "), available " +
                 std::to_string(free_vram_bytes >> 20) + " MiB");
         }
     }

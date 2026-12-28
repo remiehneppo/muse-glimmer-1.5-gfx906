@@ -961,6 +961,14 @@ class ServerIntegrationTests(unittest.TestCase):
         self.assertIn("--draft-block", argv)
         self.assertIn("adaptive", argv)
 
+    def test_vram_cache_flag_forwarded(self) -> None:
+        cfg = server.EngineConfig(kv_cache_vram_mib=4096)
+        cmd = cfg.build_command()
+        self.assertIn("--kv-cache-vram-mib", cmd)
+        self.assertEqual(cmd[cmd.index("--kv-cache-vram-mib") + 1], "4096")
+        args = server.make_arg_parser().parse_args(["--kv-cache-vram-mib", "8192"])
+        self.assertEqual(args.kv_cache_vram_mib, 8192)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -163,6 +163,7 @@ class MuseEngine {
     Buffer d_weights_;
     Buffer d_norms_;
     Buffer d_kv_;
+    Buffer d_vram_cache_;
     Buffer d_scratch_;
     Buffer d_sample_vals_;
     Buffer d_sample_ids_;
@@ -328,7 +329,8 @@ class MuseEngine {
 public:
     MuseEngine(const std::string &mi50_path, int capacity, int chunk,
                bool verify_tensor_sha = false, KvMode kv_mode = KvMode::GlobalQ4,
-               bool adaptive_split_k = false, bool direct_io = false)
+               bool adaptive_split_k = false, bool direct_io = false,
+               size_t kv_cache_vram_bytes = 0)
         : plan_(capacity, chunk), kv_mode_(kv_mode), adaptive_split_k_(adaptive_split_k),
           prefix_(plan_) {
         auto t0 = std::chrono::steady_clock::now();
@@ -408,12 +410,15 @@ public:
         }
 
         size_t total_w = checked_add(align_up(w_cursor, 256), align_up(n_cursor, 256));
-        ws_ = WorkspacePlan::create(plan_, total_w, kv_mode_);
+        ws_ = WorkspacePlan::create(plan_, total_w, kv_mode_, 256ULL << 20, 1,
+                                    kv_cache_vram_bytes);
         ws_.check_vram(free_vram);
 
         d_weights_.allocate(align_up(w_cursor, 256));
         d_norms_.allocate(align_up(n_cursor, 256));
         d_kv_.allocate(ws_.kv_total_bytes);
+        if (ws_.kv_cache_vram_bytes > 0)
+            d_vram_cache_.allocate(ws_.kv_cache_vram_bytes);
         d_scratch_.allocate(ws_.scratch_bytes);
         d_sample_vals_.allocate(16384 * sizeof(float));
         d_sample_ids_.allocate(16384 * sizeof(int32_t));
@@ -1269,53 +1274,82 @@ public:
         return !can_fused_greedy;
     }
 
-    KvTransfer transfer() { return KvTransfer(d_kv_.ptr, ws_, stream_.handle); }
+    KvTransfer transfer(size_t pinned_l2_cap_bytes = 0) {
+        return KvTransfer(d_kv_.ptr, ws_, stream_.handle, d_vram_cache_.ptr,
+                          ws_.kv_cache_vram_bytes, scratch_ptr<float>(ws_.off_logits),
+                          pinned_l2_cap_bytes);
+    }
     const PrefixState &active_prefix() const { return prefix_; }
     void reset_sampler() { rng_initialized_ = false; }
 
     SessionCache::State snapshot(const DFlashDrafter *drafter = nullptr,
                                  KvTransfer *transfer = nullptr) {
         SessionCache::State state{prefix_, {}, 0, rng_seed_, rng_initialized_, 0, {}, {}};
-        if (prefix_.has_logits()) {
+        bool need_sync = false;
+        const bool l1_active = (transfer && transfer->vram_capacity() > 0);
+        if (prefix_.has_logits() && !l1_active) {
             state.logits.resize(vocab);
             HIP(hipMemcpyAsync(state.logits.data(), scratch_ptr<float>(ws_.off_logits),
                                vocab * sizeof(float), hipMemcpyDeviceToHost, stream_.handle));
+            need_sync = true;
         }
-        if (rng_initialized_)
+        if (rng_initialized_) {
             HIP(hipMemcpyAsync(&state.rng, scratch_ptr<uint64_t>(ws_.off_rng_state), sizeof(state.rng),
                                hipMemcpyDeviceToHost, stream_.handle));
-        HIP(hipStreamSynchronize(stream_.handle));
+            need_sync = true;
+        }
+        if (need_sync)
+            HIP(hipStreamSynchronize(stream_.handle));
         if (drafter && transfer && transfer->has_assistant() && !lora_ &&
             drafter->ctx_len() == prefix_.position() && drafter->ctx_len() > 0) {
             state.assistant_ctx_len = drafter->ctx_len();
             state.assistant_revision = drafter->revision();
-            state.assistant_kv.resize(transfer->assistant_bytes(state.assistant_ctx_len));
-            transfer->copy_assistant(state.assistant_ctx_len, state.assistant_kv.data(), false);
+            // When an L1 HBM2 cache pool is active, let SessionCache::save copy D2D into L1
+            // (and demote to L2 Host RAM automatically only when L1 cannot fit it).
+            if (!l1_active) {
+                state.assistant_kv.resize(transfer->assistant_bytes(state.assistant_ctx_len));
+                transfer->copy_assistant(state.assistant_ctx_len, state.assistant_kv.data(), false);
+            }
         }
         return state;
     }
 
     void restore_snapshot(const SessionCache::State &state, DFlashDrafter *drafter = nullptr,
                           KvTransfer *transfer = nullptr) {
+        const bool l1_active = (transfer && transfer->vram_capacity() > 0);
+        bool need_sync = false;
         if (state.prefix.has_logits()) {
-            if (state.logits.size() != vocab)
-                throw std::invalid_argument("invalid logits");
-            HIP(hipMemcpyAsync(scratch_ptr<float>(ws_.off_logits), state.logits.data(),
-                               vocab * sizeof(float), hipMemcpyHostToDevice, stream_.handle));
+            if (state.logits.empty() && l1_active) {
+                // Logits were already restored straight into GPU scratch via L1 D2D.
+            } else {
+                if (state.logits.size() != vocab)
+                    throw std::invalid_argument("invalid logits");
+                HIP(hipMemcpyAsync(scratch_ptr<float>(ws_.off_logits), state.logits.data(),
+                                   vocab * sizeof(float), hipMemcpyHostToDevice, stream_.handle));
+                need_sync = true;
+            }
         }
-        if (state.initialized)
+        if (state.initialized) {
             HIP(hipMemcpyAsync(scratch_ptr<uint64_t>(ws_.off_rng_state), &state.rng, sizeof(state.rng),
                                hipMemcpyHostToDevice, stream_.handle));
-        HIP(hipStreamSynchronize(stream_.handle));
+            need_sync = true;
+        }
+        if (need_sync)
+            HIP(hipStreamSynchronize(stream_.handle));
         prefix_.restore(state.prefix);
         rng_initialized_ = state.initialized;
         rng_seed_ = state.seed;
         if (drafter) {
-            if (!lora_ && transfer && transfer->has_assistant() &&
+            const bool assistant_meta_ok =
+                !lora_ && transfer && transfer->has_assistant() &&
                 state.assistant_ctx_len == state.prefix.position() &&
-                state.assistant_ctx_len > 0 && state.assistant_revision == drafter->revision() &&
-                !state.assistant_kv.empty() &&
-                state.assistant_kv.size() == transfer->assistant_bytes(state.assistant_ctx_len)) {
+                state.assistant_ctx_len > 0 && state.assistant_revision == drafter->revision();
+            if (assistant_meta_ok && state.assistant_kv.empty() && l1_active) {
+                // Assistant ring was already restored straight from L1 VRAM slab via D2D.
+                drafter->set_ctx_len(state.assistant_ctx_len);
+            } else if (assistant_meta_ok && !state.assistant_kv.empty() &&
+                       state.assistant_kv.size() ==
+                           transfer->assistant_bytes(state.assistant_ctx_len)) {
                 transfer->copy_assistant(state.assistant_ctx_len,
                                          const_cast<uint8_t *>(state.assistant_kv.data()), true);
                 drafter->set_ctx_len(state.assistant_ctx_len);

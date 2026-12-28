@@ -275,8 +275,8 @@ int main(int argc, char **argv) {
         bool serve = false, lz4=false;
         int verify_cache_tokens = 0;
         bool synthetic_cache = false;
-        int ram_mib = 0, max_sessions = 32, block_tokens = 512, checkpoint_tokens = 4096,
-            min_tokens = 512;
+        int ram_mib = 0, vram_mib = 0, batch_slots = 1, max_sessions = 32, block_tokens = 512,
+            checkpoint_tokens = 4096, min_tokens = 512;
         bool warmup = false;
         bool profile_decode = false;
         bool no_graph = false;
@@ -291,6 +291,10 @@ int main(int argc, char **argv) {
             };
             if (arg == "--kv-cache-ram-mib")
                 ram_mib = std::stoi(need(arg.c_str()));
+            else if (arg == "--kv-cache-vram-mib")
+                vram_mib = std::stoi(need(arg.c_str()));
+            else if (arg == "--batch-slots")
+                batch_slots = std::stoi(need(arg.c_str()));
             else if (arg == "--kv-cache-max-sessions")
                 max_sessions = std::stoi(need(arg.c_str()));
             else if (arg == "--kv-cache-block-tokens")
@@ -407,23 +411,29 @@ int main(int argc, char **argv) {
         }
 
         if (vram_matrix) {
+            if (vram_mib < 0 || batch_slots < 1 || batch_slots > 8)
+                throw std::invalid_argument("invalid --kv-cache-vram-mib or --batch-slots");
             size_t free_vram = require_mi50();
             const size_t approx_weights = 14364950528ULL; // .mi50 v1 weights + FP32 norms
             std::cout << "{\"free_vram_mib\":" << (free_vram >> 20) << ",\"chunk\":" << chunk
-                      << ",\"entries\":[";
+                      << ",\"batch_slots\":" << batch_slots
+                      << ",\"kv_cache_vram_mib\":" << vram_mib << ",\"entries\":[";
             bool first = true;
-            for (int cap : {8192, 131072, 524288, 1048576}) {
+            for (int cap : {8192, 16384, 32768, 131072, 524288, 1048576}) {
                 for (KvMode kvm : {KvMode::Fp16, KvMode::GlobalQ4}) {
                     auto wp = WorkspacePlan::create(Plan(cap, std::min(chunk, cap)),
-                                                    approx_weights, kvm);
+                                                    approx_weights, kvm, 256ULL << 20, batch_slots,
+                                                    size_t(vram_mib) << 20);
                     bool fits = wp.total_required_bytes() <= free_vram;
                     if (!first)
                         std::cout << ",";
                     first = false;
                     std::cout << "{\"capacity\":" << cap << ",\"kv_mode\":\"" << kv_mode_name(kvm)
-                              << "\",\"weights_mib\":" << (wp.weights_bytes >> 20)
+                              << "\",\"batch_slots\":" << wp.batch_slots
+                              << ",\"weights_mib\":" << (wp.weights_bytes >> 20)
                               << ",\"kv_local_mib\":" << (wp.kv_local_bytes >> 20)
                               << ",\"kv_global_mib\":" << (wp.kv_global_bytes >> 20)
+                              << ",\"kv_cache_vram_mib\":" << (wp.kv_cache_vram_bytes >> 20)
                               << ",\"scratch_mib\":" << (wp.scratch_bytes >> 20)
                               << ",\"headroom_mib\":" << (wp.headroom_bytes >> 20)
                               << ",\"total_required_mib\":" << (wp.total_required_bytes() >> 20)
@@ -434,9 +444,11 @@ int main(int argc, char **argv) {
             return 0;
         }
 
-        if (ram_mib < 0 || max_sessions < 1 || block_tokens < 1 || block_tokens > window ||
-            checkpoint_tokens < 1 || min_tokens < 1)
+        if (ram_mib < 0 || vram_mib < 0 || max_sessions < 1 || block_tokens < 1 ||
+            block_tokens > window || checkpoint_tokens < 1 || min_tokens < 1)
             throw std::invalid_argument("invalid KV cache settings");
+        if (batch_slots != 1)
+            throw std::invalid_argument("--batch-slots > 1 is only supported with --vram-matrix (P11-04 deferred)");
         if (model_path.empty())
             throw std::invalid_argument("--model is required");
         if (ids_str.empty() && !serve && probe_pos < 0 && eval_decode_logits_dir.empty())
@@ -455,7 +467,7 @@ int main(int argc, char **argv) {
         if (serve)
             std::signal(SIGUSR1, [](int) { cancelled = 1; });
         MuseEngine engine(model_path, capacity, chunk, verify_sha, kv_mode, adaptive_split_k,
-                          direct_io);
+                          direct_io, size_t(vram_mib) << 20);
         std::unique_ptr<LoraAdapter> active_lora;
         if (!adapter_name.empty()) {
             active_lora =
@@ -472,10 +484,17 @@ int main(int argc, char **argv) {
         if (verify_cache_tokens) {
             if (verify_cache_tokens < 1 || verify_cache_tokens > capacity - 9)
                 throw std::invalid_argument("invalid cache verification length");
-            verify_cache(engine, make_repeated_prompt(ids, verify_cache_tokens), lz4, synthetic_cache);
-            std::cout << "{\"cache_exact\":true,\"tokens\":" << verify_cache_tokens
-                      << ",\"synthetic_prefix\":" << (synthetic_cache ? "true" : "false") << "}"
-                      << std::endl;
+            auto vc = verify_cache(engine, make_repeated_prompt(ids, verify_cache_tokens), lz4,
+                                   synthetic_cache);
+            std::cout << std::fixed << std::setprecision(3)
+                      << "{\"cache_exact\":true,\"tokens\":" << verify_cache_tokens
+                      << ",\"synthetic_prefix\":" << (synthetic_cache ? "true" : "false")
+                      << ",\"kv_bytes\":" << vc.kv_bytes
+                      << ",\"save_ms\":" << vc.save_ms
+                      << ",\"restore_ms\":" << vc.restore_ms
+                      << ",\"vram_hits\":" << vc.vram_hits
+                      << ",\"ram_hits\":" << vc.ram_hits
+                      << ",\"vram_demotions\":" << vc.demotions << "}" << std::endl;
             return 0;
         }
         if (probe_prefill) {
@@ -1118,9 +1137,12 @@ int main(int argc, char **argv) {
         }
 
         if (serve) {
-
-            SessionCache cache(size_t(ram_mib) << 20, max_sessions, block_tokens, min_tokens, lz4);
-            auto transfer = engine.transfer();
+            const bool cache_enabled = (ram_mib > 0 || vram_mib > 0);
+            const size_t pinned_l2_cap =
+                std::min(size_t(ram_mib) << 20, size_t(2ULL << 30));
+            SessionCache cache(size_t(ram_mib) << 20, max_sessions, block_tokens, min_tokens, lz4,
+                               size_t(vram_mib) << 20);
+            auto transfer = engine.transfer(pinned_l2_cap);
             std::unique_ptr<DFlashDrafter> drafter;
             if (!assistant_path.empty()) {
                 drafter = std::make_unique<DFlashDrafter>(
@@ -1210,7 +1232,7 @@ int main(int argc, char **argv) {
                     auto key = engine.prefix_key();
                     auto save = [&] {
                         int n = engine.prefix_position();
-                        if (!ram_mib || n < min_tokens || n == saved)
+                        if (!cache_enabled || n < min_tokens || n == saved)
                             return;
                         // Forward enqueues HIP work asynchronously. Attribute the wait to prefill.
                         HIP(hipStreamSynchronize(engine.stream_handle()));
@@ -1225,13 +1247,13 @@ int main(int argc, char **argv) {
                     bool compatible = ws == active_ws && session == active_session &&
                                       extends(req_ids, current.ids()) &&
                                       (req_ids.size() != current.ids().size() || current.has_logits());
-                    if (compatible && ram_mib && current.position() < int(req_ids.size()))
+                    if (compatible && cache_enabled && current.position() < int(req_ids.size()))
                         compatible = cache.matched(ws, key, req_ids) <= current.position();
                     if (!compatible || reset) {
                         save();
                         reset_all();
                         saved = 0;
-                        if (ram_mib && !reset) {
+                        if (cache_enabled && !reset) {
                             auto begin = Clock::now();
                             try {
                                 auto hit = cache.restore(ws, key, req_ids, transfer, session);
@@ -1248,7 +1270,7 @@ int main(int argc, char **argv) {
                     }
                     active_ws = ws;
                     active_session = session;
-                    if (seeded && (ram_mib || !request.empty()))
+                    if (seeded && (cache_enabled || !request.empty()))
                         engine.reset_sampler();
                     auto setup_ms = elapsed(start);
                     auto checkpoint_cb = [&](bool last) {
@@ -1289,9 +1311,13 @@ int main(int argc, char **argv) {
                     st.ttft_ms += setup_ms;
                     double suffix_ms = std::max(0., st.ttft_ms - save_ms - restore_ms);
                     std::ostringstream extra;
-                    if (ram_mib || stream || !request.empty())
+                    if (cache_enabled || stream || !request.empty())
                         extra << ",\"request_id\":\"" << request
                               << "\",\"cache_bytes\":" << cache.used()
+                              << ",\"vram_cache_bytes\":" << cache.vram_used()
+                              << ",\"vram_hits\":" << cache.vram_hits()
+                              << ",\"ram_hits\":" << cache.ram_hits()
+                              << ",\"vram_demotions\":" << cache.demotions()
                               << ",\"evictions\":" << cache.evictions() << ",\"save_ms\":" << save_ms
                               << ",\"suffix_ms\":" << suffix_ms << ",\"restore_ms\":" << restore_ms
                               << ",\"cached_tokens\":" << st.prompt_tokens - st.prefill_tokens_run;

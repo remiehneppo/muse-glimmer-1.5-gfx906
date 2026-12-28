@@ -1,0 +1,144 @@
+{
+  "ticket": "P11-01..03",
+  "commit_base": "0817825",
+  "hardware": "MI50 32 GiB (gfx906), Xeon E5-2686 v4, PCIe Gen3 x16",
+  "microbench_8k_kv_bytes": 115867648,
+  "microbench": {
+    "raw_pinned_h2d_64MiB_ms": 6.184,
+    "raw_pinned_h2d_64MiB_gb_s": 10.852,
+    "raw_pinned_d2h_64MiB_ms": 4.699,
+    "raw_pinned_d2h_64MiB_gb_s": 14.281,
+    "raw_d2d_64MiB_ms": 0.180,
+    "raw_d2d_64MiB_gb_s": 743.687,
+    "kv_sg_before_rot_8k_ms": 0.627,
+    "kv_sg_before_rot_8k_gb_s": 380.893,
+    "kv_sg_after_rot_8k_ms": 0.319,
+    "kv_sg_after_rot_8k_gb_s": 726.749,
+    "async_h2d_40MiB_gb_s": 13.412
+  },
+  "verify_cache": {
+    "32k_l2_ram_synthetic": {
+      "cache_exact": true,
+      "tokens": 32768,
+      "kv_bytes": 218103808,
+      "save_ms_incl_2gib_pool_init": 739.312,
+      "restore_ms": 18.360,
+      "restore_gb_s": 11.88,
+      "vram_hits": 0,
+      "ram_hits": 1,
+      "vram_demotions": 0
+    },
+    "32k_l1_vram_synthetic": {
+      "cache_exact": true,
+      "tokens": 32768,
+      "kv_bytes": 218103808,
+      "save_ms": 0.811,
+      "restore_ms": 1.056,
+      "vram_hits": 1,
+      "ram_hits": 0,
+      "vram_demotions": 0
+    },
+    "32k_l1_to_l2_demote_64mib_pool": {
+      "cache_exact": true,
+      "tokens": 32768,
+      "kv_bytes": 218103808,
+      "save_ms_incl_2gib_pool_init": 734.572,
+      "restore_ms": 24.606,
+      "vram_hits": 0,
+      "ram_hits": 1,
+      "vram_demotions": 63
+    },
+    "128k_l2_ram_synthetic": {
+      "cache_exact": true,
+      "tokens": 131072,
+      "kv_bytes": 627048448,
+      "save_ms_incl_2gib_pool_init": 779.988,
+      "restore_ms": 53.890,
+      "restore_gb_s": 11.64,
+      "vram_hits": 0,
+      "ram_hits": 1,
+      "vram_demotions": 0
+    },
+    "128k_l1_vram_synthetic": {
+      "cache_exact": true,
+      "tokens": 131072,
+      "kv_bytes": 627048448,
+      "save_ms": 2.115,
+      "restore_ms": 2.483,
+      "eff_d2d_gb_s": 505.07,
+      "vram_hits": 1,
+      "ram_hits": 0,
+      "vram_demotions": 0
+    },
+    "4k_l1_vram_real": {
+      "cache_exact": true,
+      "tokens": 4096,
+      "kv_bytes": 98828288,
+      "save_ms": 0.374,
+      "restore_ms": 0.732,
+      "vram_hits": 1,
+      "ram_hits": 0,
+      "vram_demotions": 0
+    }
+  },
+  "bench_sessions_8k": {
+    "l2_ram_vram_0": [
+      {
+        "sessions": 1,
+        "cold_save_ms": 15.965,
+        "cold_tok_s": 522.55,
+        "cache_bytes": 219987208,
+        "vram_cache_bytes": 0,
+        "vram_hits": 0,
+        "ram_hits": 10,
+        "vram_demotions": 0,
+        "ttft_ms": { "p50": 10.425, "p95": 12.52 },
+        "restore_ms": { "p50": 9.862, "p95": 10.284 },
+        "save_ms": { "p50": 0.023, "p95": 1.733 },
+        "restore_gb_s_p50": 11.75
+      },
+      {
+        "sessions": 4,
+        "cold_save_ms": 18.413,
+        "cold_tok_s": 518.94,
+        "cache_bytes": 879948832,
+        "vram_cache_bytes": 0,
+        "vram_hits": 0,
+        "ram_hits": 20,
+        "vram_demotions": 0,
+        "ttft_ms": { "p50": 10.58, "p95": 12.65 },
+        "restore_ms": { "p50": 10.004, "p95": 10.384 },
+        "save_ms": { "p50": 0.026, "p95": 1.751 },
+        "restore_gb_s_p50": 11.58
+      }
+    ],
+    "l1_vram_4096mib": [
+      {
+        "sessions": 1,
+        "cold_save_ms": 1.218,
+        "cold_tok_s": 518.71,
+        "cache_bytes": 262664,
+        "vram_cache_bytes": 219724544,
+        "vram_hits": 10,
+        "ram_hits": 0,
+        "vram_demotions": 0,
+        "ttft_ms": { "p50": 1.12, "p95": 1.32 },
+        "restore_ms": { "p50": 0.572, "p95": 0.607 },
+        "save_ms": { "p50": 0.023, "p95": 0.220 }
+      },
+      {
+        "sessions": 4,
+        "cold_save_ms": 1.392,
+        "cold_tok_s": 516.755,
+        "cache_bytes": 1050656,
+        "vram_cache_bytes": 878898176,
+        "vram_hits": 20,
+        "ram_hits": 0,
+        "vram_demotions": 0,
+        "ttft_ms": { "p50": 1.04, "p95": 1.25 },
+        "restore_ms": { "p50": 0.495, "p95": 0.624 },
+        "save_ms": { "p50": 0.025, "p95": 0.211 }
+      }
+    ]
+  }
+}

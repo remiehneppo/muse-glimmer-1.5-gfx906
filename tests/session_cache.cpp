@@ -560,6 +560,239 @@ void test_assistant_ring_snapshot_and_isolation() {
     assert(pair_budget.used() == 0);
 }
 
+struct FakeVramTransfer {
+    static constexpr size_t kGlobalBytesPerTok = 4;
+    static constexpr size_t kLocalBytesPerTok = 8;
+
+    std::vector<uint8_t> global_kv;
+    std::vector<uint8_t> local_kv;
+    std::vector<uint8_t> expected_global;
+    std::vector<uint8_t> expected_local;
+    std::vector<uint8_t> vram_pool;
+    std::shared_ptr<VramAllocator> alloc;
+    std::vector<uint8_t> assistant_ring;
+    std::vector<uint8_t> expected_assistant_ring;
+    bool assistant_attached = false;
+
+    size_t d2d_saves = 0, d2d_restores = 0;
+    size_t pcie_saves = 0, pcie_restores = 0;
+    size_t demote_calls = 0;
+    size_t assistant_d2d_saves = 0, assistant_d2d_restores = 0;
+    int fail_demote_after = -1;
+
+    explicit FakeVramTransfer(size_t pool_bytes)
+        : vram_pool(pool_bytes, 0), alloc(std::make_shared<VramAllocator>(pool_bytes)) {}
+
+    size_t vram_capacity() const { return alloc ? alloc->capacity() : 0; }
+    std::shared_ptr<VramAllocator> vram_allocator() const { return alloc; }
+
+    void populate(int total_tokens, uint32_t tag) {
+        const size_t gsz = static_cast<size_t>(total_tokens) * kGlobalBytesPerTok;
+        const size_t lsz = static_cast<size_t>(total_tokens) * kLocalBytesPerTok;
+        global_kv.resize(gsz);
+        local_kv.resize(lsz);
+        for (int pos = 0; pos < total_tokens; ++pos) {
+            for (size_t b = 0; b < kGlobalBytesPerTok; ++b)
+                global_kv[static_cast<size_t>(pos) * kGlobalBytesPerTok + b] =
+                    FakeTransfer::pattern(false, pos, b, tag);
+            for (size_t b = 0; b < kLocalBytesPerTok; ++b)
+                local_kv[static_cast<size_t>(pos) * kLocalBytesPerTok + b] =
+                    FakeTransfer::pattern(true, pos, b, tag);
+        }
+        expected_global = global_kv;
+        expected_local = local_kv;
+    }
+
+    void clear_device() {
+        std::fill(global_kv.begin(), global_kv.end(), uint8_t{0});
+        std::fill(local_kv.begin(), local_kv.end(), uint8_t{0});
+        std::fill(assistant_ring.begin(), assistant_ring.end(), uint8_t{0});
+    }
+
+    size_t bytes(bool local, int count) const {
+        return static_cast<size_t>(count) * (local ? kLocalBytesPerTok : kGlobalBytesPerTok);
+    }
+
+    void copy(bool local, int start, int count, void *host, bool restore) {
+        BlockTransferOp op{local, start, count, host};
+        copy_blocks(std::span<const BlockTransferOp>(&op, 1), restore);
+    }
+
+    void copy_blocks(std::span<const BlockTransferOp> ops, bool restore) {
+        if (restore)
+            ++pcie_restores;
+        else
+            ++pcie_saves;
+        for (const auto &op : ops) {
+            const size_t stride = op.local ? kLocalBytesPerTok : kGlobalBytesPerTok;
+            auto &buf = op.local ? local_kv : global_kv;
+            const size_t off = static_cast<size_t>(op.start) * stride;
+            const size_t len = static_cast<size_t>(op.count) * stride;
+            assert(off + len <= buf.size());
+            if (len == 0)
+                continue;
+            if (restore)
+                std::memcpy(buf.data() + off, op.host, len);
+            else
+                std::memcpy(op.host, buf.data() + off, len);
+        }
+    }
+
+    void copy_device_blocks(std::span<const DeviceBlockOp> ops, bool restore, bool /*sync*/ = true) {
+        if (restore)
+            ++d2d_restores;
+        else
+            ++d2d_saves;
+        for (const auto &op : ops) {
+            const size_t stride = op.local ? kLocalBytesPerTok : kGlobalBytesPerTok;
+            auto &buf = op.local ? local_kv : global_kv;
+            const size_t off = static_cast<size_t>(op.start) * stride;
+            const size_t len = static_cast<size_t>(op.count) * stride;
+            assert(off + len <= buf.size());
+            assert(op.slab.valid() && op.slab.offset + len <= vram_pool.size());
+            if (len == 0)
+                continue;
+            if (restore)
+                std::memcpy(buf.data() + off, vram_pool.data() + op.slab.offset, len);
+            else
+                std::memcpy(vram_pool.data() + op.slab.offset, buf.data() + off, len);
+        }
+    }
+
+    void demote_vram_to_host(VramSlab slab, void *host, size_t payload_bytes) {
+        if (fail_demote_after >= 0 && static_cast<int>(demote_calls) == fail_demote_after)
+            throw std::runtime_error("injected demote failure");
+        assert(slab.valid() && slab.offset + payload_bytes <= vram_pool.size());
+        std::memcpy(host, vram_pool.data() + slab.offset, payload_bytes);
+        ++demote_calls;
+    }
+
+    bool has_assistant() const { return assistant_attached; }
+    size_t assistant_bytes(int ctx_len) const {
+        if (!assistant_attached || ctx_len <= 0)
+            return 0;
+        return static_cast<size_t>(std::min(ctx_len, 2048)) * 4u;
+    }
+    void copy_assistant(int ctx_len, void *host, bool restore) {
+        size_t len = assistant_bytes(ctx_len);
+        assert(len <= assistant_ring.size());
+        if (restore)
+            std::memcpy(assistant_ring.data(), host, len);
+        else
+            std::memcpy(host, assistant_ring.data(), len);
+    }
+    void copy_assistant_device(int ctx_len, VramSlab slab, bool restore, bool /*sync*/ = true) {
+        size_t len = assistant_bytes(ctx_len);
+        assert(len <= assistant_ring.size() && slab.valid() &&
+               slab.offset + len <= vram_pool.size());
+        if (restore) {
+            std::memcpy(assistant_ring.data(), vram_pool.data() + slab.offset, len);
+            ++assistant_d2d_restores;
+        } else {
+            std::memcpy(vram_pool.data() + slab.offset, assistant_ring.data(), len);
+            ++assistant_d2d_saves;
+        }
+    }
+};
+
+void test_vram_pool_demote_promote_and_clear() {
+    const PrefixKey key{"model", "tok", "q4", "grouped", std::nullopt};
+    // Each 64-tok session has 1 global (256 B) + 1 local (512 B) = 768 B (aligned 256 B each).
+    // Pool holds 1536 B = exactly 2 sessions in L1 VRAM!
+    FakeVramTransfer t(1536);
+    auto ids_a = make_ids(64, 0);
+    auto ids_b = make_ids(64, 200);
+    auto ids_c = make_ids(64, 400);
+
+    SessionCache cache(1 << 20, 8, 64, 1, false, t.vram_capacity());
+
+    // 1. Save A and B -> both fit in L1 VRAM with zero PCIe!
+    t.populate(64, 0xA1u);
+    auto exp_a_g = t.global_kv, exp_a_l = t.local_kv;
+    cache.save("ws1", "a", key, make_state(key, ids_a, {64}, 1, 1), t);
+    t.populate(64, 0xB2u);
+    auto exp_b_g = t.global_kv, exp_b_l = t.local_kv;
+    cache.save("ws1", "b", key, make_state(key, ids_b, {64}, 2, 2), t);
+    assert(cache.vram_used() == 1536);
+    assert(t.d2d_saves == 2 && t.pcie_saves == 0 && cache.demotions() == 0);
+
+    // Hit A in L1 -> pure D2D, zero PCIe!
+    t.clear_device();
+    auto ra = cache.restore("ws1", key, ids_a, t, "a");
+    assert(ra && ra->rng == 1 && t.global_kv == exp_a_g && t.local_kv == exp_a_l);
+    assert(cache.vram_hits() == 1 && cache.ram_hits() == 0 && t.pcie_restores == 0);
+
+    // 2. Save C -> L1 full, demotes LRU (B, since A was just touched!) to L2 Host RAM.
+    t.populate(64, 0xC3u);
+    auto exp_c_g = t.global_kv, exp_c_l = t.local_kv;
+    cache.save("ws2", "c", key, make_state(key, ids_c, {64}, 3, 3), t);
+    assert(cache.demotions() >= 1);
+    assert(cache.vram_used() <= 1536);
+
+    // 3. Restore B from L2 -> succeeds byte-exact AND promotes B back into L1 (demoting A)!
+    t.clear_device();
+    size_t d2d_saves_before = t.d2d_saves;
+    auto rb = cache.restore("ws1", key, ids_b, t, "b");
+    assert(rb && rb->rng == 2 && t.global_kv == exp_b_g && t.local_kv == exp_b_l);
+    assert(cache.ram_hits() == 1 && t.pcie_restores == 1 && t.d2d_saves > d2d_saves_before);
+
+    // Verify A (now in L2) is still byte-exact too!
+    t.clear_device();
+    auto ra2 = cache.restore("ws1", key, ids_a, t, "a");
+    assert(ra2 && ra2->rng == 1 && t.global_kv == exp_a_g && t.local_kv == exp_a_l);
+
+    // 4. Selective clear frees only target workspace's L1 slabs.
+    cache.clear("ws1");
+    assert(!cache.restore("ws1", key, ids_a, t, "a").has_value());
+    assert(!cache.restore("ws1", key, ids_b, t, "b").has_value());
+    t.clear_device();
+    auto rc = cache.restore("ws2", key, ids_c, t, "c");
+    assert(rc && rc->rng == 3 && t.global_kv == exp_c_g && t.local_kv == exp_c_l);
+    cache.clear();
+    assert(cache.used() == 0 && cache.vram_used() == 0);
+
+    // 5. L1-only mode (ram_budget == 0) + Radix shared block survival.
+    {
+        FakeVramTransfer tv(2048);
+        tv.populate(128, 0xD4u);
+        auto p64 = make_ids(64, 0);
+        auto p128 = make_ids(128, 0);
+        SessionCache l1_only(0, 4, 64, 1, false, tv.vram_capacity());
+        l1_only.save("ws", "s1", key, make_state(key, p64, {64}, 10, 1), tv);
+        l1_only.save("ws", "s2", key, make_state(key, p128, {64, 64}, 20, 2), tv);
+        assert(l1_only.vram_used() == 1536);
+        l1_only.clear("ws", "s1");
+        assert(l1_only.vram_used() == 1536); // shared [0..64) survives!
+        tv.clear_device();
+        auto r128 = l1_only.restore("ws", key, p128, tv, "s2");
+        assert(r128 && tv.global_kv == tv.expected_global && tv.local_kv == tv.expected_local);
+        assert(l1_only.vram_hits() == 1 && tv.pcie_restores == 0);
+        l1_only.clear();
+        assert(l1_only.vram_used() == 0);
+    }
+
+    // 6. Assistant ring stored in L1 VRAM via pure D2D.
+    {
+        FakeVramTransfer ta(2048);
+        ta.assistant_attached = true;
+        ta.populate(64, 0xE5u);
+        ta.assistant_ring.assign(ta.assistant_bytes(64), 0x7Au);
+        ta.expected_assistant_ring = ta.assistant_ring;
+        SessionCache acache(1 << 20, 4, 64, 1, false, ta.vram_capacity());
+        auto st = make_state(key, ids_a, {64}, 42, 99);
+        st.assistant_ctx_len = 64;
+        st.assistant_revision = "rev-a";
+        acache.save("ws", "s1", key, st, ta);
+        assert(ta.assistant_d2d_saves == 1);
+        ta.clear_device();
+        auto hit = acache.restore("ws", key, ids_a, ta, "s1");
+        assert(hit && hit->assistant_ctx_len == 64 && hit->assistant_kv.empty());
+        assert(ta.assistant_d2d_restores == 1 && ta.assistant_ring == ta.expected_assistant_ring);
+        acache.clear();
+        assert(acache.vram_used() == 0);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -571,5 +804,6 @@ int main() {
     test_lru_budget_shared_eviction_and_clear();
     test_transfer_exception_safety();
     test_assistant_ring_snapshot_and_isolation();
+    test_vram_pool_demote_promote_and_clear();
     return 0;
 }
