@@ -361,6 +361,180 @@ void check_interleaved(unsigned n, unsigned k) {
         check(m, x - 1);
 }
 
+void bench_smallm_repacked(unsigned n, unsigned k, unsigned m) {
+    Stream st;
+    auto stream = st.handle;
+    auto data = make_synthetic(m, n, k, 0, 0, 0);
+    Buffer codes, params, a, sums, sx, out, temp;
+    upload(codes, data.codes, stream);
+    upload(params, data.params, stream);
+    upload(a, data.a, stream);
+    upload(sums, data.sums, stream);
+    upload(sx, data.sx, stream);
+    temp.allocate(kRepackBytes);
+    const size_t count = size_t(m) * n;
+    std::vector<float> ref(count), got(count);
+    out.allocate(count * sizeof(float));
+    unsigned groups = k / 256u;
+    unsigned stride_a_words = data.stride_a / 4u;
+
+    hipLaunchKernelGGL(gemm_ref, dim3(n / 4u, m), 128, 0, stream, codes.as<uint32_t>(),
+                       params.as<Params>(), a.as<uint32_t>(), stride_a_words, sums.as<int32_t>(),
+                       data.stride_sums, sx.as<float>(), m, n, groups, out.as<float>(), n);
+    HIP(hipMemcpyAsync(ref.data(), out.ptr, count * sizeof(float), hipMemcpyDeviceToHost, stream));
+    repack_projection(stream, codes.ptr, params.ptr, n, k, temp.ptr);
+    HIP(hipStreamSynchronize(stream));
+
+    double base_p50 = 0.0;
+    auto test = [&](const char *label, auto &&launch, const void *fn) {
+        HIP(hipMemsetAsync(out.ptr, 0xff, count * sizeof(float), stream));
+        launch();
+        HIP(hipGetLastError());
+        HIP(hipMemcpyAsync(got.data(), out.ptr, count * sizeof(float), hipMemcpyDeviceToHost,
+                           stream));
+        HIP(hipStreamSynchronize(stream));
+        if (std::memcmp(got.data(), ref.data(), count * sizeof(float)) != 0)
+            throw std::runtime_error(std::string(label) + " mismatch n=" + std::to_string(n) +
+                                     " k=" + std::to_string(k) + " m=" + std::to_string(m));
+        double p95 = 0.0;
+        double p50 = measure_us(launch, stream, p95);
+        if (base_p50 == 0.0)
+            base_p50 = p50;
+        hipFuncAttributes attr{};
+        HIP(hipFuncGetAttributes(&attr, fn));
+        std::cout << std::fixed << std::setprecision(2) << "{\"n\":" << n << ",\"k\":" << k
+                  << ",\"m\":" << m << ",\"kernel\":\"" << label << "\",\"p50_us\":" << p50
+                  << ",\"p95_us\":" << p95 << ",\"speedup\":" << (base_p50 / p50)
+                  << ",\"vgpr\":" << attr.numRegs << ",\"lds\":" << attr.sharedSizeBytes
+                  << ",\"local\":" << attr.localSizeBytes << "}\n";
+    };
+
+    if (m == 16) {
+        test(
+            "splitg2_2bar_pf",
+            [&]() {
+                hipLaunchKernelGGL(
+                    HIP_KERNEL_NAME(gemm_splitg_smallm<16, 32, 2, 4, 2, 3, 2, true,
+                                                       SplitGLinearStore, false>),
+                    dim3(n / 32u), dim3(128), 0, stream, codes.as<uint32_t>(), params.as<Params>(),
+                    a.as<uint32_t>(), stride_a_words, sums.as<int32_t>(), data.stride_sums,
+                    sx.as<float>(), m, n, groups, out.as<float>(), n);
+            },
+            reinterpret_cast<const void *>(
+                gemm_splitg_smallm<16, 32, 2, 4, 2, 3, 2, true, SplitGLinearStore, false>));
+        test(
+            "splitg2_2bar_npf",
+            [&]() {
+                hipLaunchKernelGGL(
+                    HIP_KERNEL_NAME(gemm_splitg_smallm<16, 32, 2, 4, 2, 3, 4, false,
+                                                       SplitGLinearStore, false>),
+                    dim3(n / 32u), dim3(128), 0, stream, codes.as<uint32_t>(), params.as<Params>(),
+                    a.as<uint32_t>(), stride_a_words, sums.as<int32_t>(), data.stride_sums,
+                    sx.as<float>(), m, n, groups, out.as<float>(), n);
+            },
+            reinterpret_cast<const void *>(
+                gemm_splitg_smallm<16, 32, 2, 4, 2, 3, 4, false, SplitGLinearStore, false>));
+        test(
+            "splitg2_1bar_pf",
+            [&]() {
+                hipLaunchKernelGGL(
+                    HIP_KERNEL_NAME(gemm_splitg_smallm<16, 32, 2, 4, 2, 3, 2, true,
+                                                       SplitGLinearStore, true>),
+                    dim3(n / 32u), dim3(128), 0, stream, codes.as<uint32_t>(), params.as<Params>(),
+                    a.as<uint32_t>(), stride_a_words, sums.as<int32_t>(), data.stride_sums,
+                    sx.as<float>(), m, n, groups, out.as<float>(), n);
+            },
+            reinterpret_cast<const void *>(
+                gemm_splitg_smallm<16, 32, 2, 4, 2, 3, 2, true, SplitGLinearStore, true>));
+        test(
+            "splitg2_1bar_npf",
+            [&]() {
+                hipLaunchKernelGGL(
+                    HIP_KERNEL_NAME(gemm_splitg_smallm<16, 32, 2, 4, 2, 3, 4, false,
+                                                       SplitGLinearStore, true>),
+                    dim3(n / 32u), dim3(128), 0, stream, codes.as<uint32_t>(), params.as<Params>(),
+                    a.as<uint32_t>(), stride_a_words, sums.as<int32_t>(), data.stride_sums,
+                    sx.as<float>(), m, n, groups, out.as<float>(), n);
+            },
+            reinterpret_cast<const void *>(
+                gemm_splitg_smallm<16, 32, 2, 4, 2, 3, 4, false, SplitGLinearStore, true>));
+    } else if (m == 8) {
+        test(
+            "splitg4_2bar_pf",
+            [&]() {
+                hipLaunchKernelGGL(
+                    HIP_KERNEL_NAME(gemm_splitg_smallm<8, 32, 1, 4, 4, 2, 4, true,
+                                                       SplitGLinearStore, false>),
+                    dim3(n / 32u), dim3(256), 0, stream, codes.as<uint32_t>(), params.as<Params>(),
+                    a.as<uint32_t>(), stride_a_words, sums.as<int32_t>(), data.stride_sums,
+                    sx.as<float>(), m, n, groups, out.as<float>(), n);
+            },
+            reinterpret_cast<const void *>(
+                gemm_splitg_smallm<8, 32, 1, 4, 4, 2, 4, true, SplitGLinearStore, false>));
+        test(
+            "splitg4_1bar_pf",
+            [&]() {
+                hipLaunchKernelGGL(
+                    HIP_KERNEL_NAME(gemm_splitg_smallm<8, 32, 1, 4, 4, 2, 4, true,
+                                                       SplitGLinearStore, true>),
+                    dim3(n / 32u), dim3(256), 0, stream, codes.as<uint32_t>(), params.as<Params>(),
+                    a.as<uint32_t>(), stride_a_words, sums.as<int32_t>(), data.stride_sums,
+                    sx.as<float>(), m, n, groups, out.as<float>(), n);
+            },
+            reinterpret_cast<const void *>(
+                gemm_splitg_smallm<8, 32, 1, 4, 4, 2, 4, true, SplitGLinearStore, true>));
+        test(
+            "splitg4_2bar_npf",
+            [&]() {
+                hipLaunchKernelGGL(
+                    HIP_KERNEL_NAME(gemm_splitg_smallm<8, 32, 1, 4, 4, 2, 4, false,
+                                                       SplitGLinearStore, false>),
+                    dim3(n / 32u), dim3(256), 0, stream, codes.as<uint32_t>(), params.as<Params>(),
+                    a.as<uint32_t>(), stride_a_words, sums.as<int32_t>(), data.stride_sums,
+                    sx.as<float>(), m, n, groups, out.as<float>(), n);
+            },
+            reinterpret_cast<const void *>(
+                gemm_splitg_smallm<8, 32, 1, 4, 4, 2, 4, false, SplitGLinearStore, false>));
+        test(
+            "splitg4_1bar_npf",
+            [&]() {
+                hipLaunchKernelGGL(
+                    HIP_KERNEL_NAME(gemm_splitg_smallm<8, 32, 1, 4, 4, 2, 4, false,
+                                                       SplitGLinearStore, true>),
+                    dim3(n / 32u), dim3(256), 0, stream, codes.as<uint32_t>(), params.as<Params>(),
+                    a.as<uint32_t>(), stride_a_words, sums.as<int32_t>(), data.stride_sums,
+                    sx.as<float>(), m, n, groups, out.as<float>(), n);
+            },
+            reinterpret_cast<const void *>(
+                gemm_splitg_smallm<8, 32, 1, 4, 4, 2, 4, false, SplitGLinearStore, true>));
+    } else if (m == 4) {
+        test(
+            "splitg4_2bar_pf",
+            [&]() {
+                hipLaunchKernelGGL(
+                    HIP_KERNEL_NAME(gemm_splitg_smallm<4, 32, 1, 2, 4, 2, 4, true,
+                                                       SplitGLinearStore, false>),
+                    dim3(n / 32u), dim3(256), 0, stream, codes.as<uint32_t>(), params.as<Params>(),
+                    a.as<uint32_t>(), stride_a_words, sums.as<int32_t>(), data.stride_sums,
+                    sx.as<float>(), m, n, groups, out.as<float>(), n);
+            },
+            reinterpret_cast<const void *>(
+                gemm_splitg_smallm<4, 32, 1, 2, 4, 2, 4, true, SplitGLinearStore, false>));
+        test(
+            "splitg4_1bar_pf",
+            [&]() {
+                hipLaunchKernelGGL(
+                    HIP_KERNEL_NAME(gemm_splitg_smallm<4, 32, 1, 2, 4, 2, 4, true,
+                                                       SplitGLinearStore, true>),
+                    dim3(n / 32u), dim3(256), 0, stream, codes.as<uint32_t>(), params.as<Params>(),
+                    a.as<uint32_t>(), stride_a_words, sums.as<int32_t>(), data.stride_sums,
+                    sx.as<float>(), m, n, groups, out.as<float>(), n);
+            },
+            reinterpret_cast<const void *>(
+                gemm_splitg_smallm<4, 32, 1, 2, 4, 2, 4, true, SplitGLinearStore, true>));
+    }
+}
+
 void run_shape(const char *op, unsigned n, unsigned k, const std::vector<unsigned> &ms,
                unsigned pad_a, unsigned pad_s, unsigned pad_o, bool check_cpu) {
     Stream stream;
@@ -410,6 +584,13 @@ int main(int argc, char **argv) {
                 if (shape.n != 202048)
                     check_interleaved(shape.n, shape.k);
             std::cout << "{\"interleaved_exact\":true}\n";
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--bench-smallm") {
+            for (unsigned m : {4u, 8u, 16u})
+                for (auto shape : kShapes)
+                    if (shape.n != 202048)
+                        bench_smallm_repacked(shape.n, shape.k, m);
             return 0;
         }
         bool full = (argc > 1 && std::string(argv[1]) == "--full");

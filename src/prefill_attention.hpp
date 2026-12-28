@@ -569,7 +569,8 @@ inline void launch_prefill_attention(hipStream_t stream, const float *q, const K
                                      const float *gate, float *out, float *pm, float *pl, float *po,
                                      int pos, int m, int slots, bool local, int splits,
                                      bool fast_fa2 = false) {
-    if (fast_fa2 && m >= 16) {
+    constexpr int kMinFa2M = std::is_same_v<KV, KvQ4Group> ? 4 : 16;
+    if (fast_fa2 && m >= kMinFa2M) {
         if (m >= 128) {
             hipLaunchKernelGGL(HIP_KERNEL_NAME(prefill_attention_fa2_s<KV, 64, 512>),
                                dim3(kNumKVHeads, (m + 3) / 4, splits), 512, 0, stream,

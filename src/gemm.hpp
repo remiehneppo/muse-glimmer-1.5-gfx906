@@ -519,7 +519,7 @@ struct SplitGLinearStore {
 // Matches gemm_ref bit-for-bit (memcmp == 0) with zero register spill and Wave64 lockstep.
 template <unsigned TileM, unsigned TileN, unsigned RegM, unsigned RegN,
           unsigned SplitG, int MinBlocks, int CUnroll = 4, bool Prefetch = false,
-          typename StoreOp = SplitGLinearStore>
+          typename StoreOp = SplitGLinearStore, bool OneBarrier = false>
 __global__ __launch_bounds__(SplitG * (TileM / RegM) * (TileN / RegN), MinBlocks)
 void gemm_splitg_smallm(const uint32_t *__restrict__ codes, const Params *__restrict__ params,
                         const uint32_t *__restrict__ a, unsigned stride_a_words,
@@ -551,6 +551,8 @@ void gemm_splitg_smallm(const uint32_t *__restrict__ codes, const Params *__rest
 
     __shared__ __align__(16) uint32_t a_lds[SplitG][4][4][kASt];
     __shared__ __align__(16) uint32_t w_lds[SplitG][2][8][TileN];
+    __shared__ __align__(16) int32_t red_lds[OneBarrier ? 2 : 1][OneBarrier ? (SplitG - 1) : 1]
+                                            [OneBarrier ? (WaveThreads * RegM * RegN) : 1];
 
     unsigned a_lm[kALoadsEff], a_c[kALoadsEff];
     const uint32_t *a_ptr[kALoadsEff];
@@ -721,47 +723,88 @@ void gemm_splitg_smallm(const uint32_t *__restrict__ codes, const Params *__rest
             }
         }
 
-        // Single Wave64 per sub_id finishes compute_sub in lockstep before writing w_lds[sub_id].
-        if (sub_id > 0) {
-            int32_t *dst = reinterpret_cast<int32_t *>(&w_lds[sub_id][0][0][0]) +
-                           wtid * (RegM * RegN);
-#pragma unroll
-            for (unsigned rm = 0; rm < RegM; ++rm)
-#pragma unroll
-                for (unsigned rn = 0; rn < RegN; ++rn)
-                    dst[rm * RegN + rn] = dot[rm][rn];
-        }
-        __syncthreads();
-        if (sub_id == 0) {
-#pragma unroll
-            for (unsigned w = 1; w < SplitG; ++w) {
-                const int32_t *src = reinterpret_cast<const int32_t *>(&w_lds[w][0][0][0]) +
-                                     wtid * (RegM * RegN);
+        // Single Wave64 per sub_id finishes compute_sub in lockstep before writing partial sums.
+        if constexpr (OneBarrier) {
+            unsigned rbuf = g & 1u;
+            if (sub_id > 0) {
+                int32_t *dst = &red_lds[rbuf][sub_id - 1][wtid * (RegM * RegN)];
 #pragma unroll
                 for (unsigned rm = 0; rm < RegM; ++rm)
 #pragma unroll
                     for (unsigned rn = 0; rn < RegN; ++rn)
-                        dot[rm][rn] += src[rm * RegN + rn];
+                        dst[rm * RegN + rn] = dot[rm][rn];
             }
-            float s_val[RegN], o_val[RegN];
+            __syncthreads();
+            if (sub_id == 0) {
 #pragma unroll
-            for (unsigned rn = 0; rn < RegN; ++rn) {
-                Params p = p_ptr[rn];
-                s_val[rn] = float(p.scale);
-                o_val[rn] = float(p.offset);
+                for (unsigned w = 1; w < SplitG; ++w) {
+                    const int32_t *src = &red_lds[rbuf][w - 1][wtid * (RegM * RegN)];
+#pragma unroll
+                    for (unsigned rm = 0; rm < RegM; ++rm)
+#pragma unroll
+                        for (unsigned rn = 0; rn < RegN; ++rn)
+                            dot[rm][rn] += src[rm * RegN + rn];
+                }
+                float s_val[RegN], o_val[RegN];
+#pragma unroll
+                for (unsigned rn = 0; rn < RegN; ++rn) {
+                    Params p = p_ptr[rn];
+                    s_val[rn] = float(p.scale);
+                    o_val[rn] = float(p.offset);
+                }
+#pragma unroll
+                for (unsigned rm = 0; rm < RegM; ++rm) {
+                    unsigned gm = tm * RegM + rm;
+                    int32_t sum_g = (gm < m) ? s_ptr[size_t(rm) * stride_sums] : 0;
+#pragma unroll
+                    for (unsigned rn = 0; rn < RegN; ++rn)
+                        acc[rm][rn] += (dot[rm][rn] + sum_g * o_val[rn]) * s_val[rn];
+                }
+                p_ptr += kWG;
+                s_ptr += 1;
             }
+        } else {
+            if (sub_id > 0) {
+                int32_t *dst = reinterpret_cast<int32_t *>(&w_lds[sub_id][0][0][0]) +
+                               wtid * (RegM * RegN);
 #pragma unroll
-            for (unsigned rm = 0; rm < RegM; ++rm) {
-                unsigned gm = tm * RegM + rm;
-                int32_t sum_g = (gm < m) ? s_ptr[size_t(rm) * stride_sums] : 0;
+                for (unsigned rm = 0; rm < RegM; ++rm)
 #pragma unroll
-                for (unsigned rn = 0; rn < RegN; ++rn)
-                    acc[rm][rn] += (dot[rm][rn] + sum_g * o_val[rn]) * s_val[rn];
+                    for (unsigned rn = 0; rn < RegN; ++rn)
+                        dst[rm * RegN + rn] = dot[rm][rn];
             }
-            p_ptr += kWG;
-            s_ptr += 1;
+            __syncthreads();
+            if (sub_id == 0) {
+#pragma unroll
+                for (unsigned w = 1; w < SplitG; ++w) {
+                    const int32_t *src = reinterpret_cast<const int32_t *>(&w_lds[w][0][0][0]) +
+                                         wtid * (RegM * RegN);
+#pragma unroll
+                    for (unsigned rm = 0; rm < RegM; ++rm)
+#pragma unroll
+                        for (unsigned rn = 0; rn < RegN; ++rn)
+                            dot[rm][rn] += src[rm * RegN + rn];
+                }
+                float s_val[RegN], o_val[RegN];
+#pragma unroll
+                for (unsigned rn = 0; rn < RegN; ++rn) {
+                    Params p = p_ptr[rn];
+                    s_val[rn] = float(p.scale);
+                    o_val[rn] = float(p.offset);
+                }
+#pragma unroll
+                for (unsigned rm = 0; rm < RegM; ++rm) {
+                    unsigned gm = tm * RegM + rm;
+                    int32_t sum_g = (gm < m) ? s_ptr[size_t(rm) * stride_sums] : 0;
+#pragma unroll
+                    for (unsigned rn = 0; rn < RegN; ++rn)
+                        acc[rm][rn] += (dot[rm][rn] + sum_g * o_val[rn]) * s_val[rn];
+                }
+                p_ptr += kWG;
+                s_ptr += 1;
+            }
+            __syncthreads();
         }
-        __syncthreads();
 #pragma unroll
         for (unsigned i = 0; i < kALoadsEff; ++i)
             a_ptr[i] += 64u;

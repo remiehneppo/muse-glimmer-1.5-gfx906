@@ -525,11 +525,173 @@ void bench_prefill_fa2(const char *label, int pos, int m, int splits, bool local
     test_fa2_s.template operator()<32, 512>("fa2_t4_k32");
     test_fa2_s.template operator()<64, 512>("fa2_t4_k64");
 }
+
+void bench_fa2_q4_verify_and_prefill(const char *label, int pos, int m, int splits, bool is_verify) {
+    Stream st;
+    auto stream = st.handle;
+    int slots = pos + m;
+    size_t max_splits = std::max(splits, 256);
+    size_t count = size_t(m) * kNumQHeads * max_splits;
+    uint32_t seed = 906u + uint32_t(pos * 13 + m * 29 + splits * 7);
+    auto rand_vec = [&](size_t n) {
+        std::vector<float> v(n);
+        for (float &x : v)
+            x = rand_f32(seed);
+        return v;
+    };
+    auto make_q4 = [&]() {
+        auto x = rand_vec(size_t(slots) * kNumKVHeads * kHeadDim);
+        std::vector<KvQ4Group> h(x.size() / kKvQ4GroupSize);
+        for (size_t i = 0; i < h.size(); ++i)
+            kv_q4_quantize_group(x.data() + i * kKvQ4GroupSize, h[i]);
+        return h;
+    };
+    auto queries = rand_vec(size_t(m) * kNumQHeads * kHeadDim);
+    auto gates = std::vector<float>(size_t(m) * kQkvgCols, 0.0f);
+    auto keys = make_q4();
+    auto vals = make_q4();
+    Buffer d_q, d_g, d_k, d_v, d_pm, d_pl, d_po, d_out;
+    upload(d_q, queries, stream);
+    upload(d_g, gates, stream);
+    upload(d_k, keys, stream);
+    upload(d_v, vals, stream);
+    d_pm.allocate(count * sizeof(float));
+    d_pl.allocate(count * sizeof(float));
+    d_po.allocate(count * kHeadDim * sizeof(float));
+    d_out.allocate(size_t(m) * kNumQHeads * kHeadDim * sizeof(float));
+
+    auto run_reduced = [&](const char *variant, int sp, auto &&launch, const void *fn_ptr,
+                           const std::vector<float> *ref, double ref_p50) {
+        auto run_all = [&]() {
+            launch();
+            if (sp > 1)
+                hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, unsigned(m)), kHeadDim,
+                                   0, stream, d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(),
+                                   d_g.as<float>(), d_out.as<float>(), m, sp);
+        };
+        HIP(hipMemsetAsync(d_out.ptr, 0, size_t(m) * kNumQHeads * kHeadDim * sizeof(float), stream));
+        run_all();
+        HIP(hipGetLastError());
+        std::vector<float> out(size_t(m) * kNumQHeads * kHeadDim);
+        HIP(hipMemcpyAsync(out.data(), d_out.ptr, out.size() * sizeof(float), hipMemcpyDeviceToHost,
+                           stream));
+        HIP(hipStreamSynchronize(stream));
+        double rel = 0.0;
+        if (ref) {
+            auto e = error(out, *ref);
+            rel = e.rel_l2;
+            if (!(rel < 1e-3))
+                throw std::runtime_error(std::string(label) + " " + variant +
+                                         " rel_l2=" + std::to_string(rel));
+        }
+        double p95 = 0.0;
+        double p50 = measure_us(run_all, stream, p95);
+        hipFuncAttributes attr{};
+        HIP(hipFuncGetAttributes(&attr, fn_ptr));
+        if (attr.localSizeBytes != 0)
+            throw std::runtime_error(std::string(label) + " " + variant + " spilled local_mem=" +
+                                     std::to_string(attr.localSizeBytes));
+        double sp_ratio = ref_p50 > 0.0 ? ref_p50 / p50 : 1.0;
+        std::cout << std::fixed << std::setprecision(2) << "{\"case\":\"" << label
+                  << "\",\"variant\":\"" << variant << "\",\"pos\":" << pos << ",\"m\":" << m
+                  << ",\"splits\":" << sp << ",\"rel_l2\":" << std::scientific << rel
+                  << std::fixed << std::setprecision(2) << ",\"gpu_p50_us\":" << p50
+                  << ",\"gpu_p95_us\":" << p95 << ",\"speedup\":" << sp_ratio
+                  << ",\"vgpr\":" << attr.numRegs << ",\"lds\":" << attr.sharedSizeBytes
+                  << ",\"local_mem\":" << attr.localSizeBytes << "}\n";
+        return std::pair<std::vector<float>, double>{std::move(out), p50};
+    };
+
+    std::vector<float> ref_out;
+    double ref_p50 = 0.0;
+    if (is_verify) {
+        auto r = run_reduced(
+            "verify_h2", splits,
+            [&]() {
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(wave_attention_verify<KvQ4Group, 2>),
+                                   dim3(unsigned(m), kNumQHeads / 2, unsigned(splits)), 64, 0,
+                                   stream, d_q.as<float>(), d_k.as<KvQ4Group>(), d_v.as<KvQ4Group>(),
+                                   d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(), pos, slots,
+                                   false, splits);
+            },
+            reinterpret_cast<const void *>(wave_attention_verify<KvQ4Group, 2>), nullptr, 0.0);
+        ref_out = std::move(r.first);
+        ref_p50 = r.second;
+    } else {
+        auto r = run_reduced(
+            "fa2_t4_k64", splits,
+            [&]() {
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(prefill_attention_fa2_s<KvQ4Group, 64, 512>),
+                                   dim3(kNumKVHeads, unsigned((m + 3) / 4), unsigned(splits)), 512,
+                                   0, stream, d_q.as<float>(), d_k.as<KvQ4Group>(),
+                                   d_v.as<KvQ4Group>(), d_g.as<float>(), d_out.as<float>(),
+                                   d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(), pos, slots,
+                                   false, splits, m);
+            },
+            reinterpret_cast<const void *>(prefill_attention_fa2_s<KvQ4Group, 64, 512>), nullptr,
+            0.0);
+        ref_out = std::move(r.first);
+        ref_p50 = r.second;
+    }
+
+    auto test_sp = [&](int sp) {
+        if (is_verify) {
+            run_reduced(
+                "fa2_t4_k32", sp,
+                [&]() {
+                    hipLaunchKernelGGL(HIP_KERNEL_NAME(prefill_attention_fa2_s<KvQ4Group, 32, 512>),
+                                       dim3(kNumKVHeads, unsigned((m + 3) / 4), unsigned(sp)), 512,
+                                       0, stream, d_q.as<float>(), d_k.as<KvQ4Group>(),
+                                       d_v.as<KvQ4Group>(), d_g.as<float>(), d_out.as<float>(),
+                                       d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(), pos,
+                                       slots, false, sp, m);
+                },
+                reinterpret_cast<const void *>(prefill_attention_fa2_s<KvQ4Group, 32, 512>),
+                &ref_out, ref_p50);
+        }
+        run_reduced(
+            "fa2_t4_k64", sp,
+            [&]() {
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(prefill_attention_fa2_s<KvQ4Group, 64, 512>),
+                                   dim3(kNumKVHeads, unsigned((m + 3) / 4), unsigned(sp)), 512, 0,
+                                   stream, d_q.as<float>(), d_k.as<KvQ4Group>(), d_v.as<KvQ4Group>(),
+                                   d_g.as<float>(), d_out.as<float>(), d_pm.as<float>(),
+                                   d_pl.as<float>(), d_po.as<float>(), pos, slots, false, sp, m);
+            },
+            reinterpret_cast<const void *>(prefill_attention_fa2_s<KvQ4Group, 64, 512>), &ref_out,
+            ref_p50);
+    };
+
+    if (is_verify) {
+        if (pos >= 131072) {
+            test_sp(64);
+            test_sp(128);
+            test_sp(256);
+        } else if (pos >= 32768) {
+            test_sp(64);
+            test_sp(128);
+        } else {
+            test_sp(splits);
+        }
+    } else {
+        test_sp(splits);
+    }
+}
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
     try {
         require_mi50();
+        if (argc == 2 && std::string(argv[1]) == "--bench-verify") {
+            bench_fa2_q4_verify_and_prefill("q4_v_8k_m16", 8192, 16, 64, true);
+            bench_fa2_q4_verify_and_prefill("q4_v_32k_m16", 32768, 16, 128, true);
+            bench_fa2_q4_verify_and_prefill("q4_v_128k_m16", 131072, 16, 256, true);
+            bench_fa2_q4_verify_and_prefill("q4_v_128k_m8", 131072, 8, 256, true);
+            bench_fa2_q4_verify_and_prefill("q4_v_128k_m4", 131072, 4, 256, true);
+            bench_fa2_q4_verify_and_prefill("q4_p_32k_m512", 32256, 512, 16, false);
+            bench_fa2_q4_verify_and_prefill("q4_p_128k_m512", 131072, 512, 65, false);
+            return 0;
+        }
         check_prefill<__half>(0, 97, 1, true);
         check_prefill<__half>(4096, 1, 1, true);
         check_prefill<KvQ4Group>(8191, 1, 4, false);

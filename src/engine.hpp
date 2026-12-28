@@ -710,9 +710,17 @@ public:
                     }
                     auto *gate = d_qkvg + first * kQkvgCols;
                     auto *out = d_attn_out + first * kNumQHeads * kHeadDim;
+                    const bool use_fa2_verify = verify && !local && kv_mode_ == KvMode::GlobalQ4 &&
+                                                adaptive_split_k_ && (pos + first) >= 8192 &&
+                                                count >= 4;
+                    if (use_fa2_verify) {
+                        int fa2_sp = (count >= 16) ? 64 : ((count >= 8) ? 128 : 256);
+                        splits = std::min(schedule.global, fa2_sp);
+                    }
                     attend(d_q + first * kNumQHeads * kHeadDim, keys, values, gate, out,
                            d_pm, d_pl, d_po, pos + first, count, nullptr, slots, local, splits,
-                           adaptive_split_k_ && !verify, verify);
+                           (adaptive_split_k_ && !verify) || use_fa2_verify,
+                           verify && !use_fa2_verify);
                     if (splits > 1) {
                         hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, count), kHeadDim,
                                            0, stream_.handle, d_pm, d_pl, d_po, gate, out, count,
