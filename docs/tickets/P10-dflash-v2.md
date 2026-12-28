@@ -58,6 +58,7 @@ Bằng chứng: 28/12/2026 · Sau `P10-03` ([p10-03-dflash-after-mi50.json](../r
 
 Phụ thuộc: P10-04
 
+- [x] Cho phép LoRA trên target khi chạy DFlash-2 greedy. Xác minh bằng Split-K cùng thứ tự FP32 như M=1, kiểm thử chuyển phiên RAM/VRAM và prompt hồi quy `200000,123,419,888` với `meepen`.
 - [x] Nối `DFlashDrafter` vào vòng lặp `--serve` của `src/muse_run.hip.cpp` khi bật `--assistant` và request chạy greedy (`temp <= 0` hoặc `top_k == 1`), stream ngay các token đã xác minh.
 - [x] Mở rộng `SessionCache::State` và `KvTransfer` để lưu/khôi phục 40 MiB SWA-2048 BF16 ring của assistant khi chuyển phiên và hủy trạng thái drafter nếu đổi adapter/cấu hình.
 - [x] Bổ sung cờ `--assistant` vào `tools/server.py` và kiểm tra qua `tests/test_server.py` cùng benchmark coding agent (`tools/bench_agent.py`).

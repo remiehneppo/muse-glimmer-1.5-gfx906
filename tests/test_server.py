@@ -878,6 +878,7 @@ class ServerIntegrationTests(unittest.TestCase):
             binary=Path(sys.executable),
             model=df_marker,
             assistant=assistant_path,
+            adapter="meepen",
             draft_block="adaptive",
             kv_cache_ram_mib=1024,
             kv_cache_max_sessions=8,
@@ -965,6 +966,7 @@ class ServerIntegrationTests(unittest.TestCase):
             )
 
         argv = json.loads(Path(f"{df_marker}.argv.json").read_text(encoding="utf-8"))
+        self.assertEqual(argv[argv.index("--adapter") + 1], "meepen")
         self.assertIn("--assistant", argv)
         self.assertIn(str(assistant_path), argv)
         self.assertIn("--draft-block", argv)

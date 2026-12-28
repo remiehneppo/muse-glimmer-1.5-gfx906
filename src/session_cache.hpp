@@ -167,6 +167,7 @@ class SessionCache {
         { t.logits_bytes() } -> std::convertible_to<size_t>;
         t.copy_logits_device(slab, false);
         t.demote_logits_to_host(slab, host);
+        t.copy_logits_to_host(static_cast<float *>(host));
     };
     template <class T>
     static constexpr bool has_assistant_vram = requires(T &t, int ctx, VramSlab slab) {
@@ -544,17 +545,9 @@ class SessionCache {
                         cp.logits_vram_alloc = t.vram_allocator();
                     } else if (budget > 0 && used_ + added_ram + logits_need <= budget) {
                         cp.state.logits.resize(logits_need / sizeof(float));
-                        VramSlab tmp{};
-                        if (t.vram_allocator() && t.vram_allocator()->alloc(logits_need, tmp)) {
-                            t.copy_logits_device(tmp, false);
-                            t.demote_logits_to_host(tmp, cp.state.logits.data());
-                            t.vram_allocator()->free(tmp);
-                            cp.metadata += cp.state.logits.capacity() * sizeof(float);
-                            added_ram += cp.state.logits.capacity() * sizeof(float);
-                        } else {
-                            cp.state.prefix.discard_logits();
-                            cp.state.logits.clear();
-                        }
+                        t.copy_logits_to_host(cp.state.logits.data());
+                        cp.metadata += cp.state.logits.capacity() * sizeof(float);
+                        added_ram += cp.state.logits.capacity() * sizeof(float);
                     } else {
                         cp.state.prefix.discard_logits();
                     }
@@ -695,30 +688,38 @@ class SessionCache {
                     std::vector<std::shared_ptr<Block>> promo_blocks;
                     promo_ops.reserve(ram_blocks.size());
                     promo_blocks.reserve(ram_blocks.size());
-                    for (auto &b : ram_blocks) {
-                        VramSlab slab{};
-                        if (!alloc_vram_with_demote(b->raw_bytes, slab, t, best->blocks, best, 0))
-                            break;
-                        b->vram = slab;
-                        b->vram_alloc = alloc;
-                        promo_ops.push_back(DeviceBlockOp{b->local, b->start, b->count, slab});
-                        promo_blocks.push_back(b);
-                    }
-                    if (!promo_ops.empty()) {
-                        t.copy_device_blocks(promo_ops, false, false);
-                        async_gpu_pending = true;
-                        for (auto &b : promo_blocks) {
-                            size_t freed_cap = b->host_payload_cap();
-                            if (b->in_pinned_l2()) {
-                                b->pinned_l2_alloc->free(b->pinned_l2);
-                                b->pinned_l2 = {};
-                                b->pinned_l2_alloc.reset();
-                                b->pinned_l2_ptr = nullptr;
-                            }
-                            std::vector<uint8_t>().swap(b->data);
-                            b->compressed = false;
-                            used_ -= freed_cap;
+                    // Shared blocks must remain host-backed until the entire D2D batch succeeds.
+                    try {
+                        for (auto &b : ram_blocks) {
+                            VramSlab slab{};
+                            if (!alloc_vram_with_demote(b->raw_bytes, slab, t, best->blocks, best, 0))
+                                break;
+                            promo_ops.push_back({b->local, b->start, b->count, slab});
+                            promo_blocks.push_back(b);
                         }
+                        if (!promo_ops.empty()) {
+                            t.copy_device_blocks(promo_ops, false, true);
+                            async_gpu_pending = false;
+                        }
+                    } catch (...) {
+                        for (const auto &op : promo_ops)
+                            alloc->free(op.slab);
+                        throw;
+                    }
+                    for (size_t i = 0; i < promo_blocks.size(); ++i) {
+                        auto &b = promo_blocks[i];
+                        b->vram = promo_ops[i].slab;
+                        b->vram_alloc = alloc;
+                        size_t freed_cap = b->host_payload_cap();
+                        if (b->in_pinned_l2()) {
+                            b->pinned_l2_alloc->free(b->pinned_l2);
+                            b->pinned_l2 = {};
+                            b->pinned_l2_alloc.reset();
+                            b->pinned_l2_ptr = nullptr;
+                        }
+                        std::vector<uint8_t>().swap(b->data);
+                        b->compressed = false;
+                        used_ -= freed_cap;
                     }
                 }
             }

@@ -541,7 +541,8 @@ public:
                 next_lora = adapter;
                 next_strength = strength;
                 if (!d_lora_low_.ptr) {
-                    size_t elems = std::max<size_t>(size_t(plan_.chunk) * 8u, 4u * 64u * 8u);
+                    size_t elems = std::max<size_t>(size_t(plan_.chunk) * 8u,
+                                                    DFlashDrafter::kMaxBlock * 64u * 8u);
                     d_lora_low_.allocate(elems * sizeof(float));
                 }
             }
@@ -554,9 +555,11 @@ public:
     }
 
     void launch_lora_proj(const float *x, const float *a, const float *b_t, float *out,
-                          unsigned m, unsigned n, unsigned k) {
+                          unsigned m, unsigned n, unsigned k, bool verify = false) {
         float *d_low = d_lora_low_.as<float>();
-        if (m <= 4u && (k % 256u) == 0u && (n % 2u) == 0u) {
+        // Verify each proposal with the same FP32 reduction order as M=1 decode.
+        if ((m <= 4u || (verify && m <= DFlashDrafter::kMaxBlock)) &&
+            (k % 256u) == 0u && (n % 2u) == 0u) {
             unsigned chunks64 = k / 256u;
             unsigned splits = (k == 4096u) ? 16u : ((k == 19968u) ? 39u : std::min(chunks64, 32u));
             unsigned rank = unsigned(lora_->rank());
@@ -671,6 +674,7 @@ public:
         };
 
         const auto partition = splits_for(pos, m);
+        const bool verify = all_logits && d_taps_out != nullptr;
         bool use_fused = (trace == nullptr);
         if (use_fused) {
             hipLaunchKernelGGL(batched_rmsnorm_a8, dim3(m), dim3(256), 0, stream_.handle, d_x,
@@ -702,7 +706,6 @@ public:
             // DFlash verification must reproduce the partition used by standalone
             // decode for each query. A draft can straddle a graph threshold.
             auto attend_chunk = [&](auto *keys, auto *values) {
-                const bool verify = all_logits && d_taps_out != nullptr;
                 for (int first = 0; first < m;) {
                     auto schedule = verify ? splits_for(pos + first) : partition;
                     int splits = local ? schedule.local : schedule.global;
@@ -803,7 +806,7 @@ public:
                     WorkspacePlan::kHidden);
             if (lora_ != nullptr) {
                 launch_lora_proj(d_attn_out, lora_->o_a(i), lora_->o_b_t(i), d_o_out, unsigned(m),
-                                 unsigned(WorkspacePlan::kHidden), 4096u);
+                                 unsigned(WorkspacePlan::kHidden), 4096u, verify);
             }
             if (use_fused) {
                 hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(m), dim3(kNormThreads), 0,
@@ -842,7 +845,7 @@ public:
             if (lora_ != nullptr) {
                 launch_lora_proj(d_swiglu, lora_->down_a(i), lora_->down_b_t(i), d_down,
                                  unsigned(m), unsigned(WorkspacePlan::kHidden),
-                                 unsigned(WorkspacePlan::kFfnHidden));
+                                 unsigned(WorkspacePlan::kFfnHidden), verify);
             }
             if (do_trace) {
                 std::string prefix = "blk." + std::to_string(i) + ".";
@@ -1010,14 +1013,15 @@ public:
         }
 
         // Full-distribution fallback (top_k == 0 or top_k > 64)
+        // The device holds the advancing state across sampler changes and snapshots.
+        sync_rng(cfg.seed);
+        uint64_t state;
+        HIP(hipMemcpyAsync(&state, scratch_ptr<uint64_t>(ws_.off_rng_state), sizeof(state),
+                           hipMemcpyDeviceToHost, stream_.handle));
         std::vector<float> logits(vocab);
         HIP(hipMemcpyAsync(logits.data(), d_logits, size_t(vocab) * sizeof(float),
                            hipMemcpyDeviceToHost, stream_.handle));
         HIP(hipStreamSynchronize(stream_.handle));
-        if (!rng_initialized_) {
-            rng_seed_ = cfg.seed ? cfg.seed : 0x9e3779b97f4a7c15ULL;
-            rng_initialized_ = true;
-        }
         std::vector<int32_t> idx(vocab);
         for (int i = 0; i < vocab; ++i)
             idx[i] = i;
@@ -1044,10 +1048,13 @@ public:
                 break;
             }
         }
-        rng_seed_ ^= rng_seed_ >> 12;
-        rng_seed_ ^= rng_seed_ << 25;
-        rng_seed_ ^= rng_seed_ >> 27;
-        uint64_t rnd = rng_seed_ * 0x2545F4914F6CDD1DULL;
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        uint64_t rnd = state * 0x2545F4914F6CDD1DULL;
+        HIP(hipMemcpyAsync(scratch_ptr<uint64_t>(ws_.off_rng_state), &state, sizeof(state),
+                           hipMemcpyHostToDevice, stream_.handle));
+        HIP(hipStreamSynchronize(stream_.handle));
         double u = double(rnd >> 11) * (1.0 / double(1ULL << 53));
         double target = u * kept_sum;
         double cum = 0.0;
@@ -1300,7 +1307,7 @@ public:
         }
         if (need_sync)
             HIP(hipStreamSynchronize(stream_.handle));
-        if (drafter && transfer && transfer->has_assistant() && !lora_ &&
+        if (drafter && transfer && transfer->has_assistant() &&
             drafter->ctx_len() == prefix_.position() && drafter->ctx_len() > 0) {
             state.assistant_ctx_len = drafter->ctx_len();
             state.assistant_revision = drafter->revision();
@@ -1341,7 +1348,7 @@ public:
         rng_seed_ = state.seed;
         if (drafter) {
             const bool assistant_meta_ok =
-                !lora_ && transfer && transfer->has_assistant() &&
+                transfer && transfer->has_assistant() &&
                 state.assistant_ctx_len == state.prefix.position() &&
                 state.assistant_ctx_len > 0 && state.assistant_revision == drafter->revision();
             if (assistant_meta_ok && state.assistant_kv.empty() && l1_active) {
@@ -1486,6 +1493,7 @@ public:
 
         if (pos < 0 || steps <= 0 || pos >= plan_.capacity - steps)
             throw std::invalid_argument("invalid profile_decode position or step count");
+        plan_.validate(pos, std::span<const int>(&token_id, 1));
         prof.op_splits = splits_for(pos);
 
         Event ev0, ev1;
@@ -1917,17 +1925,20 @@ public:
             if (cap_rem <= 0) {
                 plan_.validate(verify_pos, std::span<const int>(&anchor, 1));
             }
-            if (adaptive_block && policy.in_bypass()) {
+            int rem_out = limit - int(out.size());
+            bool is_forced = forced_cycles && size_t(cycles) < forced_cycles->size();
+            const bool bypass = adaptive_block && policy.in_bypass();
+            if (bypass || (!is_forced && rem_out <= 2)) {
                 if (pending_rb_ev || pending_cm_ev) {
                     HIP(hipStreamSynchronize(stream_.handle));
                     harvest_deferred();
                 }
-                int bypass_done = 0;
-                int bypass_cap = std::min(policy.bypass_remaining, plan_.chunk);
-                while (bypass_done < bypass_cap && anchor != eos && anchor != eot &&
+                int done = 0;
+                const int step_cap = std::min(bypass ? policy.bypass_remaining : rem_out, plan_.chunk);
+                while (done < step_cap && anchor != eos && anchor != eot &&
                        int(out.size()) < limit && prefix_.position() < plan_.capacity) {
                     auto s0 = std::chrono::steady_clock::now();
-                    uint16_t *tap_dst = d_taps + size_t(bypass_done) * DFlashDrafter::kTapHidden;
+                    uint16_t *tap_dst = d_taps + size_t(done) * DFlashDrafter::kTapHidden;
                     prefix_.forward(std::span<const int>(&anchor, 1),
                                     [&](int pos, std::span<const int> ids) {
                                         return forward_chunk(pos, ids, false, nullptr, tap_dst);
@@ -1937,58 +1948,24 @@ public:
                     step_times_ms.push_back(
                         std::chrono::duration<double, std::milli>(s1 - s0).count());
                     out.push_back(anchor);
-                    ++bypass_done;
-                    ++total_bypass_steps;
-                    policy.consume_bypass_step();
+                    ++done;
+                    if (bypass) {
+                        ++total_bypass_steps;
+                        policy.consume_bypass_step();
+                    }
                     if (emit && !emit(anchor))
                         limit = int(out.size());
                 }
-                if (bypass_done > 0) {
+                if (done > 0) {
                     if (gpu_timing)
                         HIP(hipEventRecord(ev_cm0.handle, stream_.handle));
-                    drafter.commit_context(stream_.handle, d_taps, bypass_done, nullptr);
+                    drafter.commit_context(stream_.handle, d_taps, done, nullptr);
                     if (gpu_timing) {
                         HIP(hipEventRecord(ev_cm1.handle, stream_.handle));
                         pending_cm_ev = true;
                     }
                 }
                 continue;
-            }
-            int rem_out = limit - int(out.size());
-            bool is_forced = forced_cycles && size_t(cycles) < forced_cycles->size();
-            if (!is_forced && rem_out <= 2) {
-                if (pending_rb_ev || pending_cm_ev) {
-                    HIP(hipStreamSynchronize(stream_.handle));
-                    harvest_deferred();
-                }
-                int short_done = 0;
-                while (short_done < rem_out && anchor != eos && anchor != eot &&
-                       int(out.size()) < limit && prefix_.position() < plan_.capacity) {
-                    auto s0 = std::chrono::steady_clock::now();
-                    uint16_t *tap_dst = d_taps + size_t(short_done) * DFlashDrafter::kTapHidden;
-                    prefix_.forward(std::span<const int>(&anchor, 1),
-                                    [&](int pos, std::span<const int> ids) {
-                                        return forward_chunk(pos, ids, false, nullptr, tap_dst);
-                                    });
-                    anchor = sample_token(sampler);
-                    auto s1 = std::chrono::steady_clock::now();
-                    step_times_ms.push_back(
-                        std::chrono::duration<double, std::milli>(s1 - s0).count());
-                    out.push_back(anchor);
-                    ++short_done;
-                    if (emit && !emit(anchor))
-                        limit = int(out.size());
-                }
-                if (short_done > 0) {
-                    if (gpu_timing)
-                        HIP(hipEventRecord(ev_cm0.handle, stream_.handle));
-                    drafter.commit_context(stream_.handle, d_taps, short_done, nullptr);
-                    if (gpu_timing) {
-                        HIP(hipEventRecord(ev_cm1.handle, stream_.handle));
-                        pending_cm_ev = true;
-                    }
-                }
-                break;
             }
             int cur_block = adaptive_block ? policy.current_block() : draft_block;
             if (!is_forced) {

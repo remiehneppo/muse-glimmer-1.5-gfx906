@@ -34,6 +34,8 @@ Bằng chứng: 2026-12-28, `check-isa.sh` 10/10 Wave64 zero spill (`muse_run`: 
 
 Phụ thuộc: P11-02
 
+- [x] Kiểm thử lỗi promote block dùng chung và hạch toán logits khi L1 đầy trong `tests/session_cache.cpp`.
+
 - [x] Thêm `VramSlab` / `VramAllocator` vào `src/session_cache.hpp` cho phép giữ block 512 token, `logits` (`808 KB`) và assistant ring (`40 MiB`) trên HBM2 (phục hồi D2D) và tự động giáng cấp block LRU sang L2 DDR4 RAM khi vượt `--kv-cache-vram-mib` (`demotions=63` kiểm khớp byte tại `32K`).
 - [x] Mở rộng `tests/session_cache.cpp` kiểm tra đầy đủ vòng đời promote, demote L1->L2, eviction, chia sẻ block Radix, chế độ L1-only và `clear_cache` theo workspace/session.
 - [x] Đo `tools/bench_sessions.py --tokens 8192 --vram-mib 4096`: kernel D2D **`0,319 ms` (`726,75 GB/s`)**, end-to-end `restore_ms p50 = 0,495 ms (s=4) / 0,572 ms (s=1)` (`ttft_ms p50 = 1,04–1,12 ms`, **`60,9×` nhanh hơn L2 cũ**); `128K` L1 hit: **`2,483 ms`** (so với `53,890 ms` L2 RAM).

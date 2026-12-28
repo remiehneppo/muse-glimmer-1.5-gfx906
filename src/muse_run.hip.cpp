@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -204,7 +205,7 @@ void print_bench_json(std::ostream &os, const std::string &mode_str, int capacit
     os << "]}\n";
 }
 
-void print_dflash_stats_json(std::ostream &os, const DFlashStats &st, bool greedy_exact) {
+void print_dflash_stats_json(std::ostream &os, const DFlashStats &st, std::optional<bool> greedy_exact) {
     os << std::fixed << std::setprecision(2)
        << "{\"block_size\":" << st.block_size
        << ",\"prompt_tokens\":" << st.prompt_tokens
@@ -228,7 +229,7 @@ void print_dflash_stats_json(std::ostream &os, const DFlashStats &st, bool greed
        << ",\"bypass_steps\":" << st.bypass_steps
        << ",\"block_transitions\":" << st.block_transitions
        << ",\"peak_vram_mib\":" << (st.peak_vram_bytes >> 20)
-       << ",\"greedy_exact_match\":" << (greedy_exact ? "true" : "false") << "}";
+       << ",\"greedy_exact_match\":" << (!greedy_exact ? "null" : *greedy_exact ? "true" : "false") << "}";
 }
 } // namespace
 
@@ -652,6 +653,21 @@ int main(int argc, char **argv) {
             if (g_s1 != g_s2)
                 throw std::runtime_error("sampling with identical seed is not deterministic");
 
+            // One RNG draw per token, including CPU fallback and checkpoint restore.
+            engine.reset_sampler();
+            uint64_t expected = seed ? seed : 0x9e3779b97f4a7c15ULL;
+            for (int k : {0, 32, 0, 32}) {
+                engine.sample_token(SamplerConfig{0.7f, k, 0.95f, seed});
+                expected ^= expected >> 12;
+                expected ^= expected << 25;
+                expected ^= expected >> 27;
+                auto state = engine.snapshot();
+                if (!state.initialized || state.rng != expected)
+                    throw std::runtime_error("RNG diverged across sampler switch");
+                engine.reset_sampler();
+                engine.restore_snapshot(state);
+            }
+
             std::cout << std::setprecision(6)
                       << "{\"verify_chunking\":true,\"m\":" << ids.size()
                       << ",\"mode\":\"" << mode_str << "\",\"chunk1_top1\":" << ref_top1
@@ -949,6 +965,18 @@ int main(int argc, char **argv) {
                 dflash_unaffected = (df_out == base_out);
                 if (!dflash_unaffected)
                     throw std::runtime_error("DFlash parity affected after LoRA switch");
+
+                // This prompt diverges at token four if verify uses the prefill LoRA reduction.
+                const std::vector<int> probe{200000, 123, 419, 888};
+                engine.set_lora(&ad_meep, 1.0f);
+                const auto expected = engine.generate_tokens(probe, 24, SamplerConfig{});
+                for (int block : {16, 8, 4}) {
+                    const auto actual = engine.generate_tokens_dflash(
+                        drafter, probe, 24, block, SamplerConfig{});
+                    if (actual != expected)
+                        throw std::runtime_error("DFlash verification diverged with meepen");
+                }
+                engine.set_lora(nullptr);
             }
 
             std::cout << std::fixed << std::setprecision(2)
@@ -1292,7 +1320,7 @@ int main(int argc, char **argv) {
                         (req_sampler.temperature <= 0.0f || req_sampler.top_k == 1);
                     const int needed_chunk = serve_draft_adaptive ? 16 : serve_draft_block;
                     const bool use_dflash =
-                        drafter && !engine.lora() && req_greedy && chunk >= needed_chunk &&
+                        drafter && req_greedy && chunk >= needed_chunk &&
                         (engine.prefix_position() == 0 ||
                          drafter->ctx_len() == engine.prefix_position());
                     RunStats st{};
@@ -1536,7 +1564,7 @@ int main(int argc, char **argv) {
             out_ids = engine.generate_tokens_dflash(drafter, ids, max_tokens, draft_block, sampler,
                                                     &dstats, nullptr, draft_adaptive);
             if (bench) {
-                print_dflash_stats_json(std::cout, dstats, true);
+                print_dflash_stats_json(std::cout, dstats, std::nullopt);
                 std::cout << "\n";
                 return 0;
             }

@@ -19,7 +19,7 @@ uv run --no-project --with tokenizers==0.23.3 python tools/chat.py --interactive
 
 Các hạng mục đã xong: hoàn thành **Target P0–P4 (55/55 ticket)** theo chuẩn Meta QAT gốc (bỏ qua đối chứng Unsloth Q4_K theo chỉ đạo người dùng), **DFlash-2 tùy chọn (`P5`, 8/8 ticket)**, **Profiling (`P6-01`)** và **LoRA tùy chọn trên MI50 (`P7`, 5/5 ticket)** — tổng **69/70 ticket** ở giai đoạn nền tảng (`P6-02` chủ động giữ đóng sau kết luận của `P6-01` rằng chi phí điều phối chỉ còn ~2,8 ms/tok < 9%). **6 trụ cột tối ưu tài nguyên MI50 (`P8`–`P13`, 31 ticket)** được theo dõi trong [Lộ trình tối ưu MI50](docs/MI50_OPTIMIZATION_ROADMAP.md).
 
-- **DFlash-2 W4A16 tùy chọn (`--assistant .local/glimmer-assistant.mi50 --draft-block adaptive`, `P10-01..07`)**: tích hợp vào `--serve` và `tools/server.py`, giữ target đơn làm mặc định cho request non-greedy/LoRA; khớp greedy **100%** qua biên ring SWA-2048. Đạt **`131,66–148,54 tok/s`** (**`2,99–3,37×`**) trên mã Python ngắn, **`159,46 tok/s`** (**`3,96×`**) tại ngữ cảnh thực `16K`; trong `--serve` kết hợp `--kv-cache-vram-mib 4096` đạt **`81,03 tok/s`** (`s=1`, `max_tokens=64`) và **`42,58–42,78 tok/s`** (`max_tokens=2`, short-tail guard) ([p10-06](docs/results/p10-06-verify-gemm16-fa2v-mi50.json), [p10-07](docs/results/p10-07-dflash-quickwins-mi50.json)).
+- **DFlash-2 W4A16 tùy chọn (`--assistant .local/glimmer-assistant.mi50 --draft-block adaptive`, `P10-01..07`)**: tích hợp vào `--serve` và `tools/server.py`, hỗ trợ LoRA khi chạy greedy, dùng target đơn cho request non-greedy; khớp greedy **100%** qua biên ring SWA-2048. Đạt **`131,66–148,54 tok/s`** (**`2,99–3,37×`**) trên mã Python ngắn, **`159,46 tok/s`** (**`3,96×`**) tại ngữ cảnh thực `16K`; trong `--serve` kết hợp `--kv-cache-vram-mib 4096` đạt **`81,03 tok/s`** (`s=1`, `max_tokens=64`) và **`42,58–42,78 tok/s`** (`max_tokens=2`, short-tail guard) ([p10-06](docs/results/p10-06-verify-gemm16-fa2v-mi50.json), [p10-07](docs/results/p10-07-dflash-quickwins-mi50.json)).
 
 - **Gateway OpenAI-compatible cho coding agent (`tools/server.py`)**: `/v1/chat/completions`, `/v1/responses`, `/v1/models` kiểm chứng bằng `openai` SDK (error envelope chuẩn, `tool_choice`, `stop`, `json_object`/`json_schema`, `prompt_cache_key` tùy ý, `--allow-anonymous`, CORS). Kèm **dashboard giám sát trực tiếp** tại `http://127.0.0.1:8000/dashboard` (request, DFlash-2, KV cache L1/L2, telemetry MI50 và RAS ECC) — xem [SESSION_CACHE.md](docs/SESSION_CACHE.md).
 
@@ -33,7 +33,18 @@ Các hạng mục đã xong: hoàn thành **Target P0–P4 (55/55 ticket)** theo
 | Quyết định kiến trúc (`ADR-0001`..`ADR-0003`) | [Chỉ mục ADR](docs/adr/README.md) |
 | Đối chiếu tốc độ & điểm nghẽn với `llama.cpp` | [Benchmark vs llama.cpp](docs/BENCHMARK_VS_LLAMACPP.md) |
 
-**LoRA tùy chọn** · [P7](docs/tickets/P7-adapters.md) và [P8-04](docs/tickets/P8-decode-and-lora.md#p8-04) đã kiểm SHA-256 trên host (`lora-test`), tích hợp HIP và tối ưu Split-K v2 FP32 đa-CU cho ba adapter `AtomicChat`, `mrfakename` và `meepen` qua `--adapter` / `--adapter-strength` (mặc định `off`). Trên MI50 (`off=44,12 tok/s`), overhead rank-8 `meepen` giảm **`4,30×`** (`+26,35% → +6,13%`, **`41,57 tok/s`**), `AtomicChat` `42,90 tok/s` (`+2,84%`), `mrfakename` `42,71 tok/s` (`+3,30%`) ([p8-04-lora-eval-mi50.json](docs/results/p8-04-lora-eval-mi50.json)). Khóa prefix/graph tự hủy khi đổi adapter và cô lập hoàn toàn khỏi DFlash-2.
+**LoRA tùy chọn** · [P7](docs/tickets/P7-adapters.md) và [P8-04](docs/tickets/P8-decode-and-lora.md#p8-04) đã kiểm SHA-256 trên host (`lora-test`), tích hợp HIP và tối ưu Split-K v2 FP32 đa-CU cho ba adapter `AtomicChat`, `mrfakename` và `meepen` qua `--adapter` / `--adapter-strength` (mặc định `off`). Trên MI50 (`off=44,12 tok/s`), overhead rank-8 `meepen` giảm **`4,30×`** (`+26,35% → +6,13%`, **`41,57 tok/s`**), `AtomicChat` `42,90 tok/s` (`+2,84%`), `mrfakename` `42,71 tok/s` (`+3,30%`) ([p8-04-lora-eval-mi50.json](docs/results/p8-04-lora-eval-mi50.json)). Đổi adapter hoặc strength sẽ đổi khóa prefix/graph. Khi chạy cùng DFlash-2, chỉ target áp dụng LoRA và quyết định token được chấp nhận. Các số đo phía trên dành cho từng chế độ riêng.
+
+Chạy gateway với DFlash-2 và một adapter uncensored đã cài đặt (ví dụ `meepen`) trên localhost:
+
+```sh
+unset HSA_OVERRIDE_GFX_VERSION
+.venv/bin/python -m tools.server --allow-anonymous --host 127.0.0.1 \
+  --assistant .local/glimmer-assistant.mi50 --draft-block adaptive \
+  --adapter meepen --adapter-strength 1 --temp 0
+```
+
+Đặt `temperature=0` trên request để dùng DFlash-2. Với sampling non-greedy, target vẫn áp dụng adapter. Dùng `muse-run --bench-dflash` để so sánh token với target dùng cùng adapter. Chế độ `--assistant ... --bench` trả `greedy_exact_match: null` khi chưa đối chiếu.
 
 Từ gốc repo, dùng Python 3.10 trở lên để xem checklist mà không cần cài NumPy, ROCm hay tải model.
 

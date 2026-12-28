@@ -148,7 +148,7 @@ __global__ void lora_b_add_kernel(const float *low, const float *b_t, float *out
     out[size_t(tok) * n + col] = fmaf(delta, scale, out[size_t(tok) * n + col]);
 }
 
-// Multi-CU Split-K FP32 LoRA A projection for small M (<= 4).
+// Multi-CU Split-K FP32 LoRA A projection for M <= 4 and DFlash verification up to M=16.
 // Grid = (splits, rank, M), Block = 64 (1 Wave64), zero LDS, zero runtime rank loop.
 // Requires K divisible by 256 (o_proj: 4096, down_proj: 19968).
 __launch_bounds__(64)

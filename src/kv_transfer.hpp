@@ -227,6 +227,11 @@ class KvTransfer {
             HIP(hipStreamSynchronize(stream_));
     }
 
+    void copy_logits_to_host(float *host) {
+        HIP(hipMemcpyAsync(host, device_logits_, logits_bytes(), hipMemcpyDeviceToHost, stream_));
+        sync();
+    }
+
     void demote_logits_to_host(VramSlab slab, void *host) {
         demote_vram_to_host(slab, host, size_t(vocab) * sizeof(float));
     }

@@ -578,6 +578,7 @@ struct FakeVramTransfer {
     size_t pcie_saves = 0, pcie_restores = 0;
     size_t demote_calls = 0;
     size_t assistant_d2d_saves = 0, assistant_d2d_restores = 0;
+    bool fail_promotion = false;
     int fail_demote_after = -1;
 
     explicit FakeVramTransfer(size_t pool_bytes)
@@ -639,6 +640,8 @@ struct FakeVramTransfer {
     }
 
     void copy_device_blocks(std::span<const DeviceBlockOp> ops, bool restore, bool /*sync*/ = true) {
+        if (!restore && fail_promotion)
+            throw std::runtime_error("injected promotion failure");
         if (restore)
             ++d2d_restores;
         else
@@ -694,6 +697,56 @@ struct FakeVramTransfer {
         }
     }
 };
+
+void test_failed_shared_promotion() {
+    const PrefixKey key{"model", "tok", "q4", "grouped", std::nullopt};
+    FakeVramTransfer t(768);
+    SessionCache cache(1 << 20, 8, 64, 1, false, t.vram_capacity());
+    const auto ids = make_ids(64, 0);
+    t.populate(64, 1);
+    const auto global = t.global_kv, local = t.local_kv;
+    for (auto session : {"a", "b"})
+        cache.save("ws", session, key, make_state(key, ids, {64}, 1, 1), t);
+    t.populate(64, 2);
+    cache.save("ws", "c", key, make_state(key, make_ids(64, 200), {64}, 2, 2), t);
+    t.fail_promotion = true;
+    try {
+        cache.restore("ws", key, ids, t, "a");
+        assert(false);
+    } catch (const std::runtime_error &e) {
+        assert(std::string(e.what()) == "injected promotion failure");
+    }
+    t.fail_promotion = false;
+    t.clear_device();
+    assert(cache.restore("ws", key, ids, t, "b"));
+    assert(t.global_kv == global && t.local_kv == local);
+    cache.clear();
+    assert(cache.vram_used() == 0 && cache.used() == 0);
+}
+
+void test_logits_host_fallback() {
+    struct Transfer : FakeVramTransfer {
+        using FakeVramTransfer::FakeVramTransfer;
+        size_t logits_bytes() const { return 1024; }
+        void copy_logits_device(VramSlab, bool) { assert(false); }
+        void demote_logits_to_host(VramSlab, void *) { assert(false); }
+        void copy_logits_to_host(float *dst) { std::fill_n(dst, 256, 3.5f); }
+    } t(768);
+    const PrefixKey key{"model", "tok", "q4", "grouped", std::nullopt};
+    SessionCache cache(1 << 20, 8, 64, 1, false, t.vram_capacity());
+    const auto ids = make_ids(64, 0);
+    t.populate(64, 1);
+    auto state = make_state(key, ids, {64}, 1, 1, {});
+    auto no_logits = state;
+    no_logits.prefix.discard_logits();
+    cache.save("ws", "a", key, no_logits, t);
+    const auto baseline = cache.used();
+    cache.clear();
+    cache.save("ws", "a", key, state, t);
+    assert(cache.used() == baseline + t.logits_bytes());
+    auto hit = cache.restore("ws", key, ids, t, "a");
+    assert(hit && hit->logits == std::vector<float>(256, 3.5f));
+}
 
 void test_vram_pool_demote_promote_and_clear() {
     const PrefixKey key{"model", "tok", "q4", "grouped", std::nullopt};
@@ -804,6 +857,8 @@ int main() {
     test_lru_budget_shared_eviction_and_clear();
     test_transfer_exception_safety();
     test_assistant_ring_snapshot_and_isolation();
+    test_failed_shared_promotion();
+    test_logits_host_fallback();
     test_vram_pool_demote_promote_and_clear();
     return 0;
 }
