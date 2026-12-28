@@ -84,6 +84,8 @@ Phụ thuộc: P14-01, P12-01
 - [ ] Autotune M=4/8/16/128/256/512 theo output, K-group và A8 LDS. Đo sync, lệnh, VGPR và HBM.
 - [ ] Đo mục tiêu giảm 3–8% FFN decode và 8–15% GEMM prefill.
 
+Bằng chứng: [Probe GEMV 128K và 256K](../results/mi50-p14.md). Đã thử tải trước một nhóm Q4 và giảm block M=1 xuống 64 luồng. Giữ kernel nền.
+
 ## P14-08
 
 **Tích hợp và lựa chọn cấu hình (T2)**

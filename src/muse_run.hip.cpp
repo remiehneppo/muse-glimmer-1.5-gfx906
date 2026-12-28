@@ -572,6 +572,12 @@ int main(int argc, char **argv) {
                       << ",\"local_splitk_us\":" << prof.local_l0.splitk_us
                       << ",\"global_attn_us\":" << prof.global_l3.attn_us
                       << ",\"global_splitk_us\":" << prof.global_l3.splitk_us
+                      << ",\"local_gate_up_us\":" << prof.local_l0.gate_up_us
+                      << ",\"local_swiglu_us\":" << prof.local_l0.swiglu_us
+                      << ",\"local_down_us\":" << prof.local_l0.down_us
+                      << ",\"global_gate_up_us\":" << prof.global_l3.gate_up_us
+                      << ",\"global_swiglu_us\":" << prof.global_l3.swiglu_us
+                      << ",\"global_down_us\":" << prof.global_l3.down_us
                       << ",\"gpu_p50_ms\":" << prof.gpu_p50_ms
                       << ",\"gpu_p95_ms\":" << prof.gpu_p95_ms
                       << ",\"wall_mean_ms\":" << prof.wall_mean_ms

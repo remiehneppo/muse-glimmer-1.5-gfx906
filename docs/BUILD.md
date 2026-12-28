@@ -185,6 +185,8 @@ Trên Linux, `--cold` yêu cầu bỏ cache riêng tệp target trước mỗi l
 
 ## Đo riêng chi phí nối thêm một chunk vào ngữ cảnh dài
 
+Khi đo decode bằng `--probe-pos`, JSON trả thêm `local_gate_up_us`, `local_swiglu_us`, `local_down_us` cho layer 0 và các trường tương ứng có tiền tố `global_` cho layer 3. Engine đo từng phép toán riêng bằng GPU event. Các giá trị này không đại diện cho tổng thời gian FFN của cả 52 layer.
+
 `--probe-prefill` dùng cùng KV tổng hợp trung tính như `--probe-pos`. Mỗi tiến trình làm nóng một lượt rồi đo hai lần forward tại cùng vị trí, đồng bộ stream sau mỗi lần. Thời gian bao gồm tính logits, loại thời gian nạp model, dựng prefix và lấy mẫu. Đo decode bằng lệnh riêng để tránh trộn KV của hai phép đo. Cần đủ capacity cho cả chunk hoặc cho các bước decode.
 
 ```bash
