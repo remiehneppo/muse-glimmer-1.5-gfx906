@@ -36,7 +36,14 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import (
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    StreamingResponse,
+)
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -88,6 +95,10 @@ REASONING_EFFORT_MAP: dict[str, int] = {
     "high": 256,
     "xhigh": 512,
 }
+REASONING_EFFORT_ALIASES: dict[str, str] = {
+    "none": "low",
+    "minimal": "low",
+}
 
 
 class GatewayError(Exception):
@@ -97,9 +108,144 @@ class GatewayError(Exception):
 class BackendError(GatewayError):
     """Error reported by `muse-run --serve` or subprocess lifecycle failure."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        param: str | None = None,
+        code: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.param = param
+        self.code = code
+
 
 class ValidationError(GatewayError):
     """Client input validation error mapped to HTTP 400."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        param: str | None = None,
+        code: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.param = param
+        self.code = code
+
+
+def _openai_error_response(
+    status_code: int,
+    message: str,
+    error_type: str,
+    *,
+    param: str | None = None,
+    code: str | None = None,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "error": {
+                "message": message,
+                "type": error_type,
+                "param": param,
+                "code": code,
+            }
+        },
+    )
+
+
+def _normalize_cache_key(raw: str) -> str:
+    cleaned = raw.strip()
+    if SAFE_ID_RE.fullmatch(cleaned):
+        return cleaned
+    return "pck_" + hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:32]
+
+
+def _normalize_reasoning_effort(value: str | None) -> str:
+    if value is None:
+        return "xhigh"
+    return REASONING_EFFORT_ALIASES.get(value, value)
+
+
+def _normalize_response_format(fmt: dict[str, Any] | None) -> dict[str, Any] | None:
+    if fmt is None:
+        return None
+    if not isinstance(fmt, dict):
+        raise ValidationError(
+            "response format must be an object", param="response_format"
+        )
+    ftype = fmt.get("type")
+    if ftype in (None, "text"):
+        return None
+    if ftype == "json_object":
+        return {"type": "json_schema", "json_schema": {"schema": {"type": "object"}}}
+    if ftype == "json_schema":
+        if isinstance(fmt.get("schema"), dict):
+            return {"type": "json_schema", "json_schema": {"schema": fmt["schema"]}}
+        js = fmt.get("json_schema")
+        if isinstance(js, dict) and isinstance(js.get("schema"), dict):
+            return {"type": "json_schema", "json_schema": {"schema": js["schema"]}}
+        raise ValidationError(
+            "json_schema response format requires a schema object",
+            param="response_format",
+        )
+    raise ValidationError(
+        f"unsupported response format type: {ftype!r}", param="response_format"
+    )
+
+
+def _normalize_stop(stop: str | list[str] | None) -> tuple[str, ...]:
+    if stop is None:
+        return ()
+    items = [stop] if isinstance(stop, str) else list(stop)
+    if len(items) > 4:
+        raise ValidationError("stop supports at most 4 sequences", param="stop")
+    cleaned: list[str] = []
+    for item in items:
+        if not isinstance(item, str) or not item:
+            raise ValidationError(
+                "stop sequences must be non-empty strings", param="stop"
+            )
+        cleaned.append(item)
+    return tuple(cleaned)
+
+
+class StopSequenceFilter:
+    """Streaming stop-sequence detector that buffers only minimal marker prefixes."""
+
+    def __init__(self, stops: tuple[str, ...]) -> None:
+        self._stops = stops
+        self._buf = ""
+        self.matched = False
+
+    def feed(self, text: str) -> str:
+        if self.matched or not text:
+            return ""
+        if not self._stops:
+            return text
+        self._buf += text
+        idx, _ = _find_first_marker(self._buf, self._stops)
+        if idx != -1:
+            out = self._buf[:idx]
+            self._buf = ""
+            self.matched = True
+            return out
+        cut = _safe_prefix_cut(self._buf, self._stops)
+        if cut > 0:
+            out = self._buf[:cut]
+            self._buf = self._buf[cut:]
+            return out
+        return ""
+
+    def flush(self) -> str:
+        if self.matched or not self._buf:
+            self._buf = ""
+            return ""
+        out = self._buf
+        self._buf = ""
+        return out
 
 
 def validate_safe_id(value: str, field_name: str = "id") -> str:
@@ -169,13 +315,20 @@ class ApiKeyAuth:
         self.default_workspace = validate_safe_id(default_workspace, "workspace_id")
 
     def authenticate(self, headers: Any) -> str:
+        if self.allow_anonymous and not self._keys:
+            return self.default_workspace
         token = self._extract_token(headers)
         if not token:
-            if self.allow_anonymous and not self._keys:
-                return self.default_workspace
             raise HTTPException(
                 status_code=401,
-                detail={"error": {"message": "missing API key", "type": "auth_error"}},
+                detail={
+                    "error": {
+                        "message": "missing API key",
+                        "type": "authentication_error",
+                        "param": None,
+                        "code": "missing_api_key",
+                    }
+                },
             )
         matched: str | None = None
         for expected_key, workspace_id in self._keys:
@@ -184,7 +337,14 @@ class ApiKeyAuth:
         if matched is None:
             raise HTTPException(
                 status_code=401,
-                detail={"error": {"message": "invalid API key", "type": "auth_error"}},
+                detail={
+                    "error": {
+                        "message": "invalid API key",
+                        "type": "authentication_error",
+                        "param": None,
+                        "code": "invalid_api_key",
+                    }
+                },
             )
         return matched
 
@@ -305,6 +465,150 @@ def normalize_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]] 
     return normalized
 
 
+def _filter_tools_by_names(
+    tools: list[dict[str, Any]], names: set[str]
+) -> list[dict[str, Any]]:
+    filtered: list[dict[str, Any]] = []
+    for tool in tools:
+        if tool.get("type") == "namespace":
+            ns_name = str(tool.get("name", ""))
+            members: list[dict[str, Any]] = []
+            for member in tool.get("tools") or []:
+                fn = member.get("function", member)
+                fname = str(fn.get("name", ""))
+                full_name = f"{ns_name}.{fname}" if ns_name else fname
+                if fname in names or full_name in names:
+                    members.append(member)
+            if members:
+                ns_copy = dict(tool)
+                ns_copy["tools"] = members
+                filtered.append(ns_copy)
+        else:
+            fn = tool.get("function", tool)
+            if str(fn.get("name", "")) in names:
+                filtered.append(tool)
+    return filtered
+
+
+def _resolve_tool_choice(
+    tools: list[dict[str, Any]] | None,
+    tool_choice: Any,
+) -> tuple[list[dict[str, Any]] | None, str | None, Any]:
+    norm_tools = normalize_tools(tools)
+    if tool_choice is None or tool_choice == "auto":
+        return norm_tools, None, "auto"
+    if tool_choice == "none":
+        return None, None, "none"
+    if tool_choice == "required":
+        if not norm_tools:
+            raise ValidationError(
+                "tool_choice='required' requires at least one tool",
+                param="tool_choice",
+            )
+        return (
+            norm_tools,
+            "You must call one of the available tools to respond to the user's request.",
+            "required",
+        )
+    if isinstance(tool_choice, dict):
+        tc_type = tool_choice.get("type")
+        if tc_type == "function":
+            fn_obj = tool_choice.get("function")
+            name = (
+                fn_obj.get("name")
+                if isinstance(fn_obj, dict)
+                else tool_choice.get("name")
+            )
+            if not isinstance(name, str) or not name.strip():
+                raise ValidationError(
+                    "tool_choice function requires a name", param="tool_choice"
+                )
+            if not norm_tools:
+                raise ValidationError(
+                    f"tool_choice references unknown tool {name!r}",
+                    param="tool_choice",
+                )
+            filtered = _filter_tools_by_names(norm_tools, {name})
+            if not filtered:
+                raise ValidationError(
+                    f"tool_choice references unknown tool {name!r}",
+                    param="tool_choice",
+                )
+            return (
+                filtered,
+                f"You must call the tool `{name}` to respond to the user's request.",
+                tool_choice,
+            )
+        if tc_type == "allowed_tools":
+            mode = tool_choice.get("mode", "auto")
+            allowed_names: set[str] = set()
+            for entry in tool_choice.get("tools") or []:
+                if isinstance(entry, dict) and entry.get("type") == "function":
+                    fn_obj = entry.get("function")
+                    name = (
+                        fn_obj.get("name")
+                        if isinstance(fn_obj, dict)
+                        else entry.get("name")
+                    )
+                    if isinstance(name, str) and name.strip():
+                        allowed_names.add(name)
+            if mode == "none":
+                return None, None, tool_choice
+            if not norm_tools:
+                if mode == "required":
+                    raise ValidationError(
+                        "tool_choice allowed_tools requires at least one matching tool",
+                        param="tool_choice",
+                    )
+                return None, None, tool_choice
+            filtered = (
+                _filter_tools_by_names(norm_tools, allowed_names)
+                if allowed_names
+                else []
+            )
+            if mode == "required":
+                if not filtered:
+                    raise ValidationError(
+                        "tool_choice allowed_tools matches no provided tools",
+                        param="tool_choice",
+                    )
+                return (
+                    filtered,
+                    "You must call one of the available tools to respond to the user's request.",
+                    tool_choice,
+                )
+            if mode == "auto":
+                return (filtered or None), None, tool_choice
+            raise ValidationError(
+                f"unsupported allowed_tools mode: {mode!r}", param="tool_choice"
+            )
+    raise ValidationError(
+        "unsupported tool_choice", param="tool_choice"
+    )
+
+
+def _serialize_responses_tools(
+    tools: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    serialized: list[dict[str, Any]] = []
+    for tool in tools or []:
+        if tool.get("type") == "namespace":
+            ns_out = dict(tool)
+            ns_out["tools"] = _serialize_responses_tools(tool.get("tools") or [])
+            serialized.append(ns_out)
+        else:
+            fn = tool.get("function", tool)
+            item: dict[str, Any] = {
+                "type": "function",
+                "name": str(fn.get("name", "")),
+                "description": fn.get("description") or None,
+                "parameters": fn.get("parameters") or {},
+                "strict": bool(fn.get("strict", False)),
+            }
+            serialized.append(item)
+    return serialized
+
+
 def extract_tool_schemas(
     tools: list[dict[str, Any]] | None,
 ) -> dict[str, dict[str, Any]]:
@@ -335,20 +639,31 @@ def _normalize_messages_for_template(
         if not isinstance(msg, dict):
             raise ValidationError("each message must be an object")
         role = msg.get("role")
+        if role == "function":
+            role = "tool"
         if role not in ("system", "developer", "user", "assistant", "tool"):
             raise ValidationError(f"unsupported message role: {role!r}")
         content = msg.get("content")
+        filtered_content: Any = content
         if isinstance(content, list):
-            if any(
-                not isinstance(part, dict)
-                or part.get("type") not in ("text", "input_text", "output_text")
-                or not isinstance(part.get("text"), str)
-                for part in content
-            ):
-                raise ValidationError("only text content is supported")
+            kept_parts: list[dict[str, Any]] = []
+            for part in content:
+                if not isinstance(part, dict):
+                    raise ValidationError("only text content is supported")
+                ptype = part.get("type")
+                if ptype == "refusal" and role == "assistant":
+                    continue
+                if ptype not in ("text", "input_text", "output_text") or not isinstance(
+                    part.get("text"), str
+                ):
+                    raise ValidationError("only text content is supported")
+                kept_parts.append(part)
+            filtered_content = kept_parts
         elif content is not None and not isinstance(content, str):
             raise ValidationError("expected text content")
         item = dict(msg)
+        item["role"] = role
+        item["content"] = filtered_content
         # Never re-inject private reasoning fields into rendered prompts.
         item.pop("reasoning", None)
         item.pop("reasoning_content", None)
@@ -465,13 +780,17 @@ def responses_input_to_messages(
             call_id = str(entry.get("call_id") or "")
             output = entry.get("output", "")
             if not isinstance(output, str):
-                if isinstance(output, list) and any(
-                    isinstance(x, dict)
-                    and x.get("type") not in ("text", "input_text", "output_text")
-                    for x in output
-                ):
-                    raise ValidationError("only text tool outputs supported")
-                output = json.dumps(output, ensure_ascii=False)
+                if isinstance(output, list):
+                    if any(
+                        not isinstance(x, dict)
+                        or x.get("type") not in ("text", "input_text", "output_text")
+                        or not isinstance(x.get("text"), str)
+                        for x in output
+                    ):
+                        raise ValidationError("only text tool outputs supported")
+                    output = "".join(x["text"] for x in output)
+                else:
+                    output = json.dumps(output, ensure_ascii=False)
             messages.append(
                 {
                     "role": "tool",
@@ -485,23 +804,24 @@ def responses_input_to_messages(
             continue
         role = entry.get("role")
         if role:
-            messages.append(
-                {
-                    "role": role,
-                    "content": entry.get("content", ""),
-                    **({"name": entry["name"]} if "name" in entry else {}),
-                    **(
-                        {"tool_call_id": entry["tool_call_id"]}
-                        if "tool_call_id" in entry
-                        else {}
-                    ),
-                    **(
-                        {"tool_calls": entry["tool_calls"]}
-                        if "tool_calls" in entry
-                        else {}
-                    ),
-                }
-            )
+            msg_item: dict[str, Any] = {
+                "role": role,
+                "content": entry.get("content", ""),
+                **({"name": entry["name"]} if "name" in entry else {}),
+                **(
+                    {"tool_call_id": entry["tool_call_id"]}
+                    if "tool_call_id" in entry
+                    else {}
+                ),
+                **(
+                    {"tool_calls": entry["tool_calls"]}
+                    if "tool_calls" in entry
+                    else {}
+                ),
+            }
+            if role == "assistant" and entry.get("phase") == "commentary":
+                msg_item["recipient"] = "commentary"
+            messages.append(msg_item)
         else:
             raise ValidationError(f"unsupported Responses input item: {etype!r}")
     return messages
@@ -548,6 +868,7 @@ class MetaAtemTemplate:
         cutoff_date: str = "2026-02-28",
         current_date: str | None = None,
     ) -> str:
+        reasoning_effort = _normalize_reasoning_effort(reasoning_effort)
         if reasoning_effort not in REASONING_EFFORT_MAP:
             raise ValidationError(
                 f"Unsupported reasoning_effort: {reasoning_effort!r}. "
@@ -882,6 +1203,7 @@ class StoredResponse:
     messages: list[dict[str, Any]]
     response_obj: dict[str, Any]
     created_at: float
+    input_items: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
 
 class ResponseStore:
@@ -1032,6 +1354,12 @@ class MetricsSnapshot:
     last_evictions: int = 0
     last_save_ms: float = 0.0
     last_restore_ms: float = 0.0
+    last_dflash_active: bool = False
+    last_dflash_cycles: int = 0
+    last_dflash_accept_rate: float = 0.0
+    last_dflash_mean_tokens_per_cycle: float = 0.0
+    last_dflash_block_transitions: int = 0
+    last_dflash_bypass_steps: int = 0
 
 
 @dataclasses.dataclass
@@ -1061,6 +1389,10 @@ class MuseServeBackend:
         self.queue_ms = 0.0
         self.suffix_ms = 0.0
         self._active_runner: asyncio.Task[None] | None = None
+        self._active_request_meta: dict[str, Any] | None = None
+        self.recent_requests: collections.deque[dict[str, Any]] = collections.deque(
+            maxlen=200
+        )
 
     def start(self) -> None:
         with self._proc_lock:
@@ -1210,6 +1542,109 @@ class MuseServeBackend:
             m.last_save_ms = float(stats["save_ms"])
         if "restore_ms" in stats:
             m.last_restore_ms = float(stats["restore_ms"])
+        dflash_active = bool(stats.get("dflash", False))
+        m.last_dflash_active = dflash_active
+        if dflash_active:
+            m.last_dflash_cycles = int(stats.get("dflash_cycles", 0))
+            m.last_dflash_accept_rate = float(stats.get("dflash_accept_rate", 0.0))
+            m.last_dflash_mean_tokens_per_cycle = float(
+                stats.get("dflash_mean_tokens_per_cycle", 0.0)
+            )
+            m.last_dflash_block_transitions = int(
+                stats.get("dflash_block_transitions", 0)
+            )
+            m.last_dflash_bypass_steps = int(stats.get("dflash_bypass_steps", 0))
+
+    def active_request_snapshot(self) -> dict[str, Any] | None:
+        meta = self._active_request_meta
+        if meta is None:
+            return None
+        now = time.perf_counter()
+        elapsed_ms = max(0.0, (now - meta["started_at"]) * 1000.0)
+        gen = int(meta["generated_tokens"])
+        first_tok_at = meta.get("first_token_at")
+        live_ttft_ms = (
+            (first_tok_at - meta["started_at"]) * 1000.0
+            if first_tok_at is not None
+            else None
+        )
+        live_tok_s = 0.0
+        if first_tok_at is not None and gen > 1:
+            decode_s = max(1e-6, now - first_tok_at)
+            live_tok_s = (gen - 1) / decode_s
+        return {
+            "request_id": meta["request_id"],
+            "endpoint": meta["endpoint"],
+            "session_id": meta["session_id"],
+            "workspace_id": meta["workspace_id"],
+            "model": meta["model"],
+            "phase": meta["phase"],
+            "prompt_tokens": int(meta["prompt_tokens"]),
+            "generated_tokens": gen,
+            "elapsed_ms": round(elapsed_ms, 2),
+            "live_ttft_ms": round(live_ttft_ms, 2) if live_ttft_ms is not None else None,
+            "live_tok_s": round(live_tok_s, 2),
+        }
+
+    def _record_request_entry(
+        self,
+        *,
+        request_id: str,
+        endpoint: str,
+        session_id: str,
+        workspace_id: str,
+        model: str,
+        status: str,
+        prompt_tokens: int,
+        queue_ms: float = 0.0,
+        stats: dict[str, Any] | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        st = stats or {}
+        prompt_toks = int(st.get("prompt_tokens", prompt_tokens))
+        prefill_run = int(st.get("prefill_tokens_run", prompt_toks))
+        cached = int(st.get("cached_tokens", max(0, prompt_toks - prefill_run)))
+        out_ids = st.get("out_ids")
+        gen_toks = int(
+            st.get("generated_tokens", len(out_ids) if isinstance(out_ids, list) else 0)
+        )
+        self.recent_requests.appendleft(
+            {
+                "request_id": request_id,
+                "endpoint": endpoint,
+                "session_id": session_id,
+                "workspace_id": workspace_id,
+                "model": model,
+                "status": status,
+                "timestamp": time.time(),
+                "prompt_tokens": prompt_toks,
+                "cached_tokens": cached,
+                "prefill_tokens_run": prefill_run,
+                "generated_tokens": gen_toks,
+                "ttft_ms": round(float(st.get("ttft_ms", 0.0)), 2),
+                "prefill_tok_s": round(float(st.get("prefill_tok_s", 0.0)), 2),
+                "decode_tok_s": round(float(st.get("decode_tok_s", 0.0)), 2),
+                "decode_p50_ms": round(float(st.get("decode_p50_ms", 0.0)), 2),
+                "decode_p95_ms": round(float(st.get("decode_p95_ms", 0.0)), 2),
+                "save_ms": round(float(st.get("save_ms", 0.0)), 2),
+                "restore_ms": round(float(st.get("restore_ms", 0.0)), 2),
+                "suffix_ms": round(float(st.get("suffix_ms", 0.0)), 2),
+                "queue_ms": round(float(queue_ms), 2),
+                "tokenizer_ms": round(float(self.tokenizer_ms), 2),
+                "dflash": bool(st.get("dflash", False)),
+                "dflash_cycles": int(st.get("dflash_cycles", 0)),
+                "dflash_accept_rate": round(float(st.get("dflash_accept_rate", 0.0)), 4),
+                "dflash_mean_tokens_per_cycle": round(
+                    float(st.get("dflash_mean_tokens_per_cycle", 0.0)), 2
+                ),
+                "dflash_block_transitions": int(st.get("dflash_block_transitions", 0)),
+                "dflash_bypass_steps": int(st.get("dflash_bypass_steps", 0)),
+                "vram_hits": int(st.get("vram_hits", 0)),
+                "ram_hits": int(st.get("ram_hits", 0)),
+                "vram_demotions": int(st.get("vram_demotions", 0)),
+                "error_message": error_message,
+            }
+        )
 
     def _force_kill_unlocked(self) -> None:
         with self._proc_lock:
@@ -1238,6 +1673,8 @@ class MuseServeBackend:
         session_id: str,
         workspace_id: str,
         is_disconnected: Callable[[], asyncio.Future[bool]] | None = None,
+        endpoint: str = "internal",
+        model_name: str = "",
     ) -> AsyncIterator[tuple[str, Any]]:
         """Yield `("token", int)` lines in real time, then `("final", GenerationResult)`."""
         validate_safe_id(request_id, "request_id")
@@ -1276,6 +1713,8 @@ class MuseServeBackend:
 
         async def _runner() -> None:
             acquired = False
+            recorded = False
+            queue_ms = 0.0
             try:
                 await self._lock.acquire()
                 acquired = True
@@ -1284,6 +1723,17 @@ class MuseServeBackend:
                 self._queued_requests -= 1
                 if client_cancelled.is_set():
                     self.metrics.requests_cancelled += 1
+                    self._record_request_entry(
+                        request_id=request_id,
+                        endpoint=endpoint,
+                        session_id=session_id,
+                        workspace_id=workspace_id,
+                        model=model_name,
+                        status="cancelled",
+                        prompt_tokens=len(ids),
+                        queue_ms=queue_ms,
+                    )
+                    recorded = True
                     return
 
                 self.start()
@@ -1295,6 +1745,18 @@ class MuseServeBackend:
                 self._active_request_id = request_id
                 self._active_workspace_id = workspace_id
                 self._cancel_sent_for = None
+                self._active_request_meta = {
+                    "request_id": request_id,
+                    "endpoint": endpoint,
+                    "session_id": session_id,
+                    "workspace_id": workspace_id,
+                    "model": model_name,
+                    "phase": "prefilling",
+                    "prompt_tokens": len(ids),
+                    "generated_tokens": 0,
+                    "started_at": time.perf_counter(),
+                    "first_token_at": None,
+                }
 
                 line_bytes = json.dumps(payload, separators=(",", ":")) + "\n"
                 try:
@@ -1361,26 +1823,29 @@ class MuseServeBackend:
                         timeout = max(0.0, cancel_deadline - time.monotonic())
 
                     try:
-                        if timeout is None:
-                            kind, val = await asyncio.wait_for(
-                                raw_q.get(), timeout=0.25
+                        kind, val = raw_q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        try:
+                            if timeout is None:
+                                kind, val = await asyncio.wait_for(
+                                    raw_q.get(), timeout=0.25
+                                )
+                            else:
+                                kind, val = await asyncio.wait_for(
+                                    raw_q.get(), timeout=timeout
+                                )
+                        except TimeoutError:
+                            if timeout is None:
+                                continue
+                            self._force_kill_unlocked()
+                            self.metrics.requests_cancelled += 1
+                            out_q.put_nowait(
+                                (
+                                    "error",
+                                    BackendError("timed out cancelling muse-run --serve"),
+                                )
                             )
-                        else:
-                            kind, val = await asyncio.wait_for(
-                                raw_q.get(), timeout=timeout
-                            )
-                    except TimeoutError:
-                        if timeout is None:
-                            continue
-                        self._force_kill_unlocked()
-                        self.metrics.requests_cancelled += 1
-                        out_q.put_nowait(
-                            (
-                                "error",
-                                BackendError("timed out cancelling muse-run --serve"),
-                            )
-                        )
-                        return
+                            return
 
                     if kind == "eof":
                         err_tail = "\n".join(self._stderr_tail)
@@ -1401,6 +1866,18 @@ class MuseServeBackend:
                             or self._cancel_sent_for == request_id
                         ):
                             self.metrics.requests_cancelled += 1
+                            self._record_request_entry(
+                                request_id=request_id,
+                                endpoint=endpoint,
+                                session_id=session_id,
+                                workspace_id=workspace_id,
+                                model=model_name,
+                                status="cancelled",
+                                prompt_tokens=len(ids),
+                                queue_ms=queue_ms,
+                                stats=obj,
+                            )
+                            recorded = True
                             out_q.put_nowait(
                                 (
                                     "final",
@@ -1431,6 +1908,18 @@ class MuseServeBackend:
                             self.metrics.requests_cancelled += 1
                         else:
                             self.metrics.requests_succeeded += 1
+                        self._record_request_entry(
+                            request_id=request_id,
+                            endpoint=endpoint,
+                            session_id=session_id,
+                            workspace_id=workspace_id,
+                            model=model_name,
+                            status="cancelled" if was_cancelled else "completed",
+                            prompt_tokens=len(ids),
+                            queue_ms=queue_ms,
+                            stats=obj,
+                        )
+                        recorded = True
                         out_q.put_nowait(
                             (
                                 "final",
@@ -1449,13 +1938,45 @@ class MuseServeBackend:
                             raise BackendError(
                                 f"mismatched token request_id: expected {request_id}, got {obj_req_id}"
                             )
+                        if self._active_request_meta is not None:
+                            meta = self._active_request_meta
+                            if meta["first_token_at"] is None:
+                                meta["first_token_at"] = time.perf_counter()
+                                meta["phase"] = "decoding"
+                            meta["generated_tokens"] += 1
                         if not client_cancelled.is_set():
                             out_q.put_nowait(("token", int(obj["token"])))
             except BackendError as exc:
                 self.metrics.requests_failed += 1
+                if not recorded:
+                    self._record_request_entry(
+                        request_id=request_id,
+                        endpoint=endpoint,
+                        session_id=session_id,
+                        workspace_id=workspace_id,
+                        model=model_name,
+                        status="error",
+                        prompt_tokens=len(ids),
+                        queue_ms=queue_ms,
+                        error_message=str(exc),
+                    )
+                    recorded = True
                 out_q.put_nowait(("error", exc))
             except (OSError, ValueError, TypeError, RuntimeError, KeyError) as exc:
                 self.metrics.requests_failed += 1
+                if not recorded:
+                    self._record_request_entry(
+                        request_id=request_id,
+                        endpoint=endpoint,
+                        session_id=session_id,
+                        workspace_id=workspace_id,
+                        model=model_name,
+                        status="error",
+                        prompt_tokens=len(ids),
+                        queue_ms=queue_ms,
+                        error_message=str(exc),
+                    )
+                    recorded = True
                 out_q.put_nowait(("error", BackendError(str(exc))))
             finally:
                 if not acquired:
@@ -1463,6 +1984,7 @@ class MuseServeBackend:
                 else:
                     self._active_request_id = None
                     self._active_workspace_id = None
+                    self._active_request_meta = None
                     self._cancel_sent_for = None
                     self._active_runner = None
                     self._lock.release()
@@ -1472,14 +1994,17 @@ class MuseServeBackend:
         try:
             while True:
                 try:
-                    item = await asyncio.wait_for(out_q.get(), timeout=0.2)
-                except TimeoutError:
-                    if is_disconnected and await is_disconnected():
-                        client_cancelled.set()
-                        if self._active_runner is runner_task:
-                            self.cancel_request(request_id, workspace_id)
-                        return
-                    continue
+                    item = out_q.get_nowait()
+                except asyncio.QueueEmpty:
+                    try:
+                        item = await asyncio.wait_for(out_q.get(), timeout=0.2)
+                    except TimeoutError:
+                        if is_disconnected and await is_disconnected():
+                            client_cancelled.set()
+                            if self._active_runner is runner_task:
+                                self.cancel_request(request_id, workspace_id)
+                            return
+                        continue
                 if item is None:
                     break
                 kind, val = item
@@ -1520,6 +2045,14 @@ class MuseServeBackend:
                 "kv_cache_ram_mib": self.config.kv_cache_ram_mib,
                 "kv_cache_vram_mib": self.config.kv_cache_vram_mib,
                 "kv_cache_max_sessions": self.config.kv_cache_max_sessions,
+                "kv_cache_block_tokens": self.config.kv_cache_block_tokens,
+                "kv_cache_checkpoint_tokens": self.config.kv_cache_checkpoint_tokens,
+                "capacity": self.config.capacity,
+                "chunk": self.config.chunk,
+                "adaptive_split_k": self.config.adaptive_split_k,
+                "assistant": bool(self.config.assistant is not None),
+                "draft_block": self.config.draft_block if self.config.assistant else None,
+                "adapter": self.config.adapter,
                 "restarts": self.metrics.subprocess_restarts_total,
             },
             "responses_in_ram": responses_in_ram,
@@ -1559,6 +2092,12 @@ class MuseServeBackend:
             "evictions": m.last_evictions,
             "save_ms": m.last_save_ms,
             "restore_ms": m.last_restore_ms,
+            "dflash_active": 1 if m.last_dflash_active else 0,
+            "dflash_cycles": m.last_dflash_cycles,
+            "dflash_accept_rate": m.last_dflash_accept_rate,
+            "dflash_mean_tokens_per_cycle": m.last_dflash_mean_tokens_per_cycle,
+            "dflash_block_transitions": m.last_dflash_block_transitions,
+            "dflash_bypass_steps": m.last_dflash_bypass_steps,
             "kv_cache_ram_mib": self.config.kv_cache_ram_mib,
             "kv_cache_vram_mib": self.config.kv_cache_vram_mib,
             "kv_cache_max_sessions": self.config.kv_cache_max_sessions,
@@ -1601,9 +2140,160 @@ class MuseServeBackend:
             f"muse_kv_cache_ram_mib {d['kv_cache_ram_mib']}",
             f"muse_kv_cache_vram_mib {d['kv_cache_vram_mib']}",
             f"muse_kv_cache_max_sessions {d['kv_cache_max_sessions']}",
+            f"muse_dflash_active {d['dflash_active']}",
+            f"muse_dflash_cycles {d['dflash_cycles']}",
+            f"muse_dflash_accept_rate {d['dflash_accept_rate']}",
+            f"muse_dflash_mean_tokens_per_cycle {d['dflash_mean_tokens_per_cycle']}",
+            f"muse_dflash_block_transitions {d['dflash_block_transitions']}",
+            f"muse_dflash_bypass_steps {d['dflash_bypass_steps']}",
             f"muse_responses_in_ram {d['responses_in_ram']}",
         ]
         return "\n".join(lines) + "\n"
+
+
+class DashboardTelemetry:
+    """Cached MI50 sysfs telemetry sampler and rolling time-series for the dashboard."""
+
+    def __init__(
+        self,
+        *,
+        sysfs_cache_s: float = 0.4,
+        sample_interval_s: float = 0.8,
+        max_points: int = 180,
+    ) -> None:
+        self._sysfs_cache_s = sysfs_cache_s
+        self._sample_interval_s = sample_interval_s
+        self._gpu_dev: Path | None = None
+        self._gpu_probe_done = False
+        self._gpu_cached: dict[str, Any] = {"available": False}
+        self._gpu_cached_at = 0.0
+        self._timeseries: collections.deque[dict[str, Any]] = collections.deque(
+            maxlen=max_points
+        )
+        self._last_point_at = 0.0
+        self._lock = threading.Lock()
+
+    def _sample_gpu(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            if (
+                self._gpu_probe_done
+                and (now - self._gpu_cached_at) < self._sysfs_cache_s
+            ):
+                return self._gpu_cached
+            try:
+                from . import mi50_telemetry
+
+                if not self._gpu_probe_done:
+                    self._gpu_probe_done = True
+                    try:
+                        self._gpu_dev = mi50_telemetry.find_mi50_card()
+                    except FileNotFoundError:
+                        self._gpu_dev = None
+                if self._gpu_dev is None:
+                    self._gpu_cached = {"available": False}
+                else:
+                    dev = self._gpu_dev
+                    snap = mi50_telemetry.sample_device(dev)
+                    sclk_tbl, sclk_act = mi50_telemetry.parse_dpm_table(
+                        mi50_telemetry._read_text(dev / "pp_dpm_sclk")
+                    )
+                    mclk_tbl, mclk_act = mi50_telemetry.parse_dpm_table(
+                        mi50_telemetry._read_text(dev / "pp_dpm_mclk")
+                    )
+                    fclk_tbl, fclk_act = mi50_telemetry.parse_dpm_table(
+                        mi50_telemetry._read_text(dev / "pp_dpm_fclk")
+                    )
+                    ecc = mi50_telemetry.read_ras_snapshot(dev)
+                    ecc_clean = all(
+                        val == 0 for counts in ecc.values() for val in counts.values()
+                    )
+                    self._gpu_cached = {
+                        "available": True,
+                        "device_path": str(dev),
+                        "vbios_version": mi50_telemetry._read_text(
+                            dev / "vbios_version"
+                        ),
+                        "sclk_mhz": snap.get("sclk_mhz")
+                        if snap.get("sclk_mhz") is not None
+                        else sclk_act,
+                        "mclk_mhz": snap.get("mclk_mhz")
+                        if snap.get("mclk_mhz") is not None
+                        else mclk_act,
+                        "fclk_mhz": snap.get("fclk_mhz")
+                        if snap.get("fclk_mhz") is not None
+                        else fclk_act,
+                        "power_w": snap.get("power_w"),
+                        "power_cap_w": snap.get("power_cap_w") or 178.0,
+                        "power_source": snap.get("power_source"),
+                        "vddgfx_mv": snap.get("vddgfx_mv"),
+                        "temps_c": snap.get("temps_c") or {},
+                        "gpu_busy_pct": snap.get("gpu_busy_pct"),
+                        "mem_busy_pct": snap.get("mem_busy_pct"),
+                        "dpm_tables": {
+                            "sclk": sclk_tbl,
+                            "mclk": mclk_tbl,
+                            "fclk": fclk_tbl,
+                        },
+                        "ecc": ecc,
+                        "ecc_clean": ecc_clean,
+                    }
+            except Exception as exc:  # pragma: no cover - defensive sysfs guard
+                self._gpu_cached = {"available": False, "error": str(exc)}
+            self._gpu_cached_at = now
+            return self._gpu_cached
+
+    def snapshot(
+        self,
+        backend: MuseServeBackend,
+        responses_in_ram: int,
+        model_name: str,
+    ) -> dict[str, Any]:
+        gpu = self._sample_gpu()
+        metrics = backend.metrics_dict(responses_in_ram)
+        prompt_total = int(metrics.get("prompt_tokens_total", 0))
+        hit_total = int(metrics.get("prefill_cache_hit_tokens_total", 0))
+        metrics["cache_hit_ratio"] = (
+            round(hit_total / prompt_total, 4) if prompt_total > 0 else 0.0
+        )
+        now_mono = time.monotonic()
+        now_epoch = time.time()
+        with self._lock:
+            if (now_mono - self._last_point_at) >= self._sample_interval_s:
+                temps = gpu.get("temps_c") or {}
+                self._timeseries.append(
+                    {
+                        "ts": now_epoch,
+                        "decode_tok_s": float(metrics.get("decode_tok_s", 0.0)),
+                        "prefill_tok_s": float(metrics.get("prefill_tok_s", 0.0)),
+                        "ttft_ms": float(metrics.get("ttft_ms", 0.0)),
+                        "gpu_busy_pct": gpu.get("gpu_busy_pct"),
+                        "mem_busy_pct": gpu.get("mem_busy_pct"),
+                        "power_w": gpu.get("power_w"),
+                        "sclk_mhz": gpu.get("sclk_mhz"),
+                        "junction_c": temps.get("junction"),
+                        "peak_vram_mib": int(metrics.get("peak_vram_mib", 0)),
+                        "l1_cache_mib": round(
+                            int(metrics.get("vram_cache_bytes", 0)) / (1024 * 1024), 2
+                        ),
+                        "l2_cache_mib": round(
+                            int(metrics.get("cache_bytes", 0)) / (1024 * 1024), 2
+                        ),
+                        "active_requests": int(metrics.get("active_requests", 0)),
+                    }
+                )
+                self._last_point_at = now_mono
+            series = list(self._timeseries)
+        return {
+            "ts": now_epoch,
+            "model_name": model_name,
+            "health": backend.health(responses_in_ram),
+            "metrics": metrics,
+            "active_request": backend.active_request_snapshot(),
+            "recent_requests": list(backend.recent_requests)[:50],
+            "gpu": gpu,
+            "timeseries": series,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -1618,10 +2308,15 @@ class ChatCompletionRequest(BaseModel):
     messages: list[dict[str, Any]]
     tools: list[dict[str, Any]] | None = None
     tool_choice: Any = None
+    parallel_tool_calls: bool | None = None
     response_format: dict[str, Any] | None = None
     reasoning_effort: str | None = None
     stream: bool = False
     stream_options: dict[str, Any] | None = None
+    stop: str | list[str] | None = None
+    n: int | None = Field(default=1, ge=1)
+    logprobs: bool | None = None
+    user: str | None = None
     max_tokens: int | None = Field(default=None, ge=1)
     max_completion_tokens: int | None = Field(default=None, ge=1)
     temperature: float | None = Field(default=None, ge=0.0)
@@ -1641,11 +2336,15 @@ class ResponsesRequest(BaseModel):
     previous_response_id: str | None = None
     tools: list[dict[str, Any]] | None = None
     tool_choice: Any = None
+    parallel_tool_calls: bool = True
     text: dict[str, Any] | None = None
     reasoning: dict[str, Any] | None = None
     reasoning_effort: str | None = None
     stream: bool = False
     store: bool = True
+    metadata: dict[str, Any] | None = None
+    truncation: str | None = None
+    user: str | None = None
     max_output_tokens: int | None = Field(default=None, ge=1)
     max_tokens: int | None = Field(default=None, ge=1)
     temperature: float | None = Field(default=None, ge=0.0)
@@ -1685,14 +2384,13 @@ def _resolve_session_id(
     prompt_cache_key: str | None,
     fallback: str | None = None,
 ) -> str:
-    raw = (
-        body_session_id
-        or request.headers.get("x-session-id")
-        or prompt_cache_key
-        or fallback
-    )
-    if raw:
-        return validate_safe_id(raw.strip(), "session_id")
+    explicit = body_session_id or request.headers.get("x-session-id")
+    if explicit:
+        return validate_safe_id(explicit.strip(), "session_id")
+    if prompt_cache_key:
+        return _normalize_cache_key(prompt_cache_key)
+    if fallback:
+        return validate_safe_id(fallback.strip(), "session_id")
     return new_safe_id("sess")
 
 
@@ -1741,11 +2439,15 @@ def create_app(
     response_store: ResponseStore | None = None,
     model_name: str = DEFAULT_MODEL_NAME,
     lazy_start: bool = False,
+    cors_origins: list[str] | None = None,
 ) -> FastAPI:
     bos_token, stop_ids = _resolve_bos_and_stops(tokenizer)
     template = chat_template or MetaAtemTemplate(bos_token=bos_token)
     key_auth = auth or ApiKeyAuth(allow_anonymous=False)
     store = response_store if response_store is not None else ResponseStore()
+    dashboard_telemetry = DashboardTelemetry()
+    dashboard_html_path = Path(__file__).with_name("dashboard.html")
+    active_responses: dict[str, tuple[str, str, Callable[[], dict[str, Any]]]] = {}
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -1757,22 +2459,69 @@ def create_app(
             backend.stop()
 
     app = FastAPI(title="MI-Kernel Muse Gateway", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins if cors_origins is not None else ["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=["X-Request-Id", "openai-processing-ms"],
+    )
     app.state.backend = backend
     app.state.response_store = store
     app.state.auth = key_auth
 
+    @app.exception_handler(HTTPException)
+    async def _handle_http_exc(_req: Request, exc: HTTPException) -> JSONResponse:
+        if isinstance(exc.detail, dict) and isinstance(exc.detail.get("error"), dict):
+            err = exc.detail["error"]
+            return _openai_error_response(
+                exc.status_code,
+                str(err.get("message", "request error")),
+                str(err.get("type", "invalid_request_error")),
+                param=err.get("param"),
+                code=err.get("code"),
+            )
+        default_type = (
+            "authentication_error"
+            if exc.status_code == 401
+            else ("not_found_error" if exc.status_code == 404 else "invalid_request_error")
+        )
+        return _openai_error_response(exc.status_code, str(exc.detail), default_type)
+
+    @app.exception_handler(RequestValidationError)
+    async def _handle_req_validation(
+        _req: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        errs = exc.errors()
+        first = errs[0] if errs else {}
+        loc = first.get("loc") or ()
+        if loc and loc[0] == "body":
+            loc = loc[1:]
+        param = ".".join(str(p) for p in loc) if loc else None
+        msg = str(first.get("msg", "invalid request payload"))
+        return _openai_error_response(
+            400, msg, "invalid_request_error", param=param, code="invalid_value"
+        )
+
     @app.exception_handler(ValidationError)
     async def _handle_validation(_req: Request, exc: ValidationError) -> JSONResponse:
-        return JSONResponse(
-            status_code=400,
-            content={"error": {"message": str(exc), "type": "invalid_request_error"}},
+        return _openai_error_response(
+            400,
+            str(exc),
+            "invalid_request_error",
+            param=exc.param,
+            code=exc.code,
         )
 
     @app.exception_handler(BackendError)
     async def _handle_backend(_req: Request, exc: BackendError) -> JSONResponse:
-        return JSONResponse(
-            status_code=502,
-            content={"error": {"message": str(exc), "type": "server_error"}},
+        return _openai_error_response(
+            502,
+            str(exc),
+            "server_error",
+            param=exc.param,
+            code=exc.code or "backend_error",
         )
 
     def details(result):
@@ -1784,7 +2533,8 @@ def create_app(
                     0,
                     stats.get("prompt_tokens", 0) - stats.get("prefill_tokens_run", 0),
                 ),
-            )
+            ),
+            "cache_write_tokens": 0,
         }
 
     def _encode_prompt(rendered: str) -> list[int]:
@@ -1793,6 +2543,55 @@ def create_app(
         if not ids or len(ids) >= backend.config.capacity:
             raise ValidationError("empty prompt or context overflow")
         return ids
+
+    def _render_dashboard_html() -> HTMLResponse:
+        if not dashboard_html_path.is_file():
+            return HTMLResponse(
+                content="<h1>Dashboard asset missing</h1>",
+                status_code=503,
+                headers={"Cache-Control": "no-cache"},
+            )
+        return HTMLResponse(
+            content=dashboard_html_path.read_text(encoding="utf-8"),
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @app.get("/")
+    async def dashboard_root() -> HTMLResponse:
+        return _render_dashboard_html()
+
+    @app.get("/dashboard")
+    async def dashboard_page() -> HTMLResponse:
+        return _render_dashboard_html()
+
+    @app.get("/dashboard/api/state")
+    async def dashboard_state() -> JSONResponse:
+        return JSONResponse(
+            content=dashboard_telemetry.snapshot(backend, len(store), model_name),
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @app.get("/dashboard/api/stream")
+    async def dashboard_stream(request: Request) -> StreamingResponse:
+        async def _gen():
+            while True:
+                if await request.is_disconnected():
+                    return
+                payload = await asyncio.to_thread(
+                    dashboard_telemetry.snapshot, backend, len(store), model_name
+                )
+                yield _sse_event("snapshot", payload)
+                delay = 0.5 if backend._active_request_id is not None else 1.0
+                await asyncio.sleep(delay)
+
+        return StreamingResponse(
+            _gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -1823,6 +2622,28 @@ def create_app(
             ],
         }
 
+    @app.get("/v1/models/{model_id}")
+    async def retrieve_model(model_id: str, request: Request) -> dict[str, Any]:
+        key_auth.authenticate(request.headers)
+        if model_id != model_name:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": {
+                        "message": f"The model '{model_id}' does not exist",
+                        "type": "invalid_request_error",
+                        "param": "model",
+                        "code": "model_not_found",
+                    }
+                },
+            )
+        return {
+            "id": model_name,
+            "object": "model",
+            "created": int(backend.metrics.started_at),
+            "owned_by": "mi-kernel",
+        }
+
     @app.post("/v1/requests/{request_id}/cancel")
     async def cancel_active_request(
         request_id: str, request: Request
@@ -1836,7 +2657,9 @@ def create_app(
                 detail={
                     "error": {
                         "message": "active request not found",
-                        "type": "not_found",
+                        "type": "not_found_error",
+                        "param": None,
+                        "code": "not_found",
                     }
                 },
             )
@@ -1851,10 +2674,92 @@ def create_app(
             raise HTTPException(
                 status_code=404,
                 detail={
-                    "error": {"message": "response not found", "type": "not_found"}
+                    "error": {
+                        "message": "response not found",
+                        "type": "invalid_request_error",
+                        "param": None,
+                        "code": "not_found",
+                    }
                 },
             )
         return rec.response_obj
+
+    @app.get("/v1/responses/{response_id}/input_items")
+    async def get_response_input_items(
+        response_id: str, request: Request
+    ) -> dict[str, Any]:
+        workspace_id = key_auth.authenticate(request.headers)
+        safe_id = validate_safe_id(response_id, "response_id")
+        rec = store.get(safe_id, workspace_id)
+        if rec is None:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": {
+                        "message": "response not found",
+                        "type": "invalid_request_error",
+                        "param": None,
+                        "code": "not_found",
+                    }
+                },
+            )
+        items = rec.input_items
+        return {
+            "object": "list",
+            "data": items,
+            "first_id": items[0].get("id") if items else None,
+            "last_id": items[-1].get("id") if items else None,
+            "has_more": False,
+        }
+
+    @app.post("/v1/responses/{response_id}/cancel")
+    async def cancel_response(response_id: str, request: Request) -> dict[str, Any]:
+        workspace_id = key_auth.authenticate(request.headers)
+        safe_id = validate_safe_id(response_id, "response_id")
+        active = active_responses.get(safe_id)
+        if active is not None:
+            active_req_id, active_ws, snapshot_fn = active
+            if active_ws != workspace_id:
+                raise HTTPException(
+                    status_code=404,
+                    detail={
+                        "error": {
+                            "message": "response not found",
+                            "type": "invalid_request_error",
+                            "param": None,
+                            "code": "not_found",
+                        }
+                    },
+                )
+            backend.cancel_request(active_req_id, workspace_id=workspace_id)
+            snap = snapshot_fn()
+            snap["status"] = "cancelled"
+            snap["incomplete_details"] = {"reason": "cancelled"}
+            return snap
+        rec = store.get(safe_id, workspace_id)
+        if rec is not None:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": {
+                        "message": "Cannot cancel a completed response",
+                        "type": "invalid_request_error",
+                        "param": "response_id",
+                        "code": "response_not_cancellable",
+                    }
+                },
+            )
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": {
+                    "message": "response not found",
+                    "type": "invalid_request_error",
+                    "param": None,
+                    "code": "not_found",
+                }
+            },
+        )
 
     @app.delete("/v1/responses/{response_id}")
     async def delete_response(response_id: str, request: Request) -> dict[str, Any]:
@@ -1864,38 +2769,52 @@ def create_app(
             raise HTTPException(
                 status_code=404,
                 detail={
-                    "error": {"message": "response not found", "type": "not_found"}
+                    "error": {
+                        "message": "response not found",
+                        "type": "invalid_request_error",
+                        "param": None,
+                        "code": "not_found",
+                    }
                 },
             )
-        return {"id": safe_id, "object": "response", "deleted": True}
+        return {"id": safe_id, "object": "response.deleted", "deleted": True}
 
     @app.post("/v1/chat/completions")
     async def chat_completions(
         body: ChatCompletionRequest, request: Request
     ) -> Response:
+        req_started = time.perf_counter()
         workspace_id = key_auth.authenticate(request.headers)
         request_id = _resolve_request_id(request)
         if getattr(body, "modalities", None) not in (None, ["text"]):
-            raise ValidationError("only text output is supported")
-        if body.tool_choice == "none":
-            body.tools = None
-        elif body.tool_choice not in (None, "auto"):
-            raise ValidationError("only auto and none tool_choice are supported")
+            raise ValidationError("only text output is supported", param="modalities")
+        if body.n is not None and body.n != 1:
+            raise ValidationError("only n=1 is supported", param="n")
+        if body.logprobs:
+            raise ValidationError("logprobs are not supported", param="logprobs")
+        stops = _normalize_stop(body.stop)
+        effective_tools, tool_instruction, _ = _resolve_tool_choice(
+            body.tools, body.tool_choice
+        )
+        response_format = _normalize_response_format(body.response_format)
         session_id = _resolve_session_id(
             request, body.session_id, body.prompt_cache_key
         )
-        reasoning_effort = body.reasoning_effort or "xhigh"
+        reasoning_effort = _normalize_reasoning_effort(body.reasoning_effort)
+        render_messages = list(body.messages)
+        if tool_instruction is not None:
+            render_messages.append({"role": "developer", "content": tool_instruction})
         rendered = template.render(
-            body.messages,
-            tools=body.tools,
-            response_format=body.response_format,
+            render_messages,
+            tools=effective_tools,
+            response_format=response_format,
             reasoning_effort=reasoning_effort,
             add_generation_prompt=True,
         )
         started = time.perf_counter()
         prompt_ids = await asyncio.to_thread(_encode_prompt, rendered)
         backend.tokenizer_ms = (time.perf_counter() - started) * 1000
-        tool_schemas = extract_tool_schemas(body.tools)
+        tool_schemas = extract_tool_schemas(effective_tools)
 
         max_tokens = (
             body.max_completion_tokens or body.max_tokens or backend.config.max_tokens
@@ -1907,7 +2826,11 @@ def create_app(
         resp_model = body.model or model_name
         completion_id = new_safe_id("chatcmpl")
         created = int(time.time())
-        headers = {"X-Request-Id": request_id}
+        include_usage = bool((body.stream_options or {}).get("include_usage"))
+
+        def resp_headers() -> dict[str, str]:
+            ms = int(round((time.perf_counter() - req_started) * 1000))
+            return {"X-Request-Id": request_id, "openai-processing-ms": str(ms)}
 
         max_tokens = min(max_tokens, backend.config.capacity - len(prompt_ids))
         base = {"id": completion_id, "created": created, "model": resp_model}
@@ -1915,6 +2838,7 @@ def create_app(
         async def chunks():
             decoder = TokenStreamDecoder(tokenizer)
             parser = AtemStreamParser(tool_schemas)
+            stop_filter = StopSequenceFilter(stops)
             yield {"role": "assistant", "content": ""}, None, None
             calls = 0
             async for kind, val in backend.stream_generate(
@@ -1928,66 +2852,128 @@ def create_app(
                 session_id=session_id,
                 workspace_id=workspace_id,
                 is_disconnected=request.is_disconnected,
+                endpoint="/v1/chat/completions",
+                model_name=resp_model,
             ):
-                parts = (
-                    parser.feed(decoder.push(val))
-                    if kind == "token"
-                    else parser.feed(decoder.flush()) + parser.finish()
-                )
+                if kind == "token":
+                    if stop_filter.matched:
+                        continue
+                    parts = parser.feed(decoder.push(val))
+                else:
+                    parts = (
+                        []
+                        if stop_filter.matched
+                        else parser.feed(decoder.flush()) + parser.finish()
+                    )
                 for channel, value in parts:
+                    if stop_filter.matched:
+                        break
                     if channel == "tool_call":
-                        call = {
-                            "index": calls,
-                            "id": value.id,
-                            "type": "function",
-                            "function": {
-                                "name": value.name,
-                                "arguments": value.arguments,
-                            },
-                        }
-                        yield {"tool_calls": [call]}, None, None
+                        call_idx = calls
                         calls += 1
-                    else:
                         yield (
-                            {"content" if channel == "text" else "commentary": value},
+                            {
+                                "tool_calls": [
+                                    {
+                                        "index": call_idx,
+                                        "id": value.id,
+                                        "type": "function",
+                                        "function": {
+                                            "name": value.name,
+                                            "arguments": "",
+                                        },
+                                    }
+                                ]
+                            },
                             None,
                             None,
                         )
+                        yield (
+                            {
+                                "tool_calls": [
+                                    {
+                                        "index": call_idx,
+                                        "function": {"arguments": value.arguments},
+                                    }
+                                ]
+                            },
+                            None,
+                            None,
+                        )
+                    elif channel == "text":
+                        filtered = stop_filter.feed(value)
+                        if filtered:
+                            yield {"content": filtered}, None, None
+                        if stop_filter.matched:
+                            backend.cancel_request(request_id, workspace_id)
+                            break
+                    else:
+                        yield {"commentary": value}, None, None
                 if kind == "final":
+                    if not stop_filter.matched:
+                        tail = stop_filter.flush()
+                        if tail:
+                            yield {"content": tail}, None, None
                     n = val.stats.get("generated_tokens", len(val.out_ids))
                     usage = {
                         "prompt_tokens": len(prompt_ids),
                         "prompt_tokens_details": details(val),
                         "completion_tokens": n,
+                        "completion_tokens_details": {"reasoning_tokens": 0},
                         "total_tokens": len(prompt_ids) + n,
                     }
-                    yield (
-                        {},
-                        _infer_finish_reason(
+                    finish_reason = (
+                        "stop"
+                        if stop_filter.matched
+                        else _infer_finish_reason(
                             val.out_ids, max_tokens, bool(calls), stop_ids
-                        ),
-                        usage,
+                        )
                     )
+                    yield {}, finish_reason, usage
 
         if not body.stream:
-            message = {"role": "assistant"}
-            parts = {"content": [], "commentary": []}
+            message: dict[str, Any] = {"role": "assistant", "refusal": None}
+            parts: dict[str, list[str]] = {"content": [], "commentary": []}
+            tool_calls_by_idx: dict[int, dict[str, Any]] = {}
             async for delta, finish, usage in chunks():
                 for key, values in parts.items():
                     if key in delta:
                         values.append(delta[key])
                 for call in delta.get("tool_calls", []):
-                    call.pop("index")
-                    message.setdefault("tool_calls", []).append(call)
+                    idx = call["index"]
+                    entry = tool_calls_by_idx.get(idx)
+                    if entry is None:
+                        entry = {
+                            "id": call.get("id", ""),
+                            "type": call.get("type", "function"),
+                            "function": {
+                                "name": call["function"].get("name", ""),
+                                "arguments": call["function"].get("arguments", ""),
+                            },
+                        }
+                        tool_calls_by_idx[idx] = entry
+                    else:
+                        entry["function"]["arguments"] += call["function"].get(
+                            "arguments", ""
+                        )
                 if finish:
+                    if tool_calls_by_idx:
+                        message["tool_calls"] = [
+                            tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx)
+                        ]
                     message["content"] = "".join(parts["content"]) or (
                         None if "tool_calls" in message else ""
                     )
                     if parts["commentary"]:
                         message["commentary"] = "".join(parts["commentary"])
-                    choice = {"index": 0, "message": message, "finish_reason": finish}
+                    choice = {
+                        "index": 0,
+                        "message": message,
+                        "logprobs": None,
+                        "finish_reason": finish,
+                    }
                     return JSONResponse(
-                        headers=headers,
+                        headers=resp_headers(),
                         content={
                             **base,
                             "object": "chat.completion",
@@ -2001,13 +2987,28 @@ def create_app(
             chunk = {**base, "object": "chat.completion.chunk"}
             try:
                 async for delta, finish, usage in chunks():
-                    choice = {"index": 0, "delta": delta, "finish_reason": finish}
-                    yield _sse_data({**chunk, "choices": [choice]})
-                    if usage and (body.stream_options or {}).get("include_usage"):
+                    choice = {
+                        "index": 0,
+                        "delta": delta,
+                        "logprobs": None,
+                        "finish_reason": finish,
+                    }
+                    ev_chunk: dict[str, Any] = {**chunk, "choices": [choice]}
+                    if include_usage:
+                        ev_chunk["usage"] = None
+                    yield _sse_data(ev_chunk)
+                    if usage and include_usage:
                         yield _sse_data({**chunk, "choices": [], "usage": usage})
             except BackendError as exc:
                 yield _sse_data(
-                    {"error": {"message": str(exc), "type": "server_error"}}
+                    {
+                        "error": {
+                            "message": str(exc),
+                            "type": "server_error",
+                            "param": None,
+                            "code": exc.code or "backend_error",
+                        }
+                    }
                 )
             yield _sse_data("[DONE]")
 
@@ -2015,7 +3016,7 @@ def create_app(
             _sse_gen(),
             media_type="text/event-stream",
             headers={
-                **headers,
+                **resp_headers(),
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
             },
@@ -2023,14 +3024,14 @@ def create_app(
 
     @app.post("/v1/responses")
     async def responses_endpoint(body: ResponsesRequest, request: Request) -> Response:
+        req_started = time.perf_counter()
         workspace_id = key_auth.authenticate(request.headers)
         request_id = _resolve_request_id(request)
         if getattr(body, "modalities", None) not in (None, ["text"]):
-            raise ValidationError("only text output is supported")
-        if body.tool_choice == "none":
-            body.tools = None
-        elif body.tool_choice not in (None, "auto"):
-            raise ValidationError("only auto and none tool_choice are supported")
+            raise ValidationError("only text output is supported", param="modalities")
+        effective_tools, tool_instruction, resolved_tool_choice = _resolve_tool_choice(
+            body.tools, body.tool_choice
+        )
 
         prior_messages: list[dict[str, Any]] | None = None
         prior_session_id: str | None = None
@@ -2045,7 +3046,9 @@ def create_app(
                     detail={
                         "error": {
                             "message": "previous_response_id not found",
-                            "type": "not_found",
+                            "type": "invalid_request_error",
+                            "param": "previous_response_id",
+                            "code": "not_found",
                         }
                     },
                 )
@@ -2060,25 +3063,56 @@ def create_app(
             instructions=body.instructions,
             prior_messages=prior_messages,
         )
-        response_format: dict[str, Any] | None = None
-        if isinstance(body.text, dict) and isinstance(body.text.get("format"), dict):
-            fmt = body.text["format"]
-            if fmt.get("type") == "json_schema" and isinstance(fmt.get("schema"), dict):
-                response_format = {
-                    "type": "json_schema",
-                    "json_schema": {"schema": fmt["schema"]},
+        stored_input_items: list[dict[str, Any]] = []
+        if isinstance(body.input, str):
+            stored_input_items.append(
+                {
+                    "id": new_safe_id("msg"),
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": body.input}],
                 }
+            )
+        else:
+            for raw_item in body.input:
+                if isinstance(raw_item, str):
+                    stored_input_items.append(
+                        {
+                            "id": new_safe_id("msg"),
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": raw_item}],
+                        }
+                    )
+                elif isinstance(raw_item, dict):
+                    item_copy = dict(raw_item)
+                    item_copy.setdefault("id", new_safe_id("item"))
+                    stored_input_items.append(item_copy)
 
-        reasoning_effort = body.reasoning_effort
-        if not reasoning_effort and isinstance(body.reasoning, dict):
+        raw_text_fmt = (
+            body.text.get("format") if isinstance(body.text, dict) else None
+        )
+        response_format = _normalize_response_format(raw_text_fmt)
+        resp_text_cfg = {
+            "format": raw_text_fmt
+            if isinstance(raw_text_fmt, dict)
+            else {"type": "text"}
+        }
+
+        reasoning_effort_raw = body.reasoning_effort
+        if not reasoning_effort_raw and isinstance(body.reasoning, dict):
             eff = body.reasoning.get("effort")
             if isinstance(eff, str):
-                reasoning_effort = eff
-        reasoning_effort = reasoning_effort or "xhigh"
+                reasoning_effort_raw = eff
+        reasoning_effort = _normalize_reasoning_effort(reasoning_effort_raw)
+
+        render_messages = list(messages)
+        if tool_instruction is not None:
+            render_messages.append({"role": "developer", "content": tool_instruction})
 
         rendered = template.render(
-            messages,
-            tools=body.tools,
+            render_messages,
+            tools=effective_tools,
             response_format=response_format,
             reasoning_effort=reasoning_effort,
             add_generation_prompt=True,
@@ -2086,7 +3120,7 @@ def create_app(
         started = time.perf_counter()
         prompt_ids = await asyncio.to_thread(_encode_prompt, rendered)
         backend.tokenizer_ms = (time.perf_counter() - started) * 1000
-        tool_schemas = extract_tool_schemas(body.tools)
+        tool_schemas = extract_tool_schemas(effective_tools)
 
         max_tokens = (
             body.max_output_tokens or body.max_tokens or backend.config.max_tokens
@@ -2098,40 +3132,63 @@ def create_app(
         resp_model = body.model or model_name
         response_id = new_safe_id("resp")
         created_at = int(time.time())
-        headers = {"X-Request-Id": request_id}
+        serialized_tools = _serialize_responses_tools(effective_tools)
+
+        def resp_headers() -> dict[str, str]:
+            ms = int(round((time.perf_counter() - req_started) * 1000))
+            return {"X-Request-Id": request_id, "openai-processing-ms": str(ms)}
 
         max_tokens = min(max_tokens, backend.config.capacity - len(prompt_ids))
 
         async def events():
             decoder = TokenStreamDecoder(tokenizer)
             parser = AtemStreamParser(tool_schemas)
-            output = []
-            history = []
-            answer = []
-            current = None
-            result = None
+            output: list[dict[str, Any]] = []
+            history: list[dict[str, Any]] = []
+            answer: list[str] = []
+            current: dict[str, Any] | None = None
+            result: GenerationResult | None = None
 
-            def response(status):
+            def response(status: str) -> dict[str, Any]:
                 stats = result.stats if result else {}
                 count = stats.get("generated_tokens", 0)
+                incomplete_details: dict[str, Any] | None = None
+                if status == "incomplete":
+                    incomplete_details = {"reason": "max_output_tokens"}
+                elif status == "cancelled":
+                    incomplete_details = {"reason": "cancelled"}
+                usage_obj: dict[str, Any] | None = None
+                if status not in ("in_progress", "queued"):
+                    usage_obj = {
+                        "input_tokens": len(prompt_ids),
+                        "input_tokens_details": details(result),
+                        "output_tokens": count,
+                        "output_tokens_details": {"reasoning_tokens": 0},
+                        "total_tokens": len(prompt_ids) + count,
+                    }
                 return {
                     "id": response_id,
                     "object": "response",
                     "created_at": created_at,
                     "status": status,
+                    "error": None,
+                    "incomplete_details": incomplete_details,
+                    "instructions": body.instructions,
+                    "max_output_tokens": max_tokens,
                     "model": resp_model,
-                    "previous_response_id": body.previous_response_id,
                     "output": output.copy(),
                     "output_text": "".join(answer),
-                    "incomplete_details": {"reason": "max_output_tokens"}
-                    if status == "incomplete"
-                    else None,
-                    "usage": {
-                        "input_tokens": len(prompt_ids),
-                        "input_tokens_details": details(result),
-                        "output_tokens": count,
-                        "total_tokens": len(prompt_ids) + count,
-                    },
+                    "parallel_tool_calls": bool(body.parallel_tool_calls),
+                    "previous_response_id": body.previous_response_id,
+                    "reasoning": {"effort": reasoning_effort, "summary": None},
+                    "temperature": temp,
+                    "text": resp_text_cfg,
+                    "tool_choice": resolved_tool_choice,
+                    "tools": serialized_tools,
+                    "top_p": top_p,
+                    "truncation": body.truncation or "disabled",
+                    "usage": usage_obj,
+                    "metadata": body.metadata or {},
                 }
 
             def close_message():
@@ -2147,7 +3204,12 @@ def create_app(
                     "output_index": idx,
                     "content_index": 0,
                 }
-                yield dict(type="response.output_text.done", text=text, **fields)
+                yield dict(
+                    type="response.output_text.done",
+                    text=text,
+                    logprobs=[],
+                    **fields,
+                )
                 yield dict(
                     type="response.content_part.done", part=item["content"][0], **fields
                 )
@@ -2258,62 +3320,78 @@ def create_app(
                         "output_index": idx,
                         "content_index": 0,
                         "delta": value,
+                        "logprobs": [],
                     }
 
-            yield {"type": "response.created", "response": response("in_progress")}
-            async for kind, val in backend.stream_generate(
-                ids=prompt_ids,
-                max_tokens=max_tokens,
-                temp=temp,
-                top_k=top_k,
-                top_p=top_p,
-                seed=seed,
-                request_id=request_id,
-                session_id=session_id,
-                workspace_id=workspace_id,
-                is_disconnected=request.is_disconnected,
-            ):
-                if kind == "token":
-                    for ev in consume(parser.feed(decoder.push(val))):
-                        yield ev
-                else:
-                    result = val
-            if result is None:
-                return
-            for ev in consume(parser.feed(decoder.flush()) + parser.finish()):
-                yield ev
-            for ev in close_message():
-                yield ev
-            status = "completed"
-            if result.cancelled:
-                status = "cancelled"
-            elif (
-                _infer_finish_reason(result.out_ids, max_tokens, False, stop_ids)
-                == "length"
-            ):
-                status = "incomplete"
-            obj = response(status)
-            if body.store and status == "completed":
-                store.put(
-                    StoredResponse(
-                        response_id,
-                        workspace_id,
-                        session_id,
-                        messages + history,
-                        obj,
-                        time.time(),
+            active_responses[response_id] = (
+                request_id,
+                workspace_id,
+                lambda: response("in_progress"),
+            )
+            try:
+                yield {"type": "response.created", "response": response("in_progress")}
+                yield {
+                    "type": "response.in_progress",
+                    "response": response("in_progress"),
+                }
+                async for kind, val in backend.stream_generate(
+                    ids=prompt_ids,
+                    max_tokens=max_tokens,
+                    temp=temp,
+                    top_k=top_k,
+                    top_p=top_p,
+                    seed=seed,
+                    request_id=request_id,
+                    session_id=session_id,
+                    workspace_id=workspace_id,
+                    is_disconnected=request.is_disconnected,
+                    endpoint="/v1/responses",
+                    model_name=resp_model,
+                ):
+                    if kind == "token":
+                        for ev in consume(parser.feed(decoder.push(val))):
+                            yield ev
+                    else:
+                        result = val
+                if result is None:
+                    return
+                for ev in consume(parser.feed(decoder.flush()) + parser.finish()):
+                    yield ev
+                for ev in close_message():
+                    yield ev
+                status = "completed"
+                if result.cancelled:
+                    status = "cancelled"
+                elif (
+                    _infer_finish_reason(result.out_ids, max_tokens, False, stop_ids)
+                    == "length"
+                ):
+                    status = "incomplete"
+                obj = response(status)
+                if body.store and status == "completed":
+                    store.put(
+                        StoredResponse(
+                            response_id,
+                            workspace_id,
+                            session_id,
+                            messages + history,
+                            obj,
+                            time.time(),
+                            input_items=stored_input_items,
+                        )
                     )
-                )
-            yield {
-                "type": "response."
-                + ("completed" if status == "completed" else "incomplete"),
-                "response": obj,
-            }
+                yield {
+                    "type": "response."
+                    + ("completed" if status == "completed" else "incomplete"),
+                    "response": obj,
+                }
+            finally:
+                active_responses.pop(response_id, None)
 
         if not body.stream:
             async for ev in events():
                 if ev["type"] in ("response.completed", "response.incomplete"):
-                    return JSONResponse(content=ev["response"], headers=headers)
+                    return JSONResponse(content=ev["response"], headers=resp_headers())
             raise BackendError("generation interrupted")
 
         async def _resp_sse():
@@ -2332,7 +3410,12 @@ def create_app(
                             "id": response_id,
                             "object": "response",
                             "status": "failed",
-                            "error": {"message": str(exc), "type": "server_error"},
+                            "error": {
+                                "message": str(exc),
+                                "type": "server_error",
+                                "param": None,
+                                "code": exc.code or "backend_error",
+                            },
                         },
                     },
                 )
@@ -2341,7 +3424,7 @@ def create_app(
             _resp_sse(),
             media_type="text/event-stream",
             headers={
-                **headers,
+                **resp_headers(),
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
             },
@@ -2421,6 +3504,12 @@ def make_arg_parser() -> argparse.ArgumentParser:
         choices=("adaptive", "16", "8", "4"),
         default="adaptive",
     )
+    parser.add_argument(
+        "--cors-origin",
+        action="append",
+        default=[],
+        help="Allowed CORS origin (repeatable; default: '*')",
+    )
     parser.add_argument("--cancel-timeout", type=float, default=10.0)
     parser.add_argument("--lazy-start", action="store_true")
     return parser
@@ -2489,6 +3578,7 @@ def main(argv: list[str] | None = None) -> None:
         response_store=ResponseStore(max_entries=args.max_responses),
         model_name=args.model_name,
         lazy_start=args.lazy_start,
+        cors_origins=args.cors_origin or None,
     )
     uvicorn.run(app, host=args.host, port=args.port)
 

@@ -21,6 +21,8 @@ Các hạng mục đã xong: hoàn thành **Target P0–P4 (55/55 ticket)** theo
 
 - **DFlash-2 W4A16 tùy chọn (`--assistant .local/glimmer-assistant.mi50 --draft-block adaptive`, `P10-01..07`)**: tích hợp vào `--serve` và `tools/server.py`, giữ target đơn làm mặc định cho request non-greedy/LoRA; khớp greedy **100%** qua biên ring SWA-2048. Đạt **`131,66–148,54 tok/s`** (**`2,99–3,37×`**) trên mã Python ngắn, **`159,46 tok/s`** (**`3,96×`**) tại ngữ cảnh thực `16K`; trong `--serve` kết hợp `--kv-cache-vram-mib 4096` đạt **`81,03 tok/s`** (`s=1`, `max_tokens=64`) và **`42,58–42,78 tok/s`** (`max_tokens=2`, short-tail guard) ([p10-06](docs/results/p10-06-verify-gemm16-fa2v-mi50.json), [p10-07](docs/results/p10-07-dflash-quickwins-mi50.json)).
 
+- **Gateway OpenAI-compatible cho coding agent (`tools/server.py`)**: `/v1/chat/completions`, `/v1/responses`, `/v1/models` kiểm chứng bằng `openai` SDK (error envelope chuẩn, `tool_choice`, `stop`, `json_object`/`json_schema`, `prompt_cache_key` tùy ý, `--allow-anonymous`, CORS). Kèm **dashboard giám sát trực tiếp** tại `http://127.0.0.1:8000/dashboard` (request, DFlash-2, KV cache L1/L2, telemetry MI50 và RAS ECC) — xem [SESSION_CACHE.md](docs/SESSION_CACHE.md).
+
 | Muốn làm gì? | Bắt đầu ở đâu? |
 |---|---|
 | Build, chạy test hoặc kiểm mẫu thật | [Hướng dẫn chạy](docs/BUILD.md) |

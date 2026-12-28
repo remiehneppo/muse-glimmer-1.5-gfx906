@@ -1,0 +1,2473 @@
+<!doctype html>
+<html lang="vi" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Muse MI50 · Giám sát suy luận</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg-canvas: #0f1113;
+      --bg-rail: #131518;
+      --bg-surface: #171a1e;
+      --bg-elevated: #1e2228;
+      --bg-inset: #111316;
+      --border-hairline: #272c33;
+      --border-strong: #38404a;
+      --text-ink: #eef1f4;
+      --text-secondary: #b6bec8;
+      --text-muted: #8f98a4;
+      --accent: #4aa8d8;
+      --accent-hover: #5cb5e2;
+      --accent-ink: #0b141a;
+      --accent-soft: color-mix(in srgb, #4aa8d8 14%, transparent);
+      --signal-ok: #3cbf8c;
+      --signal-ok-soft: color-mix(in srgb, #3cbf8c 14%, transparent);
+      --signal-warn: #e0a64b;
+      --signal-warn-soft: color-mix(in srgb, #e0a64b 15%, transparent);
+      --signal-danger: #e56b6f;
+      --signal-danger-soft: color-mix(in srgb, #e56b6f 15%, transparent);
+      --chart-1: #4aa8d8;
+      --chart-2: #3cbf8c;
+      --chart-3: #e0a64b;
+      --chart-4: #8d9de0;
+      --chart-5: #e56b6f;
+      --chart-grid: #22272e;
+      --font-sans: "Inter", "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --font-mono: "JetBrains Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --radius-sm: 4px;
+      --radius-md: 6px;
+      --rail-width: 228px;
+      --topbar-height: 52px;
+      --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    [data-theme="light"] {
+      color-scheme: light;
+      --bg-canvas: #f2f1ed;
+      --bg-rail: #eae8e1;
+      --bg-surface: #faf9f6;
+      --bg-elevated: #ffffff;
+      --bg-inset: #e6e3dc;
+      --border-hairline: #d4d0c6;
+      --border-strong: #b6b1a5;
+      --text-ink: #1b1d20;
+      --text-secondary: #43484f;
+      --text-muted: #5d636c;
+      --accent: #1d6f9a;
+      --accent-hover: #185e83;
+      --accent-ink: #ffffff;
+      --accent-soft: color-mix(in srgb, #1d6f9a 11%, transparent);
+      --signal-ok: #1b7d59;
+      --signal-ok-soft: color-mix(in srgb, #1b7d59 12%, transparent);
+      --signal-warn: #95600a;
+      --signal-warn-soft: color-mix(in srgb, #95600a 12%, transparent);
+      --signal-danger: #b8373e;
+      --signal-danger-soft: color-mix(in srgb, #b8373e 12%, transparent);
+      --chart-1: #1d6f9a;
+      --chart-2: #1b7d59;
+      --chart-3: #b07310;
+      --chart-4: #4c5ea8;
+      --chart-5: #b8373e;
+      --chart-grid: #e0ddd5;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg-canvas);
+      color: var(--text-ink);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+      scrollbar-gutter: stable;
+    }
+
+    ::selection {
+      background: var(--accent-soft);
+      color: var(--text-ink);
+    }
+
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: var(--bg-canvas); }
+    ::-webkit-scrollbar-thumb {
+      background: var(--border-strong);
+      border-radius: 4px;
+    }
+    ::-webkit-scrollbar-thumb:hover { background: var(--text-muted); }
+
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .num, .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .tabular { font-variant-numeric: tabular-nums; }
+
+    button, input, select, textarea {
+      font: inherit;
+      color: inherit;
+    }
+
+    button {
+      cursor: pointer;
+      background: none;
+      border: none;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip: rect(0 0 0 0);
+      white-space: nowrap;
+    }
+
+    /* App Shell (Strata rail + sticky telemetry bar) */
+    .shell {
+      display: grid;
+      grid-template-columns: var(--rail-width) minmax(0, 1fr);
+      min-height: 100vh;
+    }
+
+    .rail {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      background: var(--bg-rail);
+      border-right: 1px solid var(--border-hairline);
+      display: flex;
+      flex-direction: column;
+      padding: 14px 10px;
+      z-index: 30;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 10px 14px;
+      border-bottom: 1px solid var(--border-hairline);
+      margin-bottom: 12px;
+    }
+
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      color: var(--accent);
+    }
+
+    .brand-name {
+      font-weight: 600;
+      font-size: 13.5px;
+      letter-spacing: -0.01em;
+      color: var(--text-ink);
+      line-height: 1.2;
+    }
+
+    .brand-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+      line-height: 1.25;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 150px;
+    }
+
+    .nav-list {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      flex: 1;
+    }
+
+    .nav-btn {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      text-align: left;
+      transition: background 160ms var(--ease-out), color 160ms var(--ease-out);
+      min-height: 36px;
+    }
+
+    .nav-btn:hover {
+      background: var(--bg-elevated);
+      color: var(--text-ink);
+    }
+
+    .nav-btn[aria-current="page"] {
+      background: var(--accent-soft);
+      color: var(--text-ink);
+    }
+
+    .nav-btn[aria-current="page"] svg { color: var(--accent); }
+
+    .nav-badge {
+      margin-left: auto;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+    }
+
+    .rail-foot {
+      border-top: 1px solid var(--border-hairline);
+      padding: 12px 10px 2px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .rail-kv {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .rail-kv strong {
+      color: var(--text-secondary);
+      font-weight: 500;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .main-col {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    /* Sticky Top Telemetry Bar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      height: var(--topbar-height);
+      background: var(--bg-rail);
+      border-bottom: 1px solid var(--border-hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 20px;
+      z-index: 20;
+    }
+
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .mobile-menu-btn {
+      display: none;
+      width: 36px;
+      height: 36px;
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-sm);
+      background: var(--bg-surface);
+      align-items: center;
+      justify-content: center;
+      color: var(--text-ink);
+    }
+
+    .page-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      white-space: nowrap;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-surface);
+      font-size: 11.5px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    .status-pill.ok { border-color: color-mix(in srgb, var(--signal-ok) 45%, transparent); background: var(--signal-ok-soft); color: var(--signal-ok); }
+    .status-pill.busy { border-color: color-mix(in srgb, var(--accent) 50%, transparent); background: var(--accent-soft); color: var(--accent); }
+    .status-pill.warn { border-color: color-mix(in srgb, var(--signal-warn) 50%, transparent); background: var(--signal-warn-soft); color: var(--signal-warn); }
+    .status-pill.danger { border-color: color-mix(in srgb, var(--signal-danger) 50%, transparent); background: var(--signal-danger-soft); color: var(--signal-danger); }
+
+    .pulse-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      .status-pill.busy .pulse-dot {
+        animation: pulse-op 1.4s ease-in-out infinite;
+      }
+      @keyframes pulse-op {
+        0%, 100% { opacity: 1; scale: 1; }
+        50% { opacity: 0.35; scale: 0.85; }
+      }
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .chip-strip {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .tel-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 8px;
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-sm);
+      background: var(--bg-surface);
+      font-size: 11.5px;
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+
+    .tel-chip strong {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--text-ink);
+      font-weight: 500;
+    }
+
+    .ctrl-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 10px;
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-sm);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 500;
+      transition: background 150ms var(--ease-out), border-color 150ms var(--ease-out), color 150ms var(--ease-out);
+      white-space: nowrap;
+    }
+
+    .ctrl-btn:hover {
+      background: var(--bg-elevated);
+      border-color: var(--border-strong);
+      color: var(--text-ink);
+    }
+
+    .ctrl-btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-ink);
+    }
+
+    .ctrl-btn.primary:hover {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+      color: var(--accent-ink);
+    }
+
+    .ctrl-btn.danger {
+      border-color: color-mix(in srgb, var(--signal-danger) 50%, transparent);
+      color: var(--signal-danger);
+      background: var(--signal-danger-soft);
+    }
+
+    .ctrl-btn.danger:hover {
+      background: color-mix(in srgb, var(--signal-danger) 24%, transparent);
+    }
+
+    .ctrl-btn.icon-only {
+      width: 32px;
+      padding: 0;
+      justify-content: center;
+    }
+
+    /* Main Content Strata */
+    .content {
+      padding: 20px 24px 36px;
+      max-width: 1480px;
+      width: 100%;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .alert-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      border-radius: var(--radius-md);
+      border: 1px solid color-mix(in srgb, var(--signal-danger) 48%, transparent);
+      background: var(--signal-danger-soft);
+      color: var(--text-ink);
+      font-size: 13px;
+    }
+
+    .alert-banner .msg {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--signal-danger);
+    }
+
+    .view[hidden] { display: none !important; }
+    .view {
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    /* Live Active Inference Band */
+    .active-band {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-md);
+      padding: 12px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .active-band.is-busy {
+      border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+      background: color-mix(in srgb, var(--accent) 6%, var(--bg-surface));
+    }
+
+    .active-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .active-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-ink);
+    }
+
+    .active-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-top: 2px;
+    }
+
+    .active-stats {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      flex-wrap: wrap;
+    }
+
+    .active-metric {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+    }
+
+    .active-metric span {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .active-metric strong {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 13.5px;
+      color: var(--text-ink);
+    }
+
+    /* Stratified KPI Hairline Grid (no nested cards) */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      background: var(--bg-surface);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+    }
+
+    .kpi-cell {
+      padding: 14px 16px;
+      border-right: 1px solid var(--border-hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    .kpi-cell:last-child { border-right: none; }
+
+    .kpi-label {
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .kpi-value {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 21px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--text-ink);
+      line-height: 1.2;
+    }
+
+    .kpi-value small {
+      font-size: 12px;
+      font-weight: 400;
+      color: var(--text-muted);
+      margin-left: 3px;
+    }
+
+    .kpi-meta {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Two-column Strata Panels */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .panel {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-md);
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border-hairline);
+      flex-wrap: wrap;
+    }
+
+    .panel-title {
+      margin: 0;
+      font-size: 13.5px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--text-ink);
+    }
+
+    .panel-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-left: 6px;
+      font-weight: 400;
+    }
+
+    .panel-body {
+      padding: 14px 16px;
+      min-width: 0;
+    }
+
+    .panel-body.flush { padding: 0; }
+
+    /* Segmented toggle */
+    .seg {
+      display: inline-flex;
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-sm);
+      background: var(--bg-inset);
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .seg button {
+      padding: 3px 9px;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--text-muted);
+      border-radius: 3px;
+      transition: background 140ms var(--ease-out), color 140ms var(--ease-out);
+    }
+
+    .seg button[aria-pressed="true"] {
+      background: var(--bg-elevated);
+      color: var(--text-ink);
+    }
+
+    /* SVG Charts */
+    .chart-wrap {
+      position: relative;
+      width: 100%;
+      height: 210px;
+    }
+
+    .chart-svg {
+      width: 100%;
+      height: 100%;
+      display: block;
+      overflow: visible;
+    }
+
+    .chart-legend {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      margin-top: 8px;
+      flex-wrap: wrap;
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .legend-swatch {
+      width: 10px;
+      height: 2px;
+      border-radius: 1px;
+      display: inline-block;
+    }
+
+    .chart-tip {
+      position: absolute;
+      top: 8px;
+      pointer-events: none;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      padding: 6px 9px;
+      font-size: 11.5px;
+      color: var(--text-ink);
+      white-space: nowrap;
+      z-index: 5;
+      display: none;
+    }
+
+    /* Bars & Meters */
+    .bar-track {
+      height: 10px;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-sm);
+      overflow: hidden;
+      display: flex;
+    }
+
+    .bar-track.lg { height: 18px; }
+
+    .bar-seg {
+      height: 100%;
+      transition: width 220ms var(--ease-out);
+    }
+
+    .stat-list {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px 16px;
+    }
+
+    .stat-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 7px;
+      border-bottom: 1px solid var(--border-hairline);
+      font-size: 12.5px;
+    }
+
+    .stat-row span { color: var(--text-muted); }
+    .stat-row strong {
+      color: var(--text-ink);
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-weight: 500;
+    }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      width: 100%;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+
+    th {
+      text-align: left;
+      padding: 9px 12px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted);
+      border-bottom: 1px solid var(--border-hairline);
+      background: var(--bg-inset);
+      white-space: nowrap;
+    }
+
+    td {
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--border-hairline);
+      color: var(--text-secondary);
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+
+    th.num-col, td.num-col { text-align: right; }
+
+    tbody tr:last-child td { border-bottom: none; }
+
+    tbody tr.clickable {
+      cursor: pointer;
+      transition: background 120ms var(--ease-out);
+    }
+
+    tbody tr.clickable:hover { background: var(--bg-elevated); }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-hairline);
+      font-size: 11px;
+      font-weight: 500;
+      background: var(--bg-inset);
+      color: var(--text-secondary);
+    }
+
+    .badge.ok { color: var(--signal-ok); border-color: color-mix(in srgb, var(--signal-ok) 40%, transparent); background: var(--signal-ok-soft); }
+    .badge.warn { color: var(--signal-warn); border-color: color-mix(in srgb, var(--signal-warn) 40%, transparent); background: var(--signal-warn-soft); }
+    .badge.danger { color: var(--signal-danger); border-color: color-mix(in srgb, var(--signal-danger) 40%, transparent); background: var(--signal-danger-soft); }
+    .badge.info { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); background: var(--accent-soft); }
+
+    /* Filters bar */
+    .filter-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .input {
+      height: 32px;
+      padding: 0 10px;
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-sm);
+      background: var(--bg-inset);
+      color: var(--text-ink);
+      font-size: 12.5px;
+      min-width: 220px;
+    }
+
+    .input::placeholder { color: var(--text-muted); }
+
+    .select {
+      height: 32px;
+      padding: 0 8px;
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-sm);
+      background: var(--bg-inset);
+      color: var(--text-ink);
+      font-size: 12.5px;
+    }
+
+    /* Empty & Skeleton States */
+    .empty-state {
+      padding: 28px 18px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 8px;
+      color: var(--text-muted);
+    }
+
+    .empty-state h3 {
+      margin: 4px 0 0;
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--text-ink);
+    }
+
+    .empty-state p {
+      margin: 0;
+      font-size: 12.5px;
+      max-width: 52ch;
+    }
+
+    .code-box {
+      margin-top: 8px;
+      width: 100%;
+      max-width: 680px;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+      text-align: left;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      overflow-x: auto;
+      white-space: pre;
+    }
+
+    .skeleton {
+      background: var(--bg-inset);
+      border-radius: var(--radius-sm);
+      height: 16px;
+      width: 100%;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      .skeleton {
+        background: linear-gradient(90deg, var(--bg-inset) 25%, var(--bg-elevated) 50%, var(--bg-inset) 75%);
+        background-size: 200% 100%;
+        animation: shimmer 1.4s ease-in-out infinite;
+      }
+      @keyframes shimmer {
+        0% { background-position: 200% 0; }
+        100% { background-position: -200% 0; }
+      }
+    }
+
+    /* Native Dialogs (Inspector & Quick Test) */
+    dialog {
+      background: var(--bg-surface);
+      color: var(--text-ink);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-md);
+      padding: 0;
+      max-width: 520px;
+      width: calc(100vw - 24px);
+    }
+
+    dialog::backdrop {
+      background: rgba(0, 0, 0, 0.56);
+    }
+
+    dialog.drawer {
+      margin: 0 0 0 auto;
+      height: 100vh;
+      max-height: 100vh;
+      max-width: 440px;
+      width: calc(100vw - 24px);
+      border-radius: 0;
+      border-right: none;
+      border-top: none;
+      border-bottom: none;
+    }
+
+    .dialog-head {
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--border-hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .dialog-head h2 {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+    }
+
+    .dialog-body {
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      overflow-y: auto;
+      max-height: calc(100vh - 60px);
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .field label {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-secondary);
+    }
+
+    .field textarea {
+      padding: 8px 10px;
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-sm);
+      background: var(--bg-inset);
+      color: var(--text-ink);
+      font-size: 12.5px;
+      resize: vertical;
+      min-height: 70px;
+    }
+
+    .ping-result {
+      padding: 10px 12px;
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-sm);
+      background: var(--bg-inset);
+      font-size: 12px;
+      color: var(--text-secondary);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .gauge-card {
+      padding: 12px 14px;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .gauge-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .gauge-head strong {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--text-ink);
+    }
+
+    .dpm-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 4px;
+    }
+
+    .dpm-pill {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 10.5px;
+      padding: 2px 5px;
+      border-radius: 3px;
+      border: 1px solid var(--border-hairline);
+      color: var(--text-muted);
+      background: var(--bg-surface);
+    }
+
+    .dpm-pill.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .mobile-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.5);
+      z-index: 25;
+    }
+
+    /* Responsive Breakpoints */
+    @media (max-width: 1280px) {
+      .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .kpi-cell:nth-child(3) { border-right: none; }
+      .kpi-cell:nth-child(-n+3) { border-bottom: 1px solid var(--border-hairline); }
+      .chip-strip .tel-chip.hide-md { display: none; }
+    }
+
+    @media (max-width: 960px) {
+      .grid-2, .grid-3 { grid-template-columns: 1fr; }
+      .stat-list { grid-template-columns: 1fr; }
+      .chip-strip { display: none; }
+    }
+
+    @media (max-width: 820px) {
+      .shell { grid-template-columns: 1fr; }
+      .rail {
+        position: fixed;
+        left: 0;
+        top: 0;
+        transform: translateX(-100%);
+        transition: transform 200ms var(--ease-out);
+      }
+      .rail.open { transform: translateX(0); }
+      .mobile-backdrop.open { display: block; }
+      .mobile-menu-btn { display: inline-flex; }
+      .topbar { padding: 0 12px; }
+      .content { padding: 14px 12px 28px; }
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .kpi-cell { border-right: 1px solid var(--border-hairline); border-bottom: 1px solid var(--border-hairline); }
+      .kpi-cell:nth-child(2n) { border-right: none; }
+      .kpi-cell:nth-last-child(-n+2) { border-bottom: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div id="mobileBackdrop" class="mobile-backdrop" aria-hidden="true"></div>
+    <aside id="sidebar" class="rail" aria-label="Điều hướng chính">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round">
+            <path d="M2 5.5 8 2l6 3.5L8 9 2 5.5Z"/>
+            <path d="M2 8.5 8 12l6-3.5"/>
+            <path d="M2 11.5 8 15l6-3.5"/>
+          </svg>
+        </div>
+        <div style="min-width:0">
+          <div class="brand-name">Muse MI50</div>
+          <div id="railModel" class="brand-sub">đang tải model...</div>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button type="button" class="nav-btn" data-view="overview" aria-current="page">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <rect x="2" y="2" width="5" height="5" rx="1"/>
+            <rect x="9" y="2" width="5" height="5" rx="1"/>
+            <rect x="2" y="9" width="5" height="5" rx="1"/>
+            <rect x="9" y="9" width="5" height="5" rx="1"/>
+          </svg>
+          <span>Tổng quan</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="inference">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M1.5 8h3l2-5 3 10 2-5h3"/>
+          </svg>
+          <span>Luồng Inference</span>
+          <span id="navReqBadge" class="nav-badge">0</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="cache">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round">
+            <ellipse cx="8" cy="3.5" rx="5.5" ry="2"/>
+            <path d="M2.5 3.5v4.5c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2V3.5"/>
+            <path d="M2.5 8v4.5c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2V8"/>
+          </svg>
+          <span>KV Cache &amp; VRAM</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="hardware">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <rect x="4" y="4" width="8" height="8" rx="1"/>
+            <path d="M6 1.5V4M10 1.5V4M6 12v2.5M10 12v2.5M1.5 6H4M1.5 10H4M12 6h2.5M12 10h2.5"/>
+          </svg>
+          <span>Phần cứng MI50</span>
+        </button>
+      </nav>
+
+      <div class="rail-foot">
+        <div class="rail-kv"><span>Context</span><strong id="railCap">—</strong></div>
+        <div class="rail-kv"><span>KV Mode</span><strong id="railKvMode">—</strong></div>
+        <div class="rail-kv"><span>DFlash-2</span><strong id="railDflash">—</strong></div>
+        <div class="rail-kv"><span>Uptime</span><strong id="railUptime">—</strong></div>
+      </div>
+    </aside>
+
+    <div class="main-col">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" id="mobileMenuBtn" class="mobile-menu-btn" aria-label="Mở menu điều hướng">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+              <path d="M2.5 4h11M2.5 8h11M2.5 12h11"/>
+            </svg>
+          </button>
+          <h1 id="pageTitle" class="page-title">Tổng quan</h1>
+          <span id="statusPill" class="status-pill warn">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <span id="statusText">Đang kết nối</span>
+          </span>
+        </div>
+
+        <div class="topbar-right">
+          <div class="chip-strip" aria-label="Thông số nhanh">
+            <span class="tel-chip">Decode <strong id="chipTokS">—</strong></span>
+            <span class="tel-chip hide-md">VRAM <strong id="chipVram">—</strong></span>
+            <span class="tel-chip hide-md">Power <strong id="chipPower">—</strong></span>
+            <span class="tel-chip">Junction <strong id="chipTemp">—</strong></span>
+          </div>
+          <button type="button" id="streamToggle" class="ctrl-btn" aria-pressed="true" title="Bật/tắt cập nhật SSE trực tiếp">
+            <span id="streamLabel">Trực tiếp</span>
+          </button>
+          <button type="button" id="themeToggle" class="ctrl-btn icon-only" aria-label="Chuyển giao diện Sáng / Tối" title="Đổi theme Basalt / Limestone">
+            <svg id="themeIcon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+              <circle cx="8" cy="8" r="3.2"/>
+              <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1"/>
+            </svg>
+          </button>
+          <button type="button" id="openPingBtn" class="ctrl-btn primary">Kiểm tra nhanh</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <div id="errorBanner" class="alert-banner" role="alert" hidden>
+          <div class="msg">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round">
+              <path d="M8 2 14.5 13.5h-13L8 2Z"/>
+              <path d="M8 6.5v3.2M8 11.4v.2"/>
+            </svg>
+            <span id="errorText">Mất kết nối luồng telemetry tới gateway.</span>
+          </div>
+          <button type="button" id="retryBtn" class="ctrl-btn">Kết nối lại</button>
+        </div>
+
+        <!-- Boot skeleton -->
+        <section id="loadingState" class="view" aria-busy="true" aria-label="Đang tải dữ liệu giám sát">
+          <div class="kpi-grid">
+            <div class="kpi-cell"><div class="skeleton" style="width:60%;height:12px"></div><div class="skeleton" style="height:26px;margin-top:6px"></div></div>
+            <div class="kpi-cell"><div class="skeleton" style="width:60%;height:12px"></div><div class="skeleton" style="height:26px;margin-top:6px"></div></div>
+            <div class="kpi-cell"><div class="skeleton" style="width:60%;height:12px"></div><div class="skeleton" style="height:26px;margin-top:6px"></div></div>
+            <div class="kpi-cell"><div class="skeleton" style="width:60%;height:12px"></div><div class="skeleton" style="height:26px;margin-top:6px"></div></div>
+            <div class="kpi-cell"><div class="skeleton" style="width:60%;height:12px"></div><div class="skeleton" style="height:26px;margin-top:6px"></div></div>
+            <div class="kpi-cell"><div class="skeleton" style="width:60%;height:12px"></div><div class="skeleton" style="height:26px;margin-top:6px"></div></div>
+          </div>
+          <div class="grid-2">
+            <div class="panel"><div class="panel-body"><div class="skeleton" style="height:210px"></div></div></div>
+            <div class="panel"><div class="panel-body"><div class="skeleton" style="height:210px"></div></div></div>
+          </div>
+        </section>
+
+        <!-- VIEW 1: OVERVIEW -->
+        <section id="view-overview" class="view" hidden>
+          <div id="activeBand" class="active-band">
+            <div class="active-left">
+              <span id="activeBadge" class="badge ok">Nhàn rỗi</span>
+              <div style="min-width:0">
+                <div id="activeTitle" class="active-title">Gateway sẵn sàng phục vụ coding agent</div>
+                <div id="activeSub" class="active-sub">Không có request nào đang chạy trên GPU</div>
+              </div>
+            </div>
+            <div class="active-stats">
+              <div class="active-metric"><span>Hàng đợi</span><strong id="actQueue">0</strong></div>
+              <div class="active-metric"><span>Tokens đã sinh</span><strong id="actGen">—</strong></div>
+              <div class="active-metric"><span>Tốc độ trực tiếp</span><strong id="actTokS">—</strong></div>
+              <div class="active-metric"><span>Đã chạy</span><strong id="actElapsed">—</strong></div>
+              <button type="button" id="cancelActiveBtn" class="ctrl-btn danger" hidden>Hủy request</button>
+            </div>
+          </div>
+
+          <div class="kpi-grid" aria-label="Chỉ số hiệu năng chính">
+            <div class="kpi-cell">
+              <span class="kpi-label">Decode tốc độ</span>
+              <div id="kpiDecode" class="kpi-value">—<small>tok/s</small></div>
+              <span id="kpiDecodeMeta" class="kpi-meta">p50 — · p95 —</span>
+            </div>
+            <div class="kpi-cell">
+              <span class="kpi-label">Prefill / TTFT</span>
+              <div id="kpiTtft" class="kpi-value">—<small>ms</small></div>
+              <span id="kpiPrefillMeta" class="kpi-meta">Prefill — tok/s</span>
+            </div>
+            <div class="kpi-cell">
+              <span class="kpi-label">KV Cache Hit Ratio</span>
+              <div id="kpiHit" class="kpi-value">—<small>%</small></div>
+              <span id="kpiHitMeta" class="kpi-meta">0 / 0 tokens</span>
+            </div>
+            <div class="kpi-cell">
+              <span class="kpi-label">DFlash-2 Speculative</span>
+              <div id="kpiDflash" class="kpi-value">—<small>%</small></div>
+              <span id="kpiDflashMeta" class="kpi-meta">Tắt / chưa chạy</span>
+            </div>
+            <div class="kpi-cell">
+              <span class="kpi-label">HBM2 VRAM</span>
+              <div id="kpiVram" class="kpi-value">—<small>GiB</small></div>
+              <span id="kpiVramMeta" class="kpi-meta">Trên tổng 32 GiB</span>
+            </div>
+            <div class="kpi-cell">
+              <span class="kpi-label">MI50 Điện &amp; Nhiệt</span>
+              <div id="kpiPower" class="kpi-value">—<small>W</small></div>
+              <span id="kpiPowerMeta" class="kpi-meta">Cap 178 W · — °C</span>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <article class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">Thông lượng Inference<span class="panel-sub">theo thời gian</span></h2>
+                </div>
+                <div class="seg" role="group" aria-label="Chế độ biểu đồ thông lượng">
+                  <button type="button" data-chart-mode="throughput" aria-pressed="true">tok/s</button>
+                  <button type="button" data-chart-mode="ttft" aria-pressed="false">TTFT ms</button>
+                </div>
+              </div>
+              <div class="panel-body">
+                <div class="chart-wrap">
+                  <svg id="chartThroughput" class="chart-svg" aria-label="Biểu đồ thông lượng suy luận"></svg>
+                  <div id="tipThroughput" class="chart-tip"></div>
+                </div>
+                <div id="legendThroughput" class="chart-legend"></div>
+              </div>
+            </article>
+
+            <article class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">MI50 Power &amp; Nhiệt<span class="panel-sub">giới hạn VBIOS 178 W</span></h2>
+                </div>
+                <div class="seg" role="group" aria-label="Chế độ biểu đồ GPU">
+                  <button type="button" data-gpu-mode="power" aria-pressed="true">Power / °C</button>
+                  <button type="button" data-gpu-mode="busy" aria-pressed="false">Busy %</button>
+                </div>
+              </div>
+              <div class="panel-body">
+                <div class="chart-wrap">
+                  <svg id="chartGpu" class="chart-svg" aria-label="Biểu đồ điện năng và nhiệt độ MI50"></svg>
+                  <div id="tipGpu" class="chart-tip"></div>
+                </div>
+                <div id="legendGpu" class="chart-legend"></div>
+              </div>
+            </article>
+          </div>
+
+          <div class="grid-2">
+            <article class="panel">
+              <div class="panel-head">
+                <h2 class="panel-title">Phân tầng KV Cache<span class="panel-sub">L1 HBM2 → L2 Host RAM</span></h2>
+                <button type="button" class="ctrl-btn" data-jump="cache">Chi tiết</button>
+              </div>
+              <div class="panel-body" style="display:flex;flex-direction:column;gap:14px">
+                <div>
+                  <div class="gauge-head"><span>HBM2 tổng thể (Peak + L1 Pool)</span><strong id="ovVramLabel">—</strong></div>
+                  <div class="bar-track lg" style="margin-top:6px">
+                    <div id="ovBarModel" class="bar-seg" style="background:var(--chart-4);width:0%"></div>
+                    <div id="ovBarL1" class="bar-seg" style="background:var(--chart-1);width:0%"></div>
+                  </div>
+                </div>
+                <div class="stat-list">
+                  <div class="stat-row"><span>L1 VRAM dùng</span><strong id="ovL1Used">—</strong></div>
+                  <div class="stat-row"><span>L2 RAM dùng</span><strong id="ovL2Used">—</strong></div>
+                  <div class="stat-row"><span>L1 / L2 hits</span><strong id="ovHits">—</strong></div>
+                  <div class="stat-row"><span>Save / Restore</span><strong id="ovSaveRestore">—</strong></div>
+                  <div class="stat-row"><span>Demotions / Evictions</span><strong id="ovDemote">—</strong></div>
+                  <div class="stat-row"><span>Responses trong RAM</span><strong id="ovRespStore">—</strong></div>
+                </div>
+              </div>
+            </article>
+
+            <article class="panel">
+              <div class="panel-head">
+                <h2 class="panel-title">Request gần nhất<span class="panel-sub">không lưu nội dung prompt</span></h2>
+                <button type="button" class="ctrl-btn" data-jump="inference">Xem tất cả</button>
+              </div>
+              <div id="ovReqContainer" class="panel-body flush"></div>
+            </article>
+          </div>
+        </section>
+
+        <!-- VIEW 2: INFERENCE & DFLASH -->
+        <section id="view-inference" class="view" hidden>
+          <div class="grid-2">
+            <article class="panel">
+              <div class="panel-head">
+                <h2 class="panel-title">Phân rã độ trễ request gần nhất</h2>
+                <span id="latTotal" class="badge">—</span>
+              </div>
+              <div class="panel-body" style="display:flex;flex-direction:column;gap:14px">
+                <div class="bar-track lg" id="latBar" aria-label="Thanh phân rã độ trễ"></div>
+                <div class="stat-list">
+                  <div class="stat-row"><span>Tokenizer</span><strong id="latTok">—</strong></div>
+                  <div class="stat-row"><span>Queue wait</span><strong id="latQueue">—</strong></div>
+                  <div class="stat-row"><span>Cache Save</span><strong id="latSave">—</strong></div>
+                  <div class="stat-row"><span>Cache Restore</span><strong id="latRestore">—</strong></div>
+                  <div class="stat-row"><span>Suffix (Prefill + Sample 1)</span><strong id="latSuffix">—</strong></div>
+                  <div class="stat-row"><span>Decode p50 / p95</span><strong id="latDec">—</strong></div>
+                </div>
+              </div>
+            </article>
+
+            <article class="panel">
+              <div class="panel-head">
+                <h2 class="panel-title">DFlash-2 Speculative Drafter</h2>
+                <span id="dfStatusBadge" class="badge">Chưa kích hoạt</span>
+              </div>
+              <div class="panel-body" style="display:flex;flex-direction:column;gap:12px">
+                <div class="stat-list">
+                  <div class="stat-row"><span>Chính sách block</span><strong id="dfPolicy">—</strong></div>
+                  <div class="stat-row"><span>Tỷ lệ chấp nhận</span><strong id="dfAccept">—</strong></div>
+                  <div class="stat-row"><span>Tokens / chu kỳ</span><strong id="dfMtc">—</strong></div>
+                  <div class="stat-row"><span>Số chu kỳ</span><strong id="dfCycles">—</strong></div>
+                  <div class="stat-row"><span>Chuyển block (adaptive)</span><strong id="dfTrans">—</strong></div>
+                  <div class="stat-row"><span>Bước bypass</span><strong id="dfBypass">—</strong></div>
+                </div>
+              </div>
+            </article>
+          </div>
+
+          <article class="panel">
+            <div class="panel-head">
+              <h2 class="panel-title">Nhật ký request suy luận</h2>
+              <div class="filter-bar">
+                <label class="sr-only" for="reqSearch">Tìm theo request ID hoặc session</label>
+                <input id="reqSearch" class="input" type="search" placeholder="Tìm ID, session, workspace..." />
+                <label class="sr-only" for="reqStatusFilter">Lọc trạng thái</label>
+                <select id="reqStatusFilter" class="select">
+                  <option value="">Tất cả trạng thái</option>
+                  <option value="completed">Hoàn tất</option>
+                  <option value="cancelled">Đã hủy</option>
+                  <option value="error">Lỗi</option>
+                </select>
+                <label class="sr-only" for="reqEndpointFilter">Lọc endpoint</label>
+                <select id="reqEndpointFilter" class="select">
+                  <option value="">Tất cả endpoint</option>
+                  <option value="/v1/chat/completions">/v1/chat/completions</option>
+                  <option value="/v1/responses">/v1/responses</option>
+                </select>
+              </div>
+            </div>
+            <div id="infReqContainer" class="panel-body flush"></div>
+          </article>
+        </section>
+
+        <!-- VIEW 3: KV CACHE & VRAM -->
+        <section id="view-cache" class="view" hidden>
+          <article class="panel">
+            <div class="panel-head">
+              <h2 class="panel-title">Bản đồ phân bổ HBM2 (AMD Instinct MI50)</h2>
+              <span id="memHeadBadge" class="badge">—</span>
+            </div>
+            <div class="panel-body" style="display:flex;flex-direction:column;gap:14px">
+              <div class="bar-track lg" style="height:26px">
+                <div id="memBarBase" class="bar-seg" style="background:var(--chart-4);width:0%"></div>
+                <div id="memBarL1" class="bar-seg" style="background:var(--chart-1);width:0%"></div>
+                <div id="memBarPoolFree" class="bar-seg" style="background:var(--accent-soft);width:0%"></div>
+              </div>
+              <div class="chart-legend" style="margin-top:0">
+                <span class="legend-item"><span class="legend-swatch" style="background:var(--chart-4);height:8px"></span>Model + Workspace (<strong id="memBaseLbl" class="num">—</strong>)</span>
+                <span class="legend-item"><span class="legend-swatch" style="background:var(--chart-1);height:8px"></span>L1 KV đang dùng (<strong id="memL1Lbl" class="num">—</strong>)</span>
+                <span class="legend-item"><span class="legend-swatch" style="background:var(--accent-soft);border:1px solid var(--accent);height:8px"></span>L1 Pool còn trống (<strong id="memL1FreeLbl" class="num">—</strong>)</span>
+                <span class="legend-item"><span class="legend-swatch" style="background:var(--bg-inset);border:1px solid var(--border-strong);height:8px"></span>Chưa cấp phát (<strong id="memFreeLbl" class="num">—</strong>)</span>
+              </div>
+            </div>
+          </article>
+
+          <div class="grid-2">
+            <article class="panel">
+              <div class="panel-head">
+                <h2 class="panel-title">Tầng L1 · HBM2 VRAM Pool</h2>
+                <span id="l1CapBadge" class="badge info">—</span>
+              </div>
+              <div class="panel-body">
+                <div class="stat-list">
+                  <div class="stat-row"><span>Dung lượng đang giữ</span><strong id="l1Used">—</strong></div>
+                  <div class="stat-row"><span>Ngân sách L1</span><strong id="l1Budget">—</strong></div>
+                  <div class="stat-row"><span>Lượt L1 Hit</span><strong id="l1Hits">—</strong></div>
+                  <div class="stat-row"><span>Số lần giáng cấp (L1→L2)</span><strong id="l1Demotions">—</strong></div>
+                  <div class="stat-row"><span>Kích thước block</span><strong id="cacheBlockTok">—</strong></div>
+                  <div class="stat-row"><span>Chu kỳ checkpoint</span><strong id="cacheCkptTok">—</strong></div>
+                </div>
+              </div>
+            </article>
+
+            <article class="panel">
+              <div class="panel-head">
+                <h2 class="panel-title">Tầng L2 · Host RAM (PCIe Gen3 DMA)</h2>
+                <span id="l2CapBadge" class="badge">—</span>
+              </div>
+              <div class="panel-body">
+                <div class="stat-list">
+                  <div class="stat-row"><span>Dung lượng RAM đang giữ</span><strong id="l2Used">—</strong></div>
+                  <div class="stat-row"><span>Ngân sách L2</span><strong id="l2Budget">—</strong></div>
+                  <div class="stat-row"><span>Lượt L2 Hit</span><strong id="l2Hits">—</strong></div>
+                  <div class="stat-row"><span>Evictions</span><strong id="l2Evictions">—</strong></div>
+                  <div class="stat-row"><span>Số phiên tối đa</span><strong id="l2MaxSess">—</strong></div>
+                  <div class="stat-row"><span>Responses lưu trong RAM</span><strong id="l2RespStore">—</strong></div>
+                </div>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <!-- VIEW 4: MI50 HARDWARE -->
+        <section id="view-hardware" class="view" hidden>
+          <div id="gpuUnavailable" class="panel" hidden>
+            <div class="empty-state">
+              <svg width="24" height="24" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+                <rect x="4" y="4" width="8" height="8" rx="1"/>
+                <path d="M6 1.5V4M10 1.5V4M6 12v2.5M10 12v2.5M1.5 6H4M1.5 10H4M12 6h2.5M12 10h2.5"/>
+              </svg>
+              <h3>Không tìm thấy cảm biến sysfs AMD MI50</h3>
+              <p>Gateway đang chạy trên máy không có /sys/class/drm/card*/device (ví dụ môi trường test CPU). Các chỉ số suy luận và KV cache vẫn hoạt động bình thường.</p>
+            </div>
+          </div>
+
+          <div id="gpuPanels" style="display:flex;flex-direction:column;gap:16px">
+            <div class="grid-3">
+              <article class="panel">
+                <div class="panel-head">
+                  <h2 class="panel-title">Xung nhịp &amp; DPM</h2>
+                  <span id="gpuVbios" class="badge">—</span>
+                </div>
+                <div class="panel-body" style="display:flex;flex-direction:column;gap:12px">
+                  <div>
+                    <div class="gauge-head"><span>SCLK (Shader)</span><strong id="hwSclk">—</strong></div>
+                    <div id="dpmSclk" class="dpm-pills"></div>
+                  </div>
+                  <div>
+                    <div class="gauge-head"><span>MCLK (HBM2)</span><strong id="hwMclk">—</strong></div>
+                    <div id="dpmMclk" class="dpm-pills"></div>
+                  </div>
+                  <div>
+                    <div class="gauge-head"><span>FCLK (Fabric)</span><strong id="hwFclk">—</strong></div>
+                    <div id="dpmFclk" class="dpm-pills"></div>
+                  </div>
+                </div>
+              </article>
+
+              <article class="panel">
+                <div class="panel-head">
+                  <h2 class="panel-title">Điện năng &amp; Tải GPU</h2>
+                  <span id="hwPowerCap" class="badge warn">Cap 178 W</span>
+                </div>
+                <div class="panel-body" style="display:flex;flex-direction:column;gap:12px">
+                  <div class="gauge-card">
+                    <div class="gauge-head"><span>Socket Power</span><strong id="hwPower">—</strong></div>
+                    <div class="bar-track"><div id="barPower" class="bar-seg" style="background:var(--chart-3);width:0%"></div></div>
+                  </div>
+                  <div class="gauge-card">
+                    <div class="gauge-head"><span>GPU Busy</span><strong id="hwGpuBusy">—</strong></div>
+                    <div class="bar-track"><div id="barGpuBusy" class="bar-seg" style="background:var(--chart-1);width:0%"></div></div>
+                  </div>
+                  <div class="gauge-card">
+                    <div class="gauge-head"><span>HBM2 Mem Busy</span><strong id="hwMemBusy">—</strong></div>
+                    <div class="bar-track"><div id="barMemBusy" class="bar-seg" style="background:var(--chart-2);width:0%"></div></div>
+                  </div>
+                  <div class="stat-row" style="border-bottom:none;padding-bottom:0">
+                    <span>Điện áp VDDGFX</span>
+                    <strong id="hwVdd">—</strong>
+                  </div>
+                </div>
+              </article>
+
+              <article class="panel">
+                <div class="panel-head">
+                  <h2 class="panel-title">Nhiệt độ &amp; RAS ECC</h2>
+                  <span id="hwEccBadge" class="badge ok">ECC sạch</span>
+                </div>
+                <div class="panel-body" style="display:flex;flex-direction:column;gap:12px">
+                  <div class="gauge-card">
+                    <div class="gauge-head"><span>Edge</span><strong id="hwTempEdge">—</strong></div>
+                    <div class="bar-track"><div id="barEdge" class="bar-seg" style="background:var(--chart-2);width:0%"></div></div>
+                  </div>
+                  <div class="gauge-card">
+                    <div class="gauge-head"><span>Junction (Hotspot)</span><strong id="hwTempJunc">—</strong></div>
+                    <div class="bar-track"><div id="barJunc" class="bar-seg" style="background:var(--chart-5);width:0%"></div></div>
+                  </div>
+                  <div class="gauge-card">
+                    <div class="gauge-head"><span>HBM2 Memory</span><strong id="hwTempMem">—</strong></div>
+                    <div class="bar-track"><div id="barMem" class="bar-seg" style="background:var(--chart-3);width:0%"></div></div>
+                  </div>
+                </div>
+              </article>
+            </div>
+
+            <article class="panel">
+              <div class="panel-head">
+                <h2 class="panel-title">Bộ đếm lỗi phần cứng RAS ECC</h2>
+                <span id="hwDevPath" class="mono" style="font-size:11.5px;color:var(--text-muted)">—</span>
+              </div>
+              <div class="panel-body flush" id="eccTableWrap"></div>
+            </article>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Request Detail Inspector Drawer -->
+  <dialog id="inspectorDialog" class="drawer" aria-label="Chi tiết request">
+    <div class="dialog-head">
+      <h2 id="inspTitle">Chi tiết request</h2>
+      <button type="button" id="closeInspector" class="ctrl-btn icon-only" aria-label="Đóng bảng chi tiết">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+          <path d="M3 3l10 10M13 3 3 13"/>
+        </svg>
+      </button>
+    </div>
+    <div id="inspBody" class="dialog-body"></div>
+  </dialog>
+
+  <!-- Quick Ping & API Key Dialog -->
+  <dialog id="pingDialog" aria-label="Kiểm tra nhanh API">
+    <div class="dialog-head">
+      <h2>Kiểm tra nhanh OpenAI API</h2>
+      <button type="button" id="closePing" class="ctrl-btn icon-only" aria-label="Đóng hộp thoại">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+          <path d="M3 3l10 10M13 3 3 13"/>
+        </svg>
+      </button>
+    </div>
+    <div class="dialog-body">
+      <div class="field">
+        <label for="apiKeyInput">Bearer API Key (lưu trong bộ nhớ phiên trình duyệt, để trống nếu chạy --allow-anonymous)</label>
+        <input id="apiKeyInput" class="input" type="password" placeholder="sk-... hoặc dummy" autocomplete="off" />
+      </div>
+      <div class="field">
+        <label for="pingPrompt">Nội dung thử nghiệm (/v1/chat/completions, max_tokens=32)</label>
+        <textarea id="pingPrompt">Reply with one concise sentence confirming the local MI50 server is ready.</textarea>
+      </div>
+      <div style="display:flex;gap:8px;justify-content:flex-end">
+        <button type="button" id="copyCurlBtn" class="ctrl-btn">Chép lệnh curl</button>
+        <button type="button" id="runPingBtn" class="ctrl-btn primary">Gửi request thử</button>
+      </div>
+      <div id="pingResult" class="ping-result" hidden></div>
+    </div>
+  </dialog>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const VIEW_TITLES = {
+        overview: "Tổng quan",
+        inference: "Luồng Inference",
+        cache: "KV Cache & VRAM",
+        hardware: "Phần cứng MI50",
+      };
+
+      const state = {
+        view: "overview",
+        chartMode: "throughput",
+        gpuMode: "power",
+        streaming: true,
+        connected: false,
+        hasLoaded: false,
+        data: null,
+        es: null,
+        search: "",
+        statusFilter: "",
+        endpointFilter: "",
+      };
+
+      const $ = (id) => document.getElementById(id);
+
+      function el(tag, attrs = {}, children = []) {
+        const node = document.createElement(tag);
+        for (const [k, v] of Object.entries(attrs)) {
+          if (k === "class") node.className = v;
+          else if (k === "text") node.textContent = v;
+          else if (k === "style") node.setAttribute("style", v);
+          else if (v !== null && v !== undefined) node.setAttribute(k, String(v));
+        }
+        for (const ch of children) {
+          if (ch !== null && ch !== undefined) node.append(ch);
+        }
+        return node;
+      }
+
+      function svgEl(tag, attrs = {}) {
+        const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+        for (const [k, v] of Object.entries(attrs)) {
+          node.setAttribute(k, String(v));
+        }
+        return node;
+      }
+
+      function fmtNum(v, digits = 1) {
+        if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
+        return Number(v).toLocaleString("en-US", {
+          minimumFractionDigits: digits,
+          maximumFractionDigits: digits,
+        });
+      }
+
+      function fmtInt(v) {
+        if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
+        return Math.round(Number(v)).toLocaleString("en-US");
+      }
+
+      function fmtBytes(bytes) {
+        const n = Number(bytes || 0);
+        if (n <= 0) return "0 B";
+        const units = ["B", "KiB", "MiB", "GiB"];
+        let i = 0;
+        let val = n;
+        while (val >= 1024 && i < units.length - 1) {
+          val /= 1024;
+          i++;
+        }
+        return `${val.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+      }
+
+      function fmtUptime(sec) {
+        const s = Math.max(0, Math.floor(Number(sec || 0)));
+        const h = Math.floor(s / 3600);
+        const m = Math.floor((s % 3600) / 60);
+        const r = s % 60;
+        if (h > 0) return `${h}h ${m}m`;
+        if (m > 0) return `${m}m ${r}s`;
+        return `${r}s`;
+      }
+
+      function fmtTime(epoch) {
+        if (!epoch) return "—";
+        const d = new Date(epoch * 1000);
+        return d.toLocaleTimeString("vi-VN", { hour12: false });
+      }
+
+      function setTheme(theme) {
+        document.documentElement.setAttribute("data-theme", theme);
+        try { localStorage.setItem("muse-dashboard-theme", theme); } catch {}
+        if (state.data) renderCharts(state.data);
+      }
+
+      function initTheme() {
+        try {
+          const saved = localStorage.getItem("muse-dashboard-theme");
+          if (saved === "light" || saved === "dark") {
+            document.documentElement.setAttribute("data-theme", saved);
+          }
+        } catch {}
+      }
+
+      function switchView(view) {
+        if (!VIEW_TITLES[view]) return;
+        state.view = view;
+        $("pageTitle").textContent = VIEW_TITLES[view];
+        document.querySelectorAll(".nav-btn").forEach((btn) => {
+          if (btn.dataset.view === view) btn.setAttribute("aria-current", "page");
+          else btn.removeAttribute("aria-current");
+        });
+        if (state.hasLoaded) {
+          Object.keys(VIEW_TITLES).forEach((v) => {
+            $(`view-${v}`).hidden = v !== view;
+          });
+        }
+        $("sidebar").classList.remove("open");
+        $("mobileBackdrop").classList.remove("open");
+        if (state.data && view === "overview") renderCharts(state.data);
+      }
+
+      function cssVar(name) {
+        return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+      }
+
+      function renderLineChart(svgId, tipId, legendId, series, config) {
+        const svg = $(svgId);
+        const tip = $(tipId);
+        const legend = $(legendId);
+        svg.replaceChildren();
+        legend.replaceChildren();
+
+        const wrap = svg.parentElement;
+        const W = Math.max(300, Math.round((wrap && wrap.clientWidth) || 600));
+        const H = Math.max(180, Math.round((wrap && wrap.clientHeight) || 210));
+        svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+        const pad = { l: 44, r: 12, t: 14, b: 24 };
+        const pw = W - pad.l - pad.r;
+        const ph = H - pad.t - pad.b;
+
+        config.lines.forEach((ln) => {
+          const sw = el("span", {
+            class: "legend-swatch",
+            style: `background:${cssVar(ln.colorVar)}${ln.dash ? ";border-top:2px dashed " + cssVar(ln.colorVar) + ";background:none" : ""}`,
+          });
+          legend.append(el("span", { class: "legend-item" }, [sw, document.createTextNode(ln.label)]));
+        });
+
+        if (!series || series.length === 0) {
+          svg.append(svgEl("text", {
+            x: W / 2, y: H / 2,
+            "text-anchor": "middle",
+            fill: cssVar("--text-muted"),
+            "font-size": 12,
+          })).textContent = "Đang thu thập mẫu telemetry...";
+          return;
+        }
+
+        let maxVal = config.minMax || 10;
+        for (const pt of series) {
+          for (const ln of config.lines) {
+            const v = ln.get(pt);
+            if (v !== null && v !== undefined && v > maxVal) maxVal = v;
+          }
+        }
+        if (config.refLine) maxVal = Math.max(maxVal, config.refLine.value * 1.08);
+        maxVal = maxVal * 1.08;
+
+        const gridColor = cssVar("--chart-grid");
+        const mutedColor = cssVar("--text-muted");
+        const ticks = 4;
+        for (let i = 0; i <= ticks; i++) {
+          const ratio = i / ticks;
+          const y = pad.t + ph - ratio * ph;
+          svg.append(svgEl("line", {
+            x1: pad.l, x2: W - pad.r, y1: y, y2: y,
+            stroke: gridColor, "stroke-width": 1,
+          }));
+          const txt = svgEl("text", {
+            x: pad.l - 6, y: y + 3.5,
+            "text-anchor": "end",
+            fill: mutedColor,
+            "font-size": 10,
+            "font-family": cssVar("--font-mono"),
+          });
+          txt.textContent = config.formatY ? config.formatY(maxVal * ratio) : Math.round(maxVal * ratio);
+          svg.append(txt);
+        }
+
+        if (config.refLine) {
+          const y = pad.t + ph - (config.refLine.value / maxVal) * ph;
+          svg.append(svgEl("line", {
+            x1: pad.l, x2: W - pad.r, y1: y, y2: y,
+            stroke: cssVar(config.refLine.colorVar),
+            "stroke-width": 1,
+            "stroke-dasharray": "4 4",
+          }));
+          const rlbl = svgEl("text", {
+            x: W - pad.r - 2, y: y - 4,
+            "text-anchor": "end",
+            fill: cssVar(config.refLine.colorVar),
+            "font-size": 10,
+            "font-family": cssVar("--font-mono"),
+          });
+          rlbl.textContent = config.refLine.label;
+          svg.append(rlbl);
+        }
+
+        const xAt = (i) => series.length <= 1 ? pad.l + pw : pad.l + (i / (series.length - 1)) * pw;
+        const yAt = (v) => pad.t + ph - Math.min(1, Math.max(0, v / maxVal)) * ph;
+
+        for (const ln of config.lines) {
+          const pts = [];
+          for (let i = 0; i < series.length; i++) {
+            const v = ln.get(series[i]);
+            if (v !== null && v !== undefined && !Number.isNaN(v)) {
+              pts.push(`${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`);
+            }
+          }
+          if (pts.length === 1) {
+            const [cx, cy] = pts[0].split(",");
+            svg.append(svgEl("circle", { cx, cy, r: 3, fill: cssVar(ln.colorVar) }));
+          } else if (pts.length > 1) {
+            if (ln.area) {
+              const firstX = pts[0].split(",")[0];
+              const lastX = pts[pts.length - 1].split(",")[0];
+              const baseY = (pad.t + ph).toFixed(1);
+              svg.append(svgEl("polygon", {
+                points: `${firstX},${baseY} ${pts.join(" ")} ${lastX},${baseY}`,
+                fill: cssVar(ln.colorVar),
+                "fill-opacity": 0.08,
+              }));
+            }
+            svg.append(svgEl("polyline", {
+              points: pts.join(" "),
+              fill: "none",
+              stroke: cssVar(ln.colorVar),
+              "stroke-width": 1.8,
+              "stroke-linejoin": "round",
+              "stroke-linecap": "round",
+            }));
+          }
+        }
+
+        const firstTs = svgEl("text", { x: pad.l, y: H - 6, fill: mutedColor, "font-size": 10, "font-family": cssVar("--font-mono") });
+        firstTs.textContent = fmtTime(series[0].ts);
+        const lastTs = svgEl("text", { x: W - pad.r, y: H - 6, "text-anchor": "end", fill: mutedColor, "font-size": 10, "font-family": cssVar("--font-mono") });
+        lastTs.textContent = fmtTime(series[series.length - 1].ts);
+        svg.append(firstTs, lastTs);
+
+        const crosshair = svgEl("line", {
+          x1: 0, x2: 0, y1: pad.t, y2: pad.t + ph,
+          stroke: cssVar("--border-strong"),
+          "stroke-width": 1,
+          visibility: "hidden",
+        });
+        svg.append(crosshair);
+
+        const overlay = svgEl("rect", {
+          x: pad.l, y: pad.t, width: pw, height: ph,
+          fill: "transparent",
+        });
+        overlay.addEventListener("mousemove", (ev) => {
+          const rect = svg.getBoundingClientRect();
+          const rx = ((ev.clientX - rect.left) / rect.width) * W;
+          const idx = series.length <= 1 ? 0 : Math.max(0, Math.min(series.length - 1, Math.round(((rx - pad.l) / pw) * (series.length - 1))));
+          const pt = series[idx];
+          const cx = xAt(idx);
+          crosshair.setAttribute("x1", cx);
+          crosshair.setAttribute("x2", cx);
+          crosshair.setAttribute("visibility", "visible");
+
+          tip.replaceChildren(
+            el("div", { class: "mono", style: "color:var(--text-muted);margin-bottom:3px", text: fmtTime(pt.ts) })
+          );
+          for (const ln of config.lines) {
+            const val = ln.get(pt);
+            tip.append(el("div", { class: "mono", text: `${ln.short}: ${val === null || val === undefined ? "—" : fmtNum(val, ln.digits ?? 1)}${ln.unit || ""}` }));
+          }
+          tip.style.display = "block";
+          const tipLeft = (cx / W) * rect.width;
+          tip.style.left = tipLeft > rect.width * 0.65 ? `${tipLeft - tip.offsetWidth - 10}px` : `${tipLeft + 10}px`;
+        });
+        overlay.addEventListener("mouseleave", () => {
+          crosshair.setAttribute("visibility", "hidden");
+          tip.style.display = "none";
+        });
+        svg.append(overlay);
+      }
+
+      function renderCharts(data) {
+        const series = data.timeseries || [];
+        if (state.chartMode === "throughput") {
+          renderLineChart("chartThroughput", "tipThroughput", "legendThroughput", series, {
+            minMax: 60,
+            lines: [
+              { label: "Decode tok/s", short: "Decode", colorVar: "--chart-1", area: true, unit: " tok/s", get: (p) => p.decode_tok_s },
+              { label: "Prefill tok/s", short: "Prefill", colorVar: "--chart-2", area: false, unit: " tok/s", get: (p) => p.prefill_tok_s },
+            ],
+          });
+        } else {
+          renderLineChart("chartThroughput", "tipThroughput", "legendThroughput", series, {
+            minMax: 50,
+            lines: [
+              { label: "TTFT (ms)", short: "TTFT", colorVar: "--chart-4", area: true, unit: " ms", get: (p) => p.ttft_ms },
+            ],
+          });
+        }
+
+        const capW = (data.gpu && data.gpu.power_cap_w) || 178;
+        if (state.gpuMode === "power") {
+          renderLineChart("chartGpu", "tipGpu", "legendGpu", series, {
+            minMax: 100,
+            refLine: { value: capW, label: `Cap ${Math.round(capW)} W`, colorVar: "--chart-3" },
+            lines: [
+              { label: "Socket Power (W)", short: "Power", colorVar: "--chart-3", area: true, unit: " W", get: (p) => p.power_w },
+              { label: "Junction (°C)", short: "Junction", colorVar: "--chart-5", area: false, unit: " °C", get: (p) => p.junction_c },
+            ],
+          });
+        } else {
+          renderLineChart("chartGpu", "tipGpu", "legendGpu", series, {
+            minMax: 100,
+            lines: [
+              { label: "GPU Busy (%)", short: "GPU", colorVar: "--chart-1", area: true, unit: "%", digits: 0, get: (p) => p.gpu_busy_pct },
+              { label: "HBM2 Busy (%)", short: "HBM2", colorVar: "--chart-2", area: false, unit: "%", digits: 0, get: (p) => p.mem_busy_pct },
+            ],
+          });
+        }
+      }
+
+      function statusBadge(status) {
+        if (status === "completed") return el("span", { class: "badge ok", text: "Hoàn tất" });
+        if (status === "cancelled") return el("span", { class: "badge warn", text: "Đã hủy" });
+        return el("span", { class: "badge danger", text: "Lỗi" });
+      }
+
+      function buildEmptyRequests() {
+        const box = el("div", { class: "empty-state" });
+        box.append(
+          el("h3", { text: "Chưa có request suy luận nào" }),
+          el("p", { text: "Trỏ Codex CLI, OpenCode, Cline hoặc OpenAI SDK vào endpoint tương thích bên dưới. Mọi thông số độ trễ và KV cache sẽ xuất hiện trực tiếp tại đây." }),
+          el("pre", {
+            class: "code-box",
+            text: `curl ${location.origin}/v1/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer dummy" \\\n  -d '{"model":"${(state.data && state.data.model_name) || "muse-glimmer-1.5-30b"}","messages":[{"role":"user","content":"Hello"}],"max_tokens":32}'`,
+          })
+        );
+        return box;
+      }
+
+      function openInspector(req) {
+        $("inspTitle").textContent = `Request ${req.request_id}`;
+        const body = $("inspBody");
+        body.replaceChildren();
+
+        const topRow = el("div", { style: "display:flex;gap:8px;align-items:center;flex-wrap:wrap" }, [
+          statusBadge(req.status),
+          el("span", { class: "badge info mono", text: req.endpoint }),
+          req.dflash ? el("span", { class: "badge ok", text: `DFlash-2 · ${Math.round(req.dflash_accept_rate * 100)}%` }) : null,
+        ]);
+        body.append(topRow);
+
+        if (req.error_message) {
+          body.append(el("div", { class: "ping-result", style: "color:var(--signal-danger);border-color:var(--signal-danger)", text: req.error_message }));
+        }
+
+        const fields = [
+          ["Thời điểm", fmtTime(req.timestamp)],
+          ["Model", req.model || "—"],
+          ["Workspace", req.workspace_id || "—"],
+          ["Session ID", req.session_id || "—"],
+          ["Prompt / Cached", `${fmtInt(req.prompt_tokens)} / ${fmtInt(req.cached_tokens)}`],
+          ["Prefill chạy / Sinh", `${fmtInt(req.prefill_tokens_run)} / ${fmtInt(req.generated_tokens)}`],
+          ["TTFT", `${fmtNum(req.ttft_ms, 2)} ms`],
+          ["Prefill tok/s", fmtNum(req.prefill_tok_s, 1)],
+          ["Decode tok/s", fmtNum(req.decode_tok_s, 2)],
+          ["Decode p50 / p95", `${fmtNum(req.decode_p50_ms, 2)} / ${fmtNum(req.decode_p95_ms, 2)} ms`],
+          ["Tokenizer / Queue", `${fmtNum(req.tokenizer_ms, 2)} / ${fmtNum(req.queue_ms, 2)} ms`],
+          ["Save / Restore", `${fmtNum(req.save_ms, 2)} / ${fmtNum(req.restore_ms, 2)} ms`],
+          ["Suffix", `${fmtNum(req.suffix_ms, 2)} ms`],
+          ["VRAM / RAM Hits", `${fmtInt(req.vram_hits)} / ${fmtInt(req.ram_hits)}`],
+          ["Demotions", fmtInt(req.vram_demotions)],
+        ];
+        if (req.dflash) {
+          fields.push(
+            ["DFlash cycles", fmtInt(req.dflash_cycles)],
+            ["Accept rate", `${fmtNum(req.dflash_accept_rate * 100, 1)}%`],
+            ["Tok / chu kỳ", fmtNum(req.dflash_mean_tokens_per_cycle, 2)],
+            ["Block transitions", fmtInt(req.dflash_block_transitions)],
+            ["Bypass steps", fmtInt(req.dflash_bypass_steps)]
+          );
+        }
+        const list = el("div", { class: "stat-list", style: "grid-template-columns:1fr" });
+        for (const [k, v] of fields) {
+          list.append(el("div", { class: "stat-row" }, [el("span", { text: k }), el("strong", { text: v })]));
+        }
+        body.append(list);
+        $("inspectorDialog").showModal();
+      }
+
+      function renderRequestsTable(containerId, rows, compact) {
+        const container = $(containerId);
+        container.replaceChildren();
+        if (!rows.length) {
+          container.append(buildEmptyRequests());
+          return;
+        }
+        const headers = compact
+          ? ["ID", "Trạng thái", "Prompt/Hit", "Sinh", "TTFT", "Decode"]
+          : ["Thời gian", "Request ID", "Endpoint", "Session", "Trạng thái", "Prompt / Hit", "Sinh", "TTFT", "Decode", "DFlash"];
+        const numCols = compact ? new Set([2, 3, 4, 5]) : new Set([5, 6, 7, 8]);
+        const thead = el("thead", {}, [
+          el("tr", {}, headers.map((h, i) => el("th", { class: numCols.has(i) ? "num-col" : "", text: h }))),
+        ]);
+        const tbody = el("tbody");
+        for (const r of rows) {
+          const shortId = r.request_id.length > 16 ? r.request_id.slice(0, 15) + "…" : r.request_id;
+          const shortSess = (r.session_id || "").length > 16 ? r.session_id.slice(0, 15) + "…" : (r.session_id || "—");
+          const cells = compact
+            ? [
+                el("td", { class: "mono", text: shortId }),
+                el("td", {}, [statusBadge(r.status)]),
+                el("td", { class: "num-col mono", text: `${r.prompt_tokens}/${r.cached_tokens}` }),
+                el("td", { class: "num-col mono", text: String(r.generated_tokens) }),
+                el("td", { class: "num-col mono", text: `${fmtNum(r.ttft_ms, 1)} ms` }),
+                el("td", { class: "num-col mono", text: `${fmtNum(r.decode_tok_s, 1)}` }),
+              ]
+            : [
+                el("td", { class: "mono", text: fmtTime(r.timestamp) }),
+                el("td", { class: "mono", text: shortId }),
+                el("td", { class: "mono", text: r.endpoint }),
+                el("td", { class: "mono", text: shortSess }),
+                el("td", {}, [statusBadge(r.status)]),
+                el("td", { class: "num-col mono", text: `${r.prompt_tokens} / ${r.cached_tokens}` }),
+                el("td", { class: "num-col mono", text: String(r.generated_tokens) }),
+                el("td", { class: "num-col mono", text: `${fmtNum(r.ttft_ms, 1)} ms` }),
+                el("td", { class: "num-col mono", text: `${fmtNum(r.decode_tok_s, 1)} tok/s` }),
+                el("td", {}, [r.dflash ? el("span", { class: "badge ok", text: `${Math.round(r.dflash_accept_rate * 100)}%` }) : el("span", { style: "color:var(--text-muted)", text: "—" })]),
+              ];
+          const tr = el("tr", { class: "clickable" }, cells);
+          tr.addEventListener("click", () => openInspector(r));
+          tbody.append(tr);
+        }
+        container.append(el("div", { class: "table-wrap" }, [el("table", {}, [thead, tbody])]));
+      }
+
+      function renderDpmPills(containerId, entries) {
+        const box = $(containerId);
+        box.replaceChildren();
+        for (const item of entries || []) {
+          box.append(el("span", {
+            class: item.active ? "dpm-pill active" : "dpm-pill",
+            text: `${item.mhz}`,
+          }));
+        }
+      }
+
+      function renderDashboard(data) {
+        state.data = data;
+        if (!state.hasLoaded) {
+          state.hasLoaded = true;
+          $("loadingState").hidden = true;
+          switchView(state.view);
+        }
+
+        const h = data.health || {};
+        const eng = h.engine || {};
+        const m = data.metrics || {};
+        const g = data.gpu || {};
+        const act = data.active_request;
+
+        // Rail info
+        $("railModel").textContent = data.model_name || "muse-glimmer-1.5-30b";
+        $("railCap").textContent = eng.capacity ? `${Math.round(eng.capacity / 1024)}K` : "—";
+        $("railKvMode").textContent = (eng.kv_mode || "q4").toUpperCase();
+        $("railDflash").textContent = eng.assistant ? (eng.draft_block || "adaptive") : "off";
+        $("railUptime").textContent = fmtUptime(h.uptime_s);
+        $("navReqBadge").textContent = String(m.requests_total || 0);
+
+        // Topbar status pill
+        const pill = $("statusPill");
+        pill.className = "status-pill";
+        if (!state.connected) {
+          pill.classList.add("danger");
+          $("statusText").textContent = "Mất kết nối";
+        } else if (act) {
+          pill.classList.add("busy");
+          $("statusText").textContent = act.phase === "prefilling" ? "Đang Prefill" : "Đang Decode";
+        } else if (eng.alive) {
+          pill.classList.add("ok");
+          $("statusText").textContent = "Sẵn sàng";
+        } else {
+          pill.classList.add("warn");
+          $("statusText").textContent = "Chờ khởi động";
+        }
+
+        // Topbar live chips
+        const vramPeakGiB = (m.peak_vram_mib || 0) / 1024;
+        const vramTotalGiB = (m.total_vram_mib || 32768) / 1024;
+        const junc = g.temps_c ? g.temps_c.junction : null;
+        $("chipTokS").textContent = m.decode_tok_s > 0 ? `${fmtNum(m.decode_tok_s, 1)} tok/s` : "—";
+        $("chipVram").textContent = m.peak_vram_mib > 0 ? `${fmtNum(vramPeakGiB, 1)}/${fmtNum(vramTotalGiB, 0)}G` : "—";
+        $("chipPower").textContent = g.available && g.power_w != null ? `${Math.round(g.power_w)} W` : "—";
+        $("chipTemp").textContent = g.available && junc != null ? `${Math.round(junc)} °C` : "—";
+
+        // Active band
+        const band = $("activeBand");
+        band.classList.toggle("is-busy", Boolean(act));
+        $("actQueue").textContent = String(m.queued_requests || 0);
+        if (act) {
+          $("activeBadge").className = "badge info";
+          $("activeBadge").textContent = act.phase === "prefilling" ? "PREFILL" : "DECODE";
+          $("activeTitle").textContent = `${act.endpoint} · ${act.request_id}`;
+          $("activeSub").textContent = `Session: ${act.session_id} · Prompt: ${fmtInt(act.prompt_tokens)} tok`;
+          $("actGen").textContent = `${fmtInt(act.generated_tokens)} tok`;
+          $("actTokS").textContent = act.live_tok_s > 0 ? `${fmtNum(act.live_tok_s, 1)} tok/s` : "—";
+          $("actElapsed").textContent = `${fmtNum(act.elapsed_ms, 0)} ms`;
+          $("cancelActiveBtn").hidden = false;
+          $("cancelActiveBtn").dataset.reqId = act.request_id;
+        } else {
+          $("activeBadge").className = "badge ok";
+          $("activeBadge").textContent = "Nhàn rỗi";
+          $("activeTitle").textContent = "Gateway sẵn sàng phục vụ coding agent";
+          $("activeSub").textContent = `Tổng ${fmtInt(m.requests_succeeded)} thành công · ${fmtInt(m.requests_cancelled)} hủy · ${fmtInt(m.requests_failed)} lỗi`;
+          $("actGen").textContent = "—";
+          $("actTokS").textContent = "—";
+          $("actElapsed").textContent = "—";
+          $("cancelActiveBtn").hidden = true;
+        }
+
+        // KPIs
+        $("kpiDecode").firstChild.textContent = m.decode_tok_s > 0 ? fmtNum(m.decode_tok_s, 1) : "—";
+        $("kpiDecodeMeta").textContent = `p50 ${fmtNum(m.decode_p50_ms, 1)} · p95 ${fmtNum(m.decode_p95_ms, 1)} ms`;
+        $("kpiTtft").firstChild.textContent = m.ttft_ms > 0 ? fmtNum(m.ttft_ms, 1) : "—";
+        $("kpiPrefillMeta").textContent = `Prefill ${fmtNum(m.prefill_tok_s, 0)} tok/s`;
+        const hitPct = (m.cache_hit_ratio || 0) * 100;
+        $("kpiHit").firstChild.textContent = m.prompt_tokens_total > 0 ? fmtNum(hitPct, 1) : "—";
+        $("kpiHitMeta").textContent = `${fmtInt(m.prefill_cache_hit_tokens_total)} / ${fmtInt(m.prompt_tokens_total)} tok`;
+        if (m.dflash_active || eng.assistant) {
+          $("kpiDflash").firstChild.textContent = m.dflash_cycles > 0 ? fmtNum(m.dflash_accept_rate * 100, 0) : "—";
+          $("kpiDflashMeta").textContent = m.dflash_cycles > 0 ? `${fmtNum(m.dflash_mean_tokens_per_cycle, 2)} tok/cyc · ${m.dflash_cycles} cyc` : `Sẵn sàng (${eng.draft_block || "adaptive"})`;
+        } else {
+          $("kpiDflash").firstChild.textContent = "—";
+          $("kpiDflashMeta").textContent = "Chưa bật --assistant";
+        }
+        $("kpiVram").firstChild.textContent = m.peak_vram_mib > 0 ? fmtNum(vramPeakGiB, 1) : "—";
+        $("kpiVramMeta").textContent = `Trên tổng ${fmtNum(vramTotalGiB, 0)} GiB HBM2`;
+        $("kpiPower").firstChild.textContent = g.available && g.power_w != null ? fmtNum(g.power_w, 0) : "—";
+        const capW = g.power_cap_w || 178;
+        $("kpiPowerMeta").textContent = g.available ? `Cap ${Math.round(capW)} W · ${junc != null ? Math.round(junc) + " °C" : "—"}` : "Không có sysfs MI50";
+
+        // Cache summary & HBM2 map
+        const totalMib = m.total_vram_mib || 32768;
+        const l1UsedMib = (m.vram_cache_bytes || 0) / (1024 * 1024);
+        const l1BudgetMib = m.kv_cache_vram_mib || 0;
+        const peakMib = m.peak_vram_mib || 0;
+        const baseMib = Math.max(0, peakMib - l1UsedMib);
+        const l1FreeMib = Math.max(0, l1BudgetMib - l1UsedMib);
+        const freeMib = Math.max(0, totalMib - Math.max(peakMib, baseMib + l1BudgetMib));
+
+        $("ovVramLabel").textContent = `${fmtNum(peakMib / 1024, 2)} / ${fmtNum(totalMib / 1024, 0)} GiB`;
+        $("ovBarModel").style.width = `${Math.min(100, (baseMib / totalMib) * 100)}%`;
+        $("ovBarL1").style.width = `${Math.min(100, (l1UsedMib / totalMib) * 100)}%`;
+        $("ovL1Used").textContent = fmtBytes(m.vram_cache_bytes);
+        $("ovL2Used").textContent = fmtBytes(m.cache_bytes);
+        $("ovHits").textContent = `${fmtInt(m.vram_hits)} / ${fmtInt(m.ram_hits)}`;
+        $("ovSaveRestore").textContent = `${fmtNum(m.save_ms, 2)} / ${fmtNum(m.restore_ms, 2)} ms`;
+        $("ovDemote").textContent = `${fmtInt(m.vram_demotions)} / ${fmtInt(m.evictions)}`;
+        $("ovRespStore").textContent = fmtInt(m.responses_in_ram);
+
+        // Cache view
+        $("memHeadBadge").textContent = `${fmtNum((peakMib / totalMib) * 100, 1)}% HBM2`;
+        $("memBarBase").style.width = `${Math.min(100, (baseMib / totalMib) * 100)}%`;
+        $("memBarL1").style.width = `${Math.min(100, (l1UsedMib / totalMib) * 100)}%`;
+        $("memBarPoolFree").style.width = `${Math.min(100, (l1FreeMib / totalMib) * 100)}%`;
+        $("memBaseLbl").textContent = `${fmtNum(baseMib / 1024, 2)} GiB`;
+        $("memL1Lbl").textContent = `${fmtNum(l1UsedMib, 1)} MiB`;
+        $("memL1FreeLbl").textContent = `${fmtNum(l1FreeMib, 1)} MiB`;
+        $("memFreeLbl").textContent = `${fmtNum(freeMib / 1024, 2)} GiB`;
+        $("l1CapBadge").textContent = l1BudgetMib > 0 ? `Pool ${l1BudgetMib} MiB` : "Đang tắt (0 MiB)";
+        $("l1Used").textContent = fmtBytes(m.vram_cache_bytes);
+        $("l1Budget").textContent = `${fmtInt(l1BudgetMib)} MiB`;
+        $("l1Hits").textContent = fmtInt(m.vram_hits);
+        $("l1Demotions").textContent = fmtInt(m.vram_demotions);
+        $("cacheBlockTok").textContent = eng.kv_cache_block_tokens ? `${eng.kv_cache_block_tokens} tok` : "—";
+        $("cacheCkptTok").textContent = eng.kv_cache_checkpoint_tokens ? `${eng.kv_cache_checkpoint_tokens} tok` : "—";
+        $("l2CapBadge").textContent = `Ngân sách ${m.kv_cache_ram_mib} MiB`;
+        $("l2Used").textContent = fmtBytes(m.cache_bytes);
+        $("l2Budget").textContent = `${fmtInt(m.kv_cache_ram_mib)} MiB`;
+        $("l2Hits").textContent = fmtInt(m.ram_hits);
+        $("l2Evictions").textContent = fmtInt(m.evictions);
+        $("l2MaxSess").textContent = fmtInt(m.kv_cache_max_sessions);
+        $("l2RespStore").textContent = fmtInt(m.responses_in_ram);
+
+        // Inference view: Latency breakdown
+        const tokMs = Number(m.tokenizer_ms || 0);
+        const qMs = Number(m.queue_ms || 0);
+        const sMs = Number(m.save_ms || 0);
+        const rMs = Number(m.restore_ms || 0);
+        const sufMs = Number(m.suffix_ms || 0);
+        const sumMs = Math.max(0.01, tokMs + qMs + sMs + rMs + sufMs);
+        $("latTotal").textContent = `${fmtNum(tokMs + qMs + sMs + rMs + sufMs, 2)} ms`;
+        const bar = $("latBar");
+        bar.replaceChildren();
+        for (const [val, color, label] of [
+          [tokMs, "var(--chart-4)", "Tokenizer"],
+          [qMs, "var(--chart-3)", "Queue"],
+          [sMs, "var(--chart-5)", "Save"],
+          [rMs, "var(--chart-2)", "Restore"],
+          [sufMs, "var(--chart-1)", "Suffix"],
+        ]) {
+          if (val > 0) {
+            bar.append(el("div", { class: "bar-seg", style: `background:${color};width:${(val / sumMs) * 100}%`, title: `${label}: ${fmtNum(val, 2)} ms` }));
+          }
+        }
+        $("latTok").textContent = `${fmtNum(tokMs, 2)} ms`;
+        $("latQueue").textContent = `${fmtNum(qMs, 2)} ms`;
+        $("latSave").textContent = `${fmtNum(sMs, 2)} ms`;
+        $("latRestore").textContent = `${fmtNum(rMs, 2)} ms`;
+        $("latSuffix").textContent = `${fmtNum(sufMs, 2)} ms`;
+        $("latDec").textContent = `${fmtNum(m.decode_p50_ms, 2)} / ${fmtNum(m.decode_p95_ms, 2)} ms`;
+
+        // DFlash panel
+        $("dfStatusBadge").className = m.dflash_active ? "badge ok" : (eng.assistant ? "badge info" : "badge");
+        $("dfStatusBadge").textContent = m.dflash_active ? "Đang hoạt động" : (eng.assistant ? "Chờ request greedy" : "Tắt");
+        $("dfPolicy").textContent = eng.assistant ? (eng.draft_block || "adaptive") : "—";
+        $("dfAccept").textContent = m.dflash_cycles > 0 ? `${fmtNum(m.dflash_accept_rate * 100, 1)}%` : "—";
+        $("dfMtc").textContent = m.dflash_cycles > 0 ? fmtNum(m.dflash_mean_tokens_per_cycle, 2) : "—";
+        $("dfCycles").textContent = fmtInt(m.dflash_cycles);
+        $("dfTrans").textContent = fmtInt(m.dflash_block_transitions);
+        $("dfBypass").textContent = fmtInt(m.dflash_bypass_steps);
+
+        // Requests tables
+        const allReqs = data.recent_requests || [];
+        renderRequestsTable("ovReqContainer", allReqs.slice(0, 8), true);
+        const q = state.search.trim().toLowerCase();
+        const filtered = allReqs.filter((r) => {
+          if (state.statusFilter && r.status !== state.statusFilter) return false;
+          if (state.endpointFilter && r.endpoint !== state.endpointFilter) return false;
+          if (q && !`${r.request_id} ${r.session_id} ${r.workspace_id}`.toLowerCase().includes(q)) return false;
+          return true;
+        });
+        renderRequestsTable("infReqContainer", filtered, false);
+
+        // Hardware view
+        if (!g.available) {
+          $("gpuUnavailable").hidden = false;
+          $("gpuPanels").hidden = true;
+        } else {
+          $("gpuUnavailable").hidden = true;
+          $("gpuPanels").hidden = false;
+          $("gpuVbios").textContent = g.vbios_version || "MI50";
+          $("hwSclk").textContent = g.sclk_mhz != null ? `${Math.round(g.sclk_mhz)} MHz` : "—";
+          $("hwMclk").textContent = g.mclk_mhz != null ? `${Math.round(g.mclk_mhz)} MHz` : "—";
+          $("hwFclk").textContent = g.fclk_mhz != null ? `${Math.round(g.fclk_mhz)} MHz` : "—";
+          renderDpmPills("dpmSclk", (g.dpm_tables || {}).sclk);
+          renderDpmPills("dpmMclk", (g.dpm_tables || {}).mclk);
+          renderDpmPills("dpmFclk", (g.dpm_tables || {}).fclk);
+          $("hwPowerCap").textContent = `Cap ${Math.round(capW)} W`;
+          $("hwPower").textContent = g.power_w != null ? `${fmtNum(g.power_w, 1)} W` : "—";
+          $("barPower").style.width = `${Math.min(100, ((g.power_w || 0) / capW) * 100)}%`;
+          $("hwGpuBusy").textContent = g.gpu_busy_pct != null ? `${g.gpu_busy_pct}%` : "—";
+          $("barGpuBusy").style.width = `${Math.min(100, g.gpu_busy_pct || 0)}%`;
+          $("hwMemBusy").textContent = g.mem_busy_pct != null ? `${g.mem_busy_pct}%` : "—";
+          $("barMemBusy").style.width = `${Math.min(100, g.mem_busy_pct || 0)}%`;
+          $("hwVdd").textContent = g.vddgfx_mv != null ? `${Math.round(g.vddgfx_mv)} mV` : "—";
+          const temps = g.temps_c || {};
+          $("hwTempEdge").textContent = temps.edge != null ? `${fmtNum(temps.edge, 1)} °C` : "—";
+          $("hwTempJunc").textContent = temps.junction != null ? `${fmtNum(temps.junction, 1)} °C` : "—";
+          $("hwTempMem").textContent = temps.mem != null ? `${fmtNum(temps.mem, 1)} °C` : "—";
+          $("barEdge").style.width = `${Math.min(100, ((temps.edge || 0) / 100) * 100)}%`;
+          $("barJunc").style.width = `${Math.min(100, ((temps.junction || 0) / 110) * 100)}%`;
+          $("barMem").style.width = `${Math.min(100, ((temps.mem || 0) / 105) * 100)}%`;
+          $("hwEccBadge").className = g.ecc_clean ? "badge ok" : "badge danger";
+          $("hwEccBadge").textContent = g.ecc_clean ? "ECC sạch (0 lỗi)" : "Phát hiện lỗi ECC";
+          $("hwDevPath").textContent = g.device_path || "—";
+
+          const eccWrap = $("eccTableWrap");
+          eccWrap.replaceChildren();
+          const eccKeys = Object.keys(g.ecc || {});
+          if (!eccKeys.length) {
+            eccWrap.append(el("div", { class: "empty-state", style: "padding:18px" }, [el("p", { text: "Không có tệp bộ đếm ras/*_err_count khả dụng." })]));
+          } else {
+            const tbody = el("tbody");
+            for (const k of eccKeys) {
+              const cnt = g.ecc[k];
+              const ok = (cnt.ue || 0) === 0 && (cnt.ce || 0) === 0;
+              tbody.append(el("tr", {}, [
+                el("td", { class: "mono", text: k }),
+                el("td", { class: "num-col mono", text: String(cnt.ce || 0) }),
+                el("td", { class: "num-col mono", text: String(cnt.ue || 0) }),
+                el("td", {}, [el("span", { class: ok ? "badge ok" : "badge danger", text: ok ? "Sạch" : "Cần kiểm tra" })]),
+              ]));
+            }
+            const thead = el("thead", {}, [el("tr", {}, [
+              el("th", { text: "Khối phần cứng" }),
+              el("th", { class: "num-col", text: "Corrected (CE)" }),
+              el("th", { class: "num-col", text: "Uncorrected (UE)" }),
+              el("th", { text: "Trạng thái" }),
+            ])]);
+            eccWrap.append(el("div", { class: "table-wrap" }, [el("table", {}, [thead, tbody])]));
+          }
+        }
+
+        if (state.view === "overview") renderCharts(data);
+      }
+
+      function setConnected(ok, message) {
+        state.connected = ok;
+        $("errorBanner").hidden = ok;
+        if (!ok && message) $("errorText").textContent = message;
+      }
+
+      async function fetchSnapshot() {
+        try {
+          const res = await fetch("/dashboard/api/state", { cache: "no-store" });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          setConnected(true);
+          renderDashboard(data);
+        } catch (err) {
+          setConnected(false, `Không thể tải trạng thái gateway (${err.message}).`);
+        }
+      }
+
+      function connectStream() {
+        if (state.es) {
+          state.es.close();
+          state.es = null;
+        }
+        if (!state.streaming) return;
+        const es = new EventSource("/dashboard/api/stream");
+        state.es = es;
+        es.addEventListener("snapshot", (ev) => {
+          try {
+            const data = JSON.parse(ev.data);
+            setConnected(true);
+            renderDashboard(data);
+          } catch {}
+        });
+        es.onerror = () => {
+          setConnected(false, "Mất kết nối luồng SSE tới gateway. Đang tự động kết nối lại...");
+        };
+      }
+
+      // Wire events
+      document.querySelectorAll(".nav-btn").forEach((btn) => {
+        btn.addEventListener("click", () => switchView(btn.dataset.view));
+      });
+      document.querySelectorAll("[data-jump]").forEach((btn) => {
+        btn.addEventListener("click", () => switchView(btn.dataset.jump));
+      });
+      document.querySelectorAll("[data-chart-mode]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.chartMode = btn.dataset.chartMode;
+          document.querySelectorAll("[data-chart-mode]").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+          if (state.data) renderCharts(state.data);
+        });
+      });
+      document.querySelectorAll("[data-gpu-mode]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.gpuMode = btn.dataset.gpuMode;
+          document.querySelectorAll("[data-gpu-mode]").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+          if (state.data) renderCharts(state.data);
+        });
+      });
+      $("streamToggle").addEventListener("click", () => {
+        state.streaming = !state.streaming;
+        $("streamToggle").setAttribute("aria-pressed", String(state.streaming));
+        $("streamLabel").textContent = state.streaming ? "Trực tiếp" : "Tạm dừng";
+        if (state.streaming) connectStream();
+        else if (state.es) { state.es.close(); state.es = null; }
+      });
+      $("themeToggle").addEventListener("click", () => {
+        const cur = document.documentElement.getAttribute("data-theme") || "dark";
+        setTheme(cur === "dark" ? "light" : "dark");
+      });
+      $("retryBtn").addEventListener("click", () => {
+        fetchSnapshot();
+        connectStream();
+      });
+      $("mobileMenuBtn").addEventListener("click", () => {
+        $("sidebar").classList.add("open");
+        $("mobileBackdrop").classList.add("open");
+      });
+      $("mobileBackdrop").addEventListener("click", () => {
+        $("sidebar").classList.remove("open");
+        $("mobileBackdrop").classList.remove("open");
+      });
+      $("reqSearch").addEventListener("input", (ev) => {
+        state.search = ev.target.value;
+        if (state.data) renderDashboard(state.data);
+      });
+      $("reqStatusFilter").addEventListener("change", (ev) => {
+        state.statusFilter = ev.target.value;
+        if (state.data) renderDashboard(state.data);
+      });
+      $("reqEndpointFilter").addEventListener("change", (ev) => {
+        state.endpointFilter = ev.target.value;
+        if (state.data) renderDashboard(state.data);
+      });
+      $("closeInspector").addEventListener("click", () => $("inspectorDialog").close());
+      $("openPingBtn").addEventListener("click", () => {
+        $("pingResult").hidden = true;
+        $("pingDialog").showModal();
+      });
+      $("closePing").addEventListener("click", () => $("pingDialog").close());
+      $("cancelActiveBtn").addEventListener("click", async () => {
+        const reqId = $("cancelActiveBtn").dataset.reqId;
+        if (!reqId) return;
+        const headers = {};
+        const key = $("apiKeyInput").value.trim();
+        headers["Authorization"] = `Bearer ${key || "dummy"}`;
+        try {
+          await fetch(`/v1/requests/${encodeURIComponent(reqId)}/cancel`, { method: "POST", headers });
+          fetchSnapshot();
+        } catch {}
+      });
+      $("copyCurlBtn").addEventListener("click", async () => {
+        const model = (state.data && state.data.model_name) || "muse-glimmer-1.5-30b";
+        const key = $("apiKeyInput").value.trim() || "dummy";
+        const cmd = `curl ${location.origin}/v1/chat/completions -H "Content-Type: application/json" -H "Authorization: Bearer ${key}" -d '${JSON.stringify({ model, messages: [{ role: "user", content: $("pingPrompt").value }], max_tokens: 32 })}'`;
+        try {
+          await navigator.clipboard.writeText(cmd);
+          $("pingResult").hidden = false;
+          $("pingResult").textContent = "Đã sao chép lệnh curl vào clipboard.";
+        } catch {
+          $("pingResult").hidden = false;
+          $("pingResult").textContent = cmd;
+        }
+      });
+      $("runPingBtn").addEventListener("click", async () => {
+        const out = $("pingResult");
+        out.hidden = false;
+        out.textContent = "Đang gửi request tới /v1/chat/completions...";
+        const key = $("apiKeyInput").value.trim();
+        const model = (state.data && state.data.model_name) || "muse-glimmer-1.5-30b";
+        const t0 = performance.now();
+        try {
+          const res = await fetch("/v1/chat/completions", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Authorization": `Bearer ${key || "dummy"}`,
+            },
+            body: JSON.stringify({
+              model,
+              messages: [{ role: "user", content: $("pingPrompt").value }],
+              max_tokens: 32,
+              temperature: 0,
+            }),
+          });
+          const elapsed = Math.round(performance.now() - t0);
+          const json = await res.json();
+          if (!res.ok) {
+            out.textContent = `HTTP ${res.status} (${elapsed} ms): ${(json.error && json.error.message) || JSON.stringify(json)}`;
+            return;
+          }
+          const txt = (((json.choices || [])[0] || {}).message || {}).content || "";
+          const cached = (((json.usage || {}).prompt_tokens_details) || {}).cached_tokens || 0;
+          out.textContent = `OK (${elapsed} ms · cached=${cached} tok)\n\n${txt}`;
+          fetchSnapshot();
+        } catch (err) {
+          out.textContent = `Lỗi kết nối: ${err.message}`;
+        }
+      });
+
+      initTheme();
+      fetchSnapshot();
+      connectStream();
+      window.addEventListener("resize", () => {
+        if (state.data && state.view === "overview") renderCharts(state.data);
+      });
+    })();
+  </script>
+</body>
+</html>

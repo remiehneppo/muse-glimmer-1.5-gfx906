@@ -134,6 +134,7 @@ build-native-hip/muse-run --model .local/glimmer-target.mi50 --assistant .local/
 # Bật DFlash-2 trực tiếp trong --serve / HTTP gateway (mặc định --draft-block adaptive)
 .venv/bin/python -m tools.server --capacity 32768 --chunk 512 --adaptive-split-k \
   --assistant .local/glimmer-assistant.mi50 --draft-block adaptive --warmup
+# Dashboard giám sát: http://127.0.0.1:8000/dashboard (xem docs/SESSION_CACHE.md)
 ~~~
 
 Kết quả nền ban đầu (`P5`) được lưu tại [p5-w4a16-mi50.json](results/p5-w4a16-mi50.json), [p5-dflash-parity-mi50.json](results/p5-dflash-parity-mi50.json) và [p5-dflash-bench-mi50.json](results/p5-dflash-bench-mi50.json). Sau tối ưu `P10-01..P10-07` ([p10-04](results/p10-04-dflash-after-mi50.json), [p10-05](results/p10-05-serve-dflash-mi50.json), [p10-06](results/p10-06-verify-gemm16-fa2v-mi50.json), [p10-07](results/p10-07-dflash-quickwins-mi50.json)), DFlash-2 vẫn opt-in qua `--assistant` (hỗ trợ `--draft-block {adaptive,16,8,4}`), đạt **95,07–101,28 tok/s** (fixed) / **131,66–148,54 tok/s** (adaptive, `2,99–3,37×`) trên sinh mã Python ngắn và **159,46 tok/s** (`3,96×` standalone `40,22 tok/s`, `greedy_exact_match=true`) tại ngữ cảnh thực **16K**. Kết hợp `--kv-cache-vram-mib 4096` trong `--serve`, `bench_agent.py --max-tokens 64` đạt **`81,03 tok/s`** (`s=1`, `restore_ms=0,175 ms`) / **`70,10 p50 / 80,82 p95 tok/s`** (`s=4`), còn `--max-tokens 2` đạt **`42,58–42,78 tok/s`** nhờ short-tail guard.

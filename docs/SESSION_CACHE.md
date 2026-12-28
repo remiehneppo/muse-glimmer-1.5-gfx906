@@ -24,10 +24,31 @@ curl -N http://127.0.0.1:8000/v1/responses \
 
 Có thể thay biến môi trường bằng `--api-keys-file keys.json` chứa ánh xạ JSON từ từng khóa sang workspace. Chỉ gán chung workspace cho client tin cậy lẫn nhau. Header `X-Session-Id`, trường `session_id` và `prompt_cache_key` giúp tiếp tục phiên. ID HTTP gồm 1–128 ký tự chữ ASCII, số, gạch dưới hoặc gạch ngang. Khi vắng ID, gateway tạo ID và engine tìm prefix trong workspace. `--allow-anonymous` chỉ dành cho thử nghiệm cục bộ. Giữ cổng localhost vì `/health` và `/metrics` công khai thống kê toàn tiến trình.
 
-- `GET /v1/models`, `POST /v1/chat/completions` và `POST /v1/responses` hỗ trợ văn bản, SSE và function tools. Dùng `tool_choice` là `auto` hoặc `none`. Client thực thi tool, gửi lại `function_call_output` kèm `call_id` hoặc message vai trò `tool`. Server loại kênh `self`, tách `commentary` khỏi câu trả lời và chuyển đổi ATEM theo kiểu tham số trong schema.
-- `previous_response_id` tra lịch sử trong RAM, mặc định 1.024 phản hồi theo LRU. `store: false` bỏ qua lưu lịch sử Responses. `GET` và `DELETE /v1/responses/{id}` chỉ tác động lịch sử trong workspace. ID hết hạn hoặc thuộc workspace khác trả 404. Lịch sử API và KV có vòng đời độc lập.
+- `GET /v1/models`, `GET /v1/models/{id}`, `POST /v1/chat/completions`, `POST /v1/responses`, `GET /v1/responses/{id}`, `GET /v1/responses/{id}/input_items`, `POST /v1/responses/{id}/cancel` và `DELETE /v1/responses/{id}` (`object: "response.deleted"`) hỗ trợ văn bản, SSE, function tools, `OpenAI` Python/JS SDK và CORS (mặc định `*`, cấu hình bằng `--cors-origin` lặp lại được).
+- Hỗ trợ `tool_choice` (`auto`, `none`, `required`, hàm cụ thể hoặc `allowed_tools`), `stop` (chuỗi hoặc tối đa 4 chuỗi không rỗng, hủy sinh qua `SIGUSR1` ngay khi khớp), `response_format` / `text.format` (`text`, `json_object`, `json_schema`), `reasoning_effort` (`none`/`minimal` ánh xạ về `low`, `low`/`medium`/`high`/`xhigh`), `prompt_cache_key` tùy ý (tự băm SHA-256 sang `pck_<32hex>` nếu chứa ký tự đặc biệt hoặc dài > 128 ký tự), và chế độ `--allow-anonymous` chấp nhận cả Bearer token giữ chỗ (ví dụ `Bearer dummy`).
+- Mọi lỗi HTTP (400/401/404/502, gồm cả lỗi validate Pydantic) trả về đúng OpenAI error envelope `{"error": {"message", "type", "param", "code"}}` không bọc `{"detail": ...}`. Các phản hồi kèm `X-Request-Id` và `openai-processing-ms`; SSE Responses phát đủ `response.created` → `response.in_progress` → `response.completed`/`response.incomplete` kèm `logprobs: []`; SSE Chat Completions phát `tool_calls` chuẩn hai delta (`id+name` rồi `arguments`) và hỗ trợ `stream_options.include_usage`.
+- `previous_response_id` tra lịch sử trong RAM, mặc định 1.024 phản hồi theo LRU. `store: false` bỏ qua lưu lịch sử Responses (vẫn giữ đúng `phase: "commentary"` → `to=commentary` khi client tự replay). `GET`, `GET .../input_items`, `POST .../cancel` và `DELETE /v1/responses/{id}` chỉ tác động lịch sử/request trong workspace. ID hết hạn hoặc thuộc workspace khác trả 404. Lịch sử API và KV có vòng đời độc lập.
 - Ngắt kết nối hoặc gọi `POST /v1/requests/{request_id}/cancel` để dừng request đang chạy. Dùng `X-Request-Id` để đặt ID. Một tiến trình Uvicorn phục vụ một worker GPU tuần tự. Không tăng số worker cho cùng GPU.
 - `GET /metrics?format=json` trả thời gian gần nhất và bộ đếm. `usage.prompt_tokens_details.cached_tokens` hoặc `usage.input_tokens_details.cached_tokens` báo hit cho từng request. TTFT của engine gồm lưu và khôi phục, không gồm hàng đợi HTTP và tokenizer. `suffix_ms` bao gồm sample đầu tiên.
+
+### Kết nối nhanh local coding agent (Codex CLI / OpenCode / Cline / OpenAI SDK)
+
+```bash
+# Khởi động cục bộ không cần khóa thật (vẫn nhận Bearer dummy từ client)
+.venv/bin/python -m tools.server --allow-anonymous --capacity 32768 --chunk 512 \
+  --adaptive-split-k --kv-cache-vram-mib 4096 --assistant .local/glimmer-assistant.mi50 \
+  --draft-block adaptive --warmup
+# Client trỏ base_url="http://127.0.0.1:8000/v1", api_key="dummy", model="muse-glimmer-1.5-30b"
+# Giao diện dashboard giám sát trực tiếp: http://127.0.0.1:8000/ (hoặc /dashboard)
+```
+
+### Dashboard giám sát trực tiếp (`/dashboard`)
+
+Gateway phục vụ sẵn giao diện dashboard offline (`tools/dashboard.html`, không cần CDN hay Node.js), lấy cảm hứng từ **Basalt UI** (nền mờ graphite/limestone, đường hairline `1px`, số `tabular-nums`) và **Strata** (thanh điều hướng trái + thanh telemetry cố định phía trên). Các endpoint nội bộ:
+
+- `GET /` và `GET /dashboard`: 4 màn hình — **Tổng quan** (trạng thái request trực tiếp, 6 KPI, biểu đồ SVG thông lượng & điện/nhiệt MI50), **Luồng Inference** (phân rã độ trễ, DFlash-2, bảng lọc + drawer chi tiết), **KV Cache & VRAM** (bản đồ HBM2 L1/L2) và **Phần cứng MI50** (xung nhịp DPM, công suất/178 W, nhiệt độ, bộ đếm RAS ECC).
+- `GET /dashboard/api/state`: ảnh chụp JSON trạng thái hiện tại, tối đa 50 request gần nhất (chỉ siêu dữ liệu, không lưu nội dung prompt/completion) và chuỗi thời gian cuộn `180` điểm.
+- `GET /dashboard/api/stream`: luồng SSE `event: snapshot` cập nhật mỗi `0,5 s` khi đang suy luận (`1,0 s` khi nhàn rỗi).
 
 ## JSONL và quản trị
 

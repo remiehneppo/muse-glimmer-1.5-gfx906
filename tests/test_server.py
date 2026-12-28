@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 try:
+    import httpx
     from fastapi.testclient import TestClient
 
     from tools import server
@@ -20,6 +21,14 @@ try:
     SERVER_DEPS_AVAILABLE = True
 except ImportError:
     SERVER_DEPS_AVAILABLE = False
+
+try:
+    import openai
+    from openai.types.responses import Response as OpenAIResponse
+
+    OPENAI_SDK_AVAILABLE = True
+except ImportError:
+    OPENAI_SDK_AVAILABLE = False
 
 
 class _Enc:
@@ -968,6 +977,584 @@ class ServerIntegrationTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--kv-cache-vram-mib") + 1], "4096")
         args = server.make_arg_parser().parse_args(["--kv-cache-vram-mib", "8192"])
         self.assertEqual(args.kv_cache_vram_mib, 8192)
+
+    def test_models_error_envelope_and_cors(self) -> None:
+        with TestClient(self.app) as client:
+            # Models list and retrieve
+            ls = client.get("/v1/models", headers=self.headers_a)
+            self.assertEqual(ls.status_code, 200)
+            self.assertEqual(ls.json()["data"][0]["id"], "muse-test")
+            ok = client.get("/v1/models/muse-test", headers=self.headers_a)
+            self.assertEqual(ok.status_code, 200)
+            self.assertEqual(ok.json()["id"], "muse-test")
+            miss = client.get("/v1/models/no-such-model", headers=self.headers_a)
+            self.assertEqual(miss.status_code, 404)
+            body = miss.json()
+            self.assertNotIn("detail", body)
+            self.assertEqual(body["error"]["code"], "model_not_found")
+            self.assertEqual(body["error"]["param"], "model")
+            self.assertEqual(body["error"]["type"], "invalid_request_error")
+
+            # Auth 401 unwrapped OpenAI envelope
+            unauth = client.get("/v1/models")
+            self.assertEqual(unauth.status_code, 401)
+            self.assertNotIn("detail", unauth.json())
+            self.assertEqual(unauth.json()["error"]["type"], "authentication_error")
+            self.assertEqual(unauth.json()["error"]["code"], "missing_api_key")
+
+            bad_auth = client.get("/v1/models", headers={"Authorization": "Bearer nope"})
+            self.assertEqual(bad_auth.status_code, 401)
+            self.assertEqual(bad_auth.json()["error"]["code"], "invalid_api_key")
+
+            # Pydantic validation error -> HTTP 400 OpenAI envelope
+            bad_req = client.post(
+                "/v1/chat/completions",
+                headers=self.headers_a,
+                json={"messages": [{"role": "user", "content": "hi"}], "temperature": -1},
+            )
+            self.assertEqual(bad_req.status_code, 400)
+            self.assertNotIn("detail", bad_req.json())
+            self.assertEqual(bad_req.json()["error"]["type"], "invalid_request_error")
+            self.assertEqual(bad_req.json()["error"]["param"], "temperature")
+            self.assertEqual(bad_req.json()["error"]["code"], "invalid_value")
+
+            # ValidationError n != 1 and logprobs=True
+            for bad_payload, param in (
+                ({"messages": [{"role": "user", "content": "hi"}], "n": 2}, "n"),
+                (
+                    {"messages": [{"role": "user", "content": "hi"}], "logprobs": True},
+                    "logprobs",
+                ),
+            ):
+                r = client.post(
+                    "/v1/chat/completions", headers=self.headers_a, json=bad_payload
+                )
+                self.assertEqual(r.status_code, 400)
+                self.assertEqual(r.json()["error"]["param"], param)
+
+            # CORS preflight
+            preflight = client.options(
+                "/v1/chat/completions",
+                headers={
+                    "Origin": "http://localhost:3000",
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "Authorization,Content-Type",
+                },
+            )
+            self.assertEqual(preflight.status_code, 200)
+            self.assertIn("access-control-allow-origin", preflight.headers)
+
+    def test_anonymous_mode_accepts_dummy_bearer(self) -> None:
+        anon_auth = server.ApiKeyAuth(allow_anonymous=True)
+        self.assertEqual(anon_auth.authenticate({}), "default")
+        self.assertEqual(
+            anon_auth.authenticate({"authorization": "Bearer dummy-key"}), "default"
+        )
+        self.assertEqual(anon_auth.authenticate({"x-api-key": "dummy"}), "default")
+
+        strict_auth = server.ApiKeyAuth({"real-key": "ws1"}, allow_anonymous=True)
+        with self.assertRaises(server.HTTPException) as ctx:
+            strict_auth.authenticate({"authorization": "Bearer dummy-key"})
+        self.assertEqual(ctx.exception.status_code, 401)
+
+    def test_prompt_cache_key_opaque_and_compat_normalizations(self) -> None:
+        long_key = "codex:proj/sub.dir:" + ("x" * 150)
+        with TestClient(self.app) as client:
+            r = client.post(
+                "/v1/chat/completions",
+                headers=self.headers_a,
+                json={
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {
+                            "role": "assistant",
+                            "content": [{"type": "refusal", "refusal": "nope"}],
+                        },
+                        {"role": "function", "name": "f", "content": "ok"},
+                    ],
+                    "prompt_cache_key": long_key,
+                    "reasoning_effort": "none",
+                    "response_format": {"type": "json_object"},
+                },
+            )
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertIn("openai-processing-ms", r.headers)
+            data = r.json()
+            self.assertIsNone(data["choices"][0]["logprobs"])
+            self.assertIsNone(data["choices"][0]["message"]["refusal"])
+            self.assertEqual(
+                data["usage"]["completion_tokens_details"]["reasoning_tokens"], 0
+            )
+            reqs = self._read_logged_requests()
+            self.assertTrue(reqs[-1]["session_id"].startswith("pck_"))
+            self.assertLessEqual(len(reqs[-1]["session_id"]), 128)
+
+            # Responses API minimal reasoning, json_object, list tool output, commentary phase
+            rr = client.post(
+                "/v1/responses",
+                headers=self.headers_a,
+                json={
+                    "input": [
+                        {"role": "user", "content": "hi"},
+                        {
+                            "role": "assistant",
+                            "phase": "commentary",
+                            "content": "Checking files.",
+                        },
+                        {
+                            "type": "function_call",
+                            "call_id": "c1",
+                            "name": "read_file",
+                            "arguments": "{}",
+                        },
+                        {
+                            "type": "function_call_output",
+                            "call_id": "c1",
+                            "output": [{"type": "input_text", "text": "file body"}],
+                        },
+                    ],
+                    "reasoning": {"effort": "minimal"},
+                    "text": {"format": {"type": "json_object"}},
+                    "prompt_cache_key": "opencode:workspace/a:b",
+                },
+            )
+            self.assertEqual(rr.status_code, 200, rr.text)
+            self.assertEqual(rr.json()["reasoning"]["effort"], "low")
+            self.assertIn("openai-processing-ms", rr.headers)
+
+        # Verify commentary recipient and joined tool output text directly
+        msgs = server.responses_input_to_messages(
+            [
+                {"role": "assistant", "phase": "commentary", "content": "step 1"},
+                {
+                    "type": "function_call",
+                    "call_id": "c1",
+                    "name": "read_file",
+                    "arguments": "{}",
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "c1",
+                    "output": [
+                        {"type": "input_text", "text": "hello "},
+                        {"type": "output_text", "text": "world"},
+                    ],
+                },
+            ]
+        )
+        self.assertEqual(msgs[0]["recipient"], "commentary")
+        self.assertEqual(msgs[2]["content"], "hello world")
+
+    def test_tool_choice_variants(self) -> None:
+        tools = [
+            {
+                "type": "function",
+                "name": "get_weather",
+                "description": "Get weather",
+                "parameters": {"type": "object", "properties": {}},
+            },
+            {
+                "type": "function",
+                "name": "other_tool",
+                "description": "Other",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        ]
+        with TestClient(self.app) as client:
+            # required
+            r = client.post(
+                "/v1/chat/completions",
+                headers=self.headers_a,
+                json={
+                    "messages": [{"role": "user", "content": "TOOL_TEST"}],
+                    "tools": tools,
+                    "tool_choice": "required",
+                },
+            )
+            self.assertEqual(r.status_code, 200, r.text)
+
+            # Chat Completions specific function
+            r_fn = client.post(
+                "/v1/chat/completions",
+                headers=self.headers_a,
+                json={
+                    "messages": [{"role": "user", "content": "TOOL_TEST"}],
+                    "tools": tools,
+                    "tool_choice": {
+                        "type": "function",
+                        "function": {"name": "get_weather"},
+                    },
+                },
+            )
+            self.assertEqual(r_fn.status_code, 200, r_fn.text)
+
+            # Responses specific function
+            r_resp = client.post(
+                "/v1/responses",
+                headers=self.headers_a,
+                json={
+                    "input": "TOOL_TEST",
+                    "tools": tools,
+                    "tool_choice": {"type": "function", "name": "get_weather"},
+                },
+            )
+            self.assertEqual(r_resp.status_code, 200, r_resp.text)
+            self.assertEqual(len(r_resp.json()["tools"]), 1)
+            self.assertEqual(r_resp.json()["tools"][0]["name"], "get_weather")
+
+            # Invalid tool_choice -> 400
+            for bad_tc in (
+                "invalid",
+                {"type": "function", "name": "missing_tool"},
+            ):
+                bad = client.post(
+                    "/v1/responses",
+                    headers=self.headers_a,
+                    json={"input": "hi", "tools": tools, "tool_choice": bad_tc},
+                )
+                self.assertEqual(bad.status_code, 400)
+                self.assertEqual(bad.json()["error"]["param"], "tool_choice")
+
+            # required without tools -> 400
+            no_tools = client.post(
+                "/v1/chat/completions",
+                headers=self.headers_a,
+                json={
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tool_choice": "required",
+                },
+            )
+            self.assertEqual(no_tools.status_code, 400)
+            self.assertEqual(no_tools.json()["error"]["param"], "tool_choice")
+
+    def test_stop_sequences_stream_and_non_stream(self) -> None:
+        with TestClient(self.app) as client:
+            r = client.post(
+                "/v1/chat/completions",
+                headers=self.headers_a,
+                json={
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stop": " from",
+                },
+            )
+            self.assertEqual(r.status_code, 200, r.text)
+            ch = r.json()["choices"][0]
+            self.assertEqual(ch["message"]["content"], "Hello")
+            self.assertEqual(ch["finish_reason"], "stop")
+
+            # Streaming stop cancels SLOW_CANCEL cleanly
+            with client.stream(
+                "POST",
+                "/v1/chat/completions",
+                headers=self.headers_a,
+                json={
+                    "messages": [{"role": "user", "content": "SLOW_CANCEL"}],
+                    "stream": True,
+                    "stop": ["word word word"],
+                },
+            ) as resp:
+                self.assertEqual(resp.status_code, 200)
+                raw = resp.read().decode("utf-8")
+            events = _parse_sse_lines(raw)
+            self.assertEqual(events[-1][1], "[DONE]")
+            chunks = [json.loads(d) for _, d in events[:-1]]
+            text = "".join(
+                c["choices"][0]["delta"].get("content", "")
+                for c in chunks
+                if c.get("choices")
+            )
+            self.assertEqual(text, "")
+            self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
+
+            # Too many / empty stop sequences -> 400
+            for bad_stop in ([], ["a", "b", "c", "d", "e"], [""]):
+                if bad_stop == []:
+                    continue
+                br = client.post(
+                    "/v1/chat/completions",
+                    headers=self.headers_a,
+                    json={
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "stop": bad_stop,
+                    },
+                )
+                self.assertEqual(br.status_code, 400)
+                self.assertEqual(br.json()["error"]["param"], "stop")
+
+    def test_responses_input_items_delete_shape_and_cancel(self) -> None:
+        with TestClient(self.app) as client:
+            r = client.post(
+                "/v1/responses",
+                headers=self.headers_a,
+                json={"input": "hello input items"},
+            )
+            self.assertEqual(r.status_code, 200, r.text)
+            rid = r.json()["id"]
+
+            items = client.get(
+                f"/v1/responses/{rid}/input_items", headers=self.headers_a
+            )
+            self.assertEqual(items.status_code, 200)
+            body = items.json()
+            self.assertEqual(body["object"], "list")
+            self.assertFalse(body["has_more"])
+            self.assertEqual(len(body["data"]), 1)
+            self.assertEqual(
+                body["data"][0]["content"][0]["text"], "hello input items"
+            )
+
+            # Workspace isolation
+            self.assertEqual(
+                client.get(
+                    f"/v1/responses/{rid}/input_items", headers=self.headers_b
+                ).status_code,
+                404,
+            )
+
+            # Cannot cancel completed response -> 400
+            c_done = client.post(
+                f"/v1/responses/{rid}/cancel", headers=self.headers_a
+            )
+            self.assertEqual(c_done.status_code, 400)
+            self.assertEqual(c_done.json()["error"]["code"], "response_not_cancellable")
+
+            # Unknown cancel -> 404
+            c_miss = client.post(
+                "/v1/responses/resp_does_not_exist/cancel", headers=self.headers_a
+            )
+            self.assertEqual(c_miss.status_code, 404)
+
+            # Delete returns object="response.deleted"
+            d = client.delete(f"/v1/responses/{rid}", headers=self.headers_a)
+            self.assertEqual(d.status_code, 200)
+            self.assertEqual(
+                d.json(), {"id": rid, "object": "response.deleted", "deleted": True}
+            )
+
+    @unittest.skipUnless(OPENAI_SDK_AVAILABLE, "openai sdk not installed")
+    def test_openai_sdk_contract(self) -> None:
+        tools_chat = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string"},
+                            "days": {"type": "integer"},
+                            "detailed": {"type": "boolean"},
+                        },
+                    },
+                },
+            }
+        ]
+        tools_resp = [
+            {
+                "type": "function",
+                "name": "get_weather",
+                "description": "Get weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "days": {"type": "integer"},
+                        "detailed": {"type": "boolean"},
+                    },
+                },
+            }
+        ]
+
+        async def _run() -> None:
+            transport = httpx.ASGITransport(app=self.app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver/v1"
+            ) as http_client:
+                client = openai.AsyncOpenAI(
+                    api_key="key-alpha",
+                    base_url="http://testserver/v1",
+                    http_client=http_client,
+                    max_retries=0,
+                )
+                self.backend.start()
+                try:
+                    # Models
+                    models = await client.models.list()
+                    self.assertEqual(models.data[0].id, "muse-test")
+                    model = await client.models.retrieve("muse-test")
+                    self.assertEqual(model.id, "muse-test")
+
+                    # Chat Completions non-stream
+                    cc = await client.chat.completions.create(
+                        model="muse-test",
+                        messages=[{"role": "user", "content": "hi"}],
+                    )
+                    self.assertEqual(cc.choices[0].message.content, "Hello from Muse!")
+
+                    # Chat Completions stream with usage + tool_calls
+                    async with client.chat.completions.stream(
+                        model="muse-test",
+                        messages=[{"role": "user", "content": "TOOL_TEST"}],
+                        tools=tools_chat,
+                        stream_options={"include_usage": True},
+                    ) as stream:
+                        final_cc = await stream.get_final_completion()
+                    tc = final_cc.choices[0].message.tool_calls[0]
+                    self.assertEqual(tc.function.name, "get_weather")
+                    self.assertEqual(
+                        json.loads(tc.function.arguments),
+                        {"city": "Hanoi", "days": 3, "detailed": True},
+                    )
+                    self.assertIsNotNone(final_cc.usage)
+
+                    # Responses create + retrieve + input_items + delete
+                    resp = await client.responses.create(
+                        model="muse-test",
+                        input="hi",
+                        tools=tools_resp,
+                    )
+                    OpenAIResponse.model_validate(resp.model_dump())
+                    self.assertEqual(resp.output_text, "Hello from Muse!")
+                    got = await client.responses.retrieve(resp.id)
+                    self.assertEqual(got.id, resp.id)
+                    items = await client.responses.input_items.list(resp.id)
+                    self.assertEqual(len(items.data), 1)
+
+                    # Responses stream
+                    event_types: list[str] = []
+                    async with client.responses.stream(
+                        model="muse-test",
+                        input="hi",
+                    ) as rstream:
+                        async for ev in rstream:
+                            event_types.append(ev.type)
+                        final_r = await rstream.get_final_response()
+                    self.assertIn("response.created", event_types)
+                    self.assertIn("response.in_progress", event_types)
+                    self.assertIn("response.completed", event_types)
+                    self.assertEqual(final_r.output_text, "Hello from Muse!")
+
+                    await client.responses.delete(resp.id)
+
+                    # Errors map cleanly to SDK exception classes
+                    with self.assertRaises(openai.NotFoundError):
+                        await client.models.retrieve("missing-model")
+                    with self.assertRaises(openai.BadRequestError):
+                        await client.responses.create(
+                            model="muse-test",
+                            input="hi",
+                            tool_choice="invalid",
+                        )
+
+                    bad_client = openai.AsyncOpenAI(
+                        api_key="wrong-key",
+                        base_url="http://testserver/v1",
+                        http_client=http_client,
+                        max_retries=0,
+                    )
+                    with self.assertRaises(openai.AuthenticationError):
+                        await bad_client.models.list()
+                finally:
+                    self.backend.stop()
+
+        asyncio.run(_run())
+
+    def test_dashboard_html_state_and_sse_stream(self) -> None:
+        with TestClient(self.app) as client:
+            for route in ("/", "/dashboard"):
+                page = client.get(route)
+                self.assertEqual(page.status_code, 200)
+                self.assertIn("text/html", page.headers["content-type"])
+                self.assertIn("Muse MI50", page.text)
+                self.assertNotIn("https://cdn", page.text)
+                self.assertNotIn("http://cdn", page.text)
+
+            initial = client.get("/dashboard/api/state")
+            self.assertEqual(initial.status_code, 200)
+            init_data = initial.json()
+            for key in (
+                "ts",
+                "model_name",
+                "health",
+                "metrics",
+                "active_request",
+                "recent_requests",
+                "gpu",
+                "timeseries",
+            ):
+                self.assertIn(key, init_data)
+            self.assertEqual(init_data["recent_requests"], [])
+
+            # Run a real request and confirm sanitized telemetry appears without prompt text
+            secret_text = "SECRET_PROMPT_DO_NOT_LEAK_XYZ"
+            r = client.post(
+                "/v1/chat/completions",
+                headers={**self.headers_a, "X-Request-Id": "req_dash_1"},
+                json={"messages": [{"role": "user", "content": secret_text}]},
+            )
+            self.assertEqual(r.status_code, 200)
+
+            after = client.get("/dashboard/api/state").json()
+            self.assertEqual(len(after["recent_requests"]), 1)
+            entry = after["recent_requests"][0]
+            self.assertEqual(entry["request_id"], "req_dash_1")
+            self.assertEqual(entry["endpoint"], "/v1/chat/completions")
+            self.assertEqual(entry["status"], "completed")
+            self.assertIn("ttft_ms", entry)
+            self.assertIn("decode_tok_s", entry)
+            self.assertIn("cached_tokens", entry)
+            self.assertNotIn(secret_text, json.dumps(after))
+
+            # Verify /dashboard/api/stream emits a valid snapshot SSE event via ASGI
+            async def _read_first_sse() -> tuple[int, dict[str, str], str]:
+                status_code = 0
+                headers: dict[str, str] = {}
+                chunks: list[bytes] = []
+                got_chunk = asyncio.Event()
+
+                async def receive() -> dict[str, Any]:
+                    await got_chunk.wait()
+                    return {"type": "http.disconnect"}
+
+                async def send(message: dict[str, Any]) -> None:
+                    nonlocal status_code, headers
+                    if message["type"] == "http.response.start":
+                        status_code = message["status"]
+                        headers = {
+                            k.decode("latin-1").lower(): v.decode("latin-1")
+                            for k, v in message.get("headers", [])
+                        }
+                    elif message["type"] == "http.response.body":
+                        body = message.get("body", b"")
+                        if body:
+                            chunks.append(body)
+                            got_chunk.set()
+
+                scope = {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": "GET",
+                    "scheme": "http",
+                    "path": "/dashboard/api/stream",
+                    "raw_path": b"/dashboard/api/stream",
+                    "query_string": b"",
+                    "headers": [],
+                    "client": ("127.0.0.1", 12345),
+                    "server": ("127.0.0.1", 8000),
+                }
+                await asyncio.wait_for(self.app(scope, receive, send), timeout=3.0)
+                return status_code, headers, b"".join(chunks).decode("utf-8")
+
+            st, hdrs, raw_sse = asyncio.run(_read_first_sse())
+            self.assertEqual(st, 200)
+            self.assertIn("text/event-stream", hdrs["content-type"])
+            events = _parse_sse_lines(raw_sse)
+            self.assertGreaterEqual(len(events), 1)
+            self.assertEqual(events[0][0], "snapshot")
+            snap = json.loads(events[0][1])
+            self.assertEqual(snap["metrics"]["requests_total"], 1)
 
 
 if __name__ == "__main__":
