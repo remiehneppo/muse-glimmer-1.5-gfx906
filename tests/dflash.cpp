@@ -16,6 +16,14 @@ int main() {
     assert(dflash_ring_slot(2048, 2048) == 0);
     assert(dflash_ring_slot(2055, 2048) == 7);
 
+    // Verify assistant GQA-4 split-K selection boundaries
+    assert(dflash_attn_splits(1) == 1);
+    assert(dflash_attn_splits(128) == 1);
+    assert(dflash_attn_splits(129) == 8);
+    assert(dflash_attn_splits(1024) == 8);
+    assert(dflash_attn_splits(1025) == 16);
+    assert(dflash_attn_splits(2064) == 16);
+
     std::cout << "dflash host tests PASS\n";
     return 0;
 }

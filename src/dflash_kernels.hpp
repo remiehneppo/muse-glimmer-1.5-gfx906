@@ -18,7 +18,32 @@ inline int dflash_ring_slot(int pos, int window) {
     return pos & (window - 1);
 }
 
+// Select GQA-4 split-K partition count for assistant bidirectional-in-block attention.
+inline int dflash_attn_splits(int total_keys) {
+    return (total_keys <= 128) ? 1 : (total_keys <= 1024) ? 8 : 16;
+}
+
 #ifdef __HIPCC__
+
+// Prepare draft input IDs [anchor, mask, mask, ...] on device for HIP Graph replay.
+// Grid: (1), Block: 64.
+__launch_bounds__(64)
+__global__ void dflash_prepare_draft_ids_kernel(const int32_t *d_anchor, int32_t mask_token,
+                                                int block_size, int32_t *d_ids) {
+    int i = int(threadIdx.x);
+    if (i < block_size)
+        d_ids[i] = (i == 0) ? d_anchor[0] : mask_token;
+}
+
+// Pack [anchor, d_draft_out[0..block_size-2]] directly into target verify off_ids on device.
+// Grid: (1), Block: 64.
+__launch_bounds__(64)
+__global__ void dflash_pack_verify_ids_kernel(int32_t anchor, const int32_t *d_draft_out,
+                                              int block_size, int32_t *d_verify_ids) {
+    int i = int(threadIdx.x);
+    if (i < block_size)
+        d_verify_ids[i] = (i == 0) ? anchor : d_draft_out[i - 1];
+}
 
 __device__ __forceinline__ bool dflash_cand_better_dev(float va, int32_t ia, float vb, int32_t ib) {
     return (va > vb) || (va == vb && ia < ib);
@@ -98,7 +123,8 @@ __launch_bounds__(64)
 __global__ void dflash_head_norm_rope_bf16_kernel(const uint16_t *src_bf16,
                                                   const uint16_t *weight_bf16, unsigned num_heads,
                                                   int pos_base, int window, float eps, double theta,
-                                                  uint16_t *out_bf16, unsigned src_stride = 0) {
+                                                  uint16_t *out_bf16, unsigned src_stride = 0,
+                                                  const int32_t *d_pos_base = nullptr) {
     unsigned head = blockIdx.x;
     unsigned tok = blockIdx.y;
     unsigned lane = threadIdx.x;  // 0..63 -> pairs (lane, lane + 64) for head_dim = 128
@@ -118,7 +144,8 @@ __global__ void dflash_head_norm_rope_bf16_kernel(const uint16_t *src_bf16,
     float n0 = round_bf16_dev(x0 * inv_rms * w0);
     float n1 = round_bf16_dev(x1 * inv_rms * w1);
 
-    int abs_pos = pos_base + int(tok);
+    int base_p = d_pos_base ? d_pos_base[0] : pos_base;
+    int abs_pos = base_p + int(tok);
     double inv_freq = 1.0 / pow(theta, double(lane * 2u) / 128.0);
     double ang = double(abs_pos) * inv_freq;
     float c = round_bf16_dev(float(cos(ang)));
@@ -266,7 +293,8 @@ void dflash_attn_gqa4_fdot2_kernel(const uint16_t *__restrict__ q_bf16,
                                    unsigned num_q_heads, unsigned num_kv_heads,
                                    unsigned v_draft_stride, float scale,
                                    float *__restrict__ pm, float *__restrict__ pl,
-                                   float *__restrict__ po, uint16_t *__restrict__ out_bf16) {
+                                   float *__restrict__ po, uint16_t *__restrict__ out_bf16,
+                                   const int32_t *__restrict__ d_ctx_len = nullptr) {
     unsigned hkv = blockIdx.x, tok = blockIdx.y, seg = blockIdx.z;
     unsigned wave = threadIdx.x >> 6, lane = threadIdx.x & 63u;
     unsigned hq = hkv * 4u + wave;
@@ -277,8 +305,9 @@ void dflash_attn_gqa4_fdot2_kernel(const uint16_t *__restrict__ q_bf16,
     F16x2 q_h = cvt_pk_f16(__uint_as_float(q_raw << 16) * (scale * log2e),
                            __uint_as_float(q_raw & 0xffff0000u) * (scale * log2e));
 
-    int ctx_count = (ctx_len < window) ? ctx_len : window;
-    int ctx_start = ctx_len - ctx_count;
+    int cur_ctx = d_ctx_len ? d_ctx_len[0] : ctx_len;
+    int ctx_count = (cur_ctx < window) ? cur_ctx : window;
+    int ctx_start = cur_ctx - ctx_count;
     int total_keys = ctx_count + block_size;
     int k_beg = (total_keys * int(seg)) / Splits;
     int k_end = (total_keys * int(seg + 1u)) / Splits;
@@ -375,22 +404,24 @@ inline void launch_dflash_attn_bf16(hipStream_t stream, const uint16_t *q_bf16,
                                     int ctx_len, int block_size, int window,
                                     unsigned num_q_heads, unsigned num_kv_heads,
                                     unsigned v_draft_stride, float scale,
-                                    float *pm, float *pl, float *po, uint16_t *out_bf16) {
+                                    float *pm, float *pl, float *po, uint16_t *out_bf16,
+                                    const int32_t *d_ctx_len = nullptr, int forced_splits = 0) {
     int ctx_count = (ctx_len < window) ? ctx_len : window;
     int total_keys = ctx_count + block_size;
+    int splits = forced_splits ? forced_splits : dflash_attn_splits(total_keys);
     if ((num_q_heads == num_kv_heads * 4u) && pm && pl && po) {
-        if (total_keys <= 128) {
+        if (splits == 1) {
             hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_attn_gqa4_fdot2_kernel<1>),
                                dim3(num_kv_heads, block_size, 1), dim3(256), 0, stream,
                                q_bf16, k_ring, v_ring, k_draft, v_draft, ctx_len, block_size,
                                window, num_q_heads, num_kv_heads, v_draft_stride, scale,
-                               pm, pl, po, out_bf16);
-        } else if (total_keys <= 1024) {
+                               pm, pl, po, out_bf16, d_ctx_len);
+        } else if (splits == 8) {
             hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_attn_gqa4_fdot2_kernel<8>),
                                dim3(num_kv_heads, block_size, 8), dim3(256), 0, stream,
                                q_bf16, k_ring, v_ring, k_draft, v_draft, ctx_len, block_size,
                                window, num_q_heads, num_kv_heads, v_draft_stride, scale,
-                               pm, pl, po, out_bf16);
+                               pm, pl, po, out_bf16, d_ctx_len);
             hipLaunchKernelGGL(dflash_attn_splitk_reduce_bf16_kernel,
                                dim3(num_q_heads, block_size), dim3(64), 0, stream,
                                pm, pl, po, 8, num_q_heads, out_bf16);
@@ -399,7 +430,7 @@ inline void launch_dflash_attn_bf16(hipStream_t stream, const uint16_t *q_bf16,
                                dim3(num_kv_heads, block_size, 16), dim3(256), 0, stream,
                                q_bf16, k_ring, v_ring, k_draft, v_draft, ctx_len, block_size,
                                window, num_q_heads, num_kv_heads, v_draft_stride, scale,
-                               pm, pl, po, out_bf16);
+                               pm, pl, po, out_bf16, d_ctx_len);
             hipLaunchKernelGGL(dflash_attn_splitk_reduce_bf16_kernel,
                                dim3(num_q_heads, block_size), dim3(64), 0, stream,
                                pm, pl, po, 16, num_q_heads, out_bf16);
@@ -514,7 +545,7 @@ __global__ void dflash_topk_merge_and_select_kernel(
     const float *tmp_vals, const int32_t *tmp_ids, unsigned nchunks, unsigned slots,
     int32_t anchor_token, const uint16_t *h_sel_bf16, const uint16_t *pred_codebook_bf16,
     const uint16_t *succ_codebook_bf16, unsigned rank, int32_t *out_cand_ids,
-    float *out_unary_logits, int32_t *out_draft_ids) {
+    float *out_unary_logits, int32_t *out_draft_ids, const int32_t *d_anchor_ptr = nullptr) {
     unsigned tid = threadIdx.x;
     unsigned total = nchunks * unsigned(TopK);
 
@@ -526,7 +557,7 @@ __global__ void dflash_topk_merge_and_select_kernel(
     __shared__ int32_t prev_token;
 
     if (tid == 0)
-        prev_token = anchor_token;
+        prev_token = d_anchor_ptr ? d_anchor_ptr[0] : anchor_token;
     __syncthreads();
 
     for (unsigned s = 0; s < slots; ++s) {

@@ -60,4 +60,23 @@ struct Buffer {
     void allocate(size_t n) { HIP(hipMalloc(&ptr, n)); }
     template <class T> T *as() const { return static_cast<T *>(ptr); }
 };
+
+struct PinnedBuffer {
+    void *ptr = nullptr;
+    PinnedBuffer() = default;
+    PinnedBuffer(const PinnedBuffer &) = delete;
+    PinnedBuffer &operator=(const PinnedBuffer &) = delete;
+    ~PinnedBuffer() {
+        if (ptr)
+            (void)hipHostFree(ptr);
+    }
+    void allocate(size_t n) {
+        if (ptr) {
+            (void)hipHostFree(ptr);
+            ptr = nullptr;
+        }
+        HIP(hipHostMalloc(&ptr, n, 0));
+    }
+    template <class T> T *as() const { return static_cast<T *>(ptr); }
+};
 } // namespace muse

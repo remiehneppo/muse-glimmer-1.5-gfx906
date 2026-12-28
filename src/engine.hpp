@@ -169,6 +169,8 @@ class MuseEngine {
     Buffer d_dflash_batch_vals_;
     Buffer d_dflash_batch_ids_;
     Buffer d_dflash_batch_preds_;
+    PinnedBuffer h_dflash_drafts_;
+    PinnedBuffer h_dflash_preds_;
     Buffer d_lora_low_;
     WorkspacePlan ws_;
     PrefixState prefix_;
@@ -595,16 +597,23 @@ public:
     // left in `scratch[off_logits]`.
     bool forward_chunk(int pos, std::span<const int> ids, bool all_logits = false,
                        TraceData *trace = nullptr, uint16_t *d_taps_out = nullptr,
-                       int32_t *d_verify_preds_out = nullptr) {
-        plan_.validate(pos, ids);
-        int m = static_cast<int>(ids.size());
-        if (m > plan_.chunk)
-            throw std::invalid_argument("chunk size exceeds plan.chunk");
-
-        std::vector<int32_t> h_ids(ids.begin(), ids.end());
+                       int32_t *d_verify_preds_out = nullptr, bool ids_on_device = false,
+                       int device_m = 0) {
         int32_t *d_ids = scratch_ptr<int32_t>(ws_.off_ids);
-        HIP(hipMemcpyAsync(d_ids, h_ids.data(), size_t(m) * sizeof(int32_t), hipMemcpyHostToDevice,
-                           stream_.handle));
+        int m = 0;
+        if (ids_on_device) {
+            m = device_m;
+            if (pos < 0 || m <= 0 || m > plan_.chunk || pos + m > plan_.capacity)
+                throw std::invalid_argument("invalid device-side chunk position or size");
+        } else {
+            plan_.validate(pos, ids);
+            m = static_cast<int>(ids.size());
+            if (m > plan_.chunk)
+                throw std::invalid_argument("chunk size exceeds plan.chunk");
+            std::vector<int32_t> h_ids(ids.begin(), ids.end());
+            HIP(hipMemcpyAsync(d_ids, h_ids.data(), size_t(m) * sizeof(int32_t),
+                               hipMemcpyHostToDevice, stream_.handle));
+        }
 
         float *d_x = scratch_ptr<float>(ws_.off_x);
         float *d_norm = scratch_ptr<float>(ws_.off_norm_out);
@@ -1683,6 +1692,8 @@ public:
             d_dflash_batch_ids_.allocate(size_t(DFlashDrafter::kMaxBlock) * max_argmax_blocks *
                                          sizeof(int32_t));
             d_dflash_batch_preds_.allocate(size_t(DFlashDrafter::kMaxBlock) * sizeof(int32_t));
+            h_dflash_drafts_.allocate(size_t(DFlashDrafter::kMaxBlock) * sizeof(int32_t));
+            h_dflash_preds_.allocate(size_t(DFlashDrafter::kMaxBlock) * sizeof(int32_t));
         }
     }
 
@@ -1690,8 +1701,8 @@ public:
     // to `out_dir` for offline layer-by-layer parity checks against `tools/dflash_ref.py`.
     DFlashTrace dump_dflash_trace(DFlashDrafter &drafter, std::span<const int> prompt,
                                   int draft_block, const std::filesystem::path &out_dir) {
-        if (draft_block != 16 && draft_block != 8)
-            throw std::invalid_argument("draft_block must be 16 or 8");
+        if (draft_block != 16 && draft_block != 8 && draft_block != 4)
+            throw std::invalid_argument("draft_block must be 4, 8, or 16");
         ensure_dflash_buffers();
         reset();
         drafter.reset();
@@ -1750,8 +1761,8 @@ public:
         const std::vector<std::vector<int>> *forced_cycles = nullptr) {
         if (limit < 1)
             throw std::invalid_argument("expected positive generation limit");
-        if (draft_block != 16 && draft_block != 8)
-            throw std::invalid_argument("draft_block must be 16 or 8");
+        if (draft_block != 16 && draft_block != 8 && draft_block != 4)
+            throw std::invalid_argument("draft_block must be 4, 8, or 16");
         if (plan_.chunk < draft_block)
             throw std::invalid_argument("engine chunk must be >= draft_block");
         bool is_greedy = (sampler.temperature <= 0.0f || sampler.top_k == 1);
@@ -1800,7 +1811,26 @@ public:
         size_t layer_stride_u32 = ws_.kv_local_per_layer_kv_bytes / sizeof(uint32_t);
         uint32_t *kv_local = static_cast<uint32_t *>(d_kv_.ptr);
 
-        Event ev_v0, ev_v1, ev_rb0, ev_rb1;
+        Event ev_v0, ev_v1, ev_rb0, ev_rb1, ev_cm0, ev_cm1;
+        DFlashTimingEvents dev_ev{};
+        bool pending_rb_ev = false;
+        bool pending_cm_ev = false;
+        auto event_ms = [](hipEvent_t a, hipEvent_t b) {
+            float ms = 0.0f;
+            HIP(hipEventElapsedTime(&ms, a, b));
+            return double(ms);
+        };
+        auto harvest_deferred = [&]() {
+            if (pending_rb_ev) {
+                sum_rollback_ms += event_ms(ev_rb0.handle, ev_rb1.handle);
+                pending_rb_ev = false;
+            }
+            if (pending_cm_ev) {
+                total_commit_ms += event_ms(ev_cm0.handle, ev_cm1.handle);
+                pending_cm_ev = false;
+            }
+        };
+
         while (anchor != eos && anchor != eot && int(out.size()) < limit) {
             int verify_pos = prefix_.position();
             int cap_rem = plan_.capacity - verify_pos;
@@ -1808,6 +1838,10 @@ public:
                 plan_.validate(verify_pos, std::span<const int>(&anchor, 1));
             }
             if (cap_rem < draft_block) {
+                if (pending_rb_ev || pending_cm_ev) {
+                    HIP(hipStreamSynchronize(stream_.handle));
+                    harvest_deferred();
+                }
                 // Near exact context capacity boundary: fall back cleanly to 1-token steps.
                 while (anchor != eos && anchor != eot && int(out.size()) < limit) {
                     prefix_.forward(std::span<const int>(&anchor, 1),
@@ -1824,53 +1858,87 @@ public:
             }
 
             auto c0 = std::chrono::steady_clock::now();
-            DFlashTiming dt{};
-            std::vector<int> drafts;
-            if (forced_cycles && size_t(cycles) < forced_cycles->size()) {
-                drafts = (*forced_cycles)[size_t(cycles)];
-                if (int(drafts.size()) != draft_block - 1)
-                    throw std::invalid_argument("forced_cycles entry size mismatch");
-            } else {
-                drafts = drafter.draft_block(stream_.handle, anchor, draft_block,
-                                             stats ? &dt : nullptr);
-            }
-            sum_fwd_ms += dt.fwd_ms;
-            sum_head_ms += dt.head_ms;
-            sum_sel_ms += dt.selector_ms;
-
+            bool is_forced = forced_cycles && size_t(cycles) < forced_cycles->size();
+            bool need_swa_backup = (verify_pos + draft_block > plan_.ring);
             std::vector<int> verify_ids(static_cast<size_t>(draft_block));
             verify_ids[0] = anchor;
-            for (int j = 0; j < draft_block - 1; ++j)
-                verify_ids[size_t(j + 1)] = drafts[size_t(j)];
+            int32_t *preds = h_dflash_preds_.as<int32_t>();
 
-            bool need_swa_backup = (verify_pos + draft_block > plan_.ring);
-            if (need_swa_backup) {
-                hipLaunchKernelGGL(dflash_backup_swa_slots_kernel,
-                                   dim3(unsigned(draft_block),
-                                        unsigned(WorkspacePlan::kLocalLayers * 2)),
-                                   dim3(128), 0, stream_.handle, kv_local, layer_stride_u32,
-                                   verify_pos, plan_.ring, d_dflash_swa_backup_.as<uint32_t>());
-            }
+            if (is_forced) {
+                const auto &drafts = (*forced_cycles)[size_t(cycles)];
+                if (int(drafts.size()) != draft_block - 1)
+                    throw std::invalid_argument("forced_cycles entry size mismatch");
+                for (int j = 0; j < draft_block - 1; ++j)
+                    verify_ids[size_t(j + 1)] = drafts[size_t(j)];
+                if (need_swa_backup) {
+                    hipLaunchKernelGGL(dflash_backup_swa_slots_kernel,
+                                       dim3(unsigned(draft_block),
+                                            unsigned(WorkspacePlan::kLocalLayers * 2)),
+                                       dim3(128), 0, stream_.handle, kv_local, layer_stride_u32,
+                                       verify_pos, plan_.ring, d_dflash_swa_backup_.as<uint32_t>());
+                }
+                if (stats)
+                    HIP(hipEventRecord(ev_v0.handle, stream_.handle));
+                prefix_.forward(verify_ids, [&](int p, std::span<const int> ids) {
+                    return forward_chunk(p, ids, true, nullptr, d_taps,
+                                         d_dflash_batch_preds_.as<int32_t>());
+                });
+                if (stats)
+                    HIP(hipEventRecord(ev_v1.handle, stream_.handle));
+                HIP(hipMemcpyAsync(preds, d_dflash_batch_preds_.ptr,
+                                   size_t(draft_block) * sizeof(int32_t), hipMemcpyDeviceToHost,
+                                   stream_.handle));
+                HIP(hipStreamSynchronize(stream_.handle));
+                if (stats) {
+                    harvest_deferred();
+                    sum_verify_ms += event_ms(ev_v0.handle, ev_v1.handle);
+                }
+            } else {
+                drafter.draft_block_async(stream_.handle, anchor, draft_block,
+                                          stats ? &dev_ev : nullptr);
+                hipLaunchKernelGGL(dflash_pack_verify_ids_kernel, dim3(1), dim3(64), 0,
+                                   stream_.handle, int32_t(anchor), drafter.draft_out_dev(),
+                                   draft_block, scratch_ptr<int32_t>(ws_.off_ids));
+                if (need_swa_backup) {
+                    hipLaunchKernelGGL(dflash_backup_swa_slots_kernel,
+                                       dim3(unsigned(draft_block),
+                                            unsigned(WorkspacePlan::kLocalLayers * 2)),
+                                       dim3(128), 0, stream_.handle, kv_local, layer_stride_u32,
+                                       verify_pos, plan_.ring, d_dflash_swa_backup_.as<uint32_t>());
+                }
+                if (stats)
+                    HIP(hipEventRecord(ev_v0.handle, stream_.handle));
+                bool verify_ok = false;
+                try {
+                    verify_ok = forward_chunk(verify_pos, {}, true, nullptr, d_taps,
+                                              d_dflash_batch_preds_.as<int32_t>(), true,
+                                              draft_block);
+                } catch (...) {
+                    prefix_.reset();
+                    throw;
+                }
+                if (stats)
+                    HIP(hipEventRecord(ev_v1.handle, stream_.handle));
+                HIP(hipMemcpyAsync(h_dflash_drafts_.ptr, drafter.draft_out_dev(),
+                                   size_t(draft_block - 1) * sizeof(int32_t), hipMemcpyDeviceToHost,
+                                   stream_.handle));
+                HIP(hipMemcpyAsync(preds, d_dflash_batch_preds_.ptr,
+                                   size_t(draft_block) * sizeof(int32_t), hipMemcpyDeviceToHost,
+                                   stream_.handle));
+                HIP(hipStreamSynchronize(stream_.handle));
 
-            if (stats)
-                HIP(hipEventRecord(ev_v0.handle, stream_.handle));
-            prefix_.forward(verify_ids, [&](int p, std::span<const int> ids) {
-                return forward_chunk(p, ids, true, nullptr, d_taps,
-                                     d_dflash_batch_preds_.as<int32_t>());
-            });
-            if (stats)
-                HIP(hipEventRecord(ev_v1.handle, stream_.handle));
+                const int32_t *h_drafts = h_dflash_drafts_.as<int32_t>();
+                for (int j = 0; j < draft_block - 1; ++j)
+                    verify_ids[size_t(j + 1)] = int(h_drafts[j]);
+                prefix_.forward(verify_ids, [&](int, std::span<const int>) { return verify_ok; });
 
-            std::vector<int32_t> preds(size_t(draft_block), 0);
-            HIP(hipMemcpyAsync(preds.data(), d_dflash_batch_preds_.ptr,
-                               size_t(draft_block) * sizeof(int32_t), hipMemcpyDeviceToHost,
-                               stream_.handle));
-            HIP(hipStreamSynchronize(stream_.handle));
-
-            if (stats) {
-                float vms = 0.0f;
-                HIP(hipEventElapsedTime(&vms, ev_v0.handle, ev_v1.handle));
-                sum_verify_ms += double(vms);
+                if (stats) {
+                    harvest_deferred();
+                    sum_fwd_ms += event_ms(dev_ev.ev_start.handle, dev_ev.ev_fwd.handle);
+                    sum_head_ms += event_ms(dev_ev.ev_fwd.handle, dev_ev.ev_head.handle);
+                    sum_sel_ms += event_ms(dev_ev.ev_head.handle, dev_ev.ev_sel.handle);
+                    sum_verify_ms += event_ms(ev_v0.handle, ev_v1.handle);
+                }
             }
 
             int n_match = 0;
@@ -1907,19 +1975,24 @@ public:
                 }
                 if (stats) {
                     HIP(hipEventRecord(ev_rb1.handle, stream_.handle));
-                    HIP(hipEventSynchronize(ev_rb1.handle));
-                    float rb_ms = 0.0f;
-                    HIP(hipEventElapsedTime(&rb_ms, ev_rb0.handle, ev_rb1.handle));
-                    sum_rollback_ms += double(rb_ms);
+                    pending_rb_ev = true;
                 }
             }
-            double cm = 0.0;
-            drafter.commit_context(stream_.handle, d_taps, kv_commit, stats ? &cm : nullptr);
-            total_commit_ms += cm;
+            if (stats)
+                HIP(hipEventRecord(ev_cm0.handle, stream_.handle));
+            drafter.commit_context(stream_.handle, d_taps, kv_commit, nullptr);
+            if (stats) {
+                HIP(hipEventRecord(ev_cm1.handle, stream_.handle));
+                pending_cm_ev = true;
+            }
 
             auto c1 = std::chrono::steady_clock::now();
             cycle_times_ms.push_back(std::chrono::duration<double, std::milli>(c1 - c0).count());
             ++cycles;
+        }
+        if (pending_rb_ev || pending_cm_ev) {
+            HIP(hipStreamSynchronize(stream_.handle));
+            harvest_deferred();
         }
         auto t_end = std::chrono::steady_clock::now();
 

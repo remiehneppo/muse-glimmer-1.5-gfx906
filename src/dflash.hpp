@@ -21,6 +21,10 @@ struct DFlashTiming {
     double total_ms = 0.0;
 };
 
+struct DFlashTimingEvents {
+    Event ev_start, ev_fwd, ev_head, ev_sel;
+};
+
 struct DFlashTrace {
     int block_size = 16;
     std::vector<float> embed;
@@ -187,16 +191,8 @@ public:
             max_nb = std::max(max_nb, size_t(it.entry->nbytes));
         }
 
-        struct PinnedStage {
-            void *ptr = nullptr;
-            explicit PinnedStage(size_t nbytes) { HIP(hipHostMalloc(&ptr, nbytes, 0)); }
-            ~PinnedStage() {
-                if (ptr)
-                    (void)hipHostFree(ptr);
-            }
-            PinnedStage(const PinnedStage &) = delete;
-            PinnedStage &operator=(const PinnedStage &) = delete;
-        } stage(max_nb);
+        PinnedBuffer stage;
+        stage.allocate(max_nb);
         for (const auto &it : items) {
             cnt.read_tensor(*it.entry, stage.ptr, verify_tensor_sha);
             HIP(hipMemcpyAsync(w_base + it.dev_off, stage.ptr, size_t(it.entry->nbytes),
@@ -225,12 +221,25 @@ public:
         }
 
         allocate_scratch();
+        h_state_.allocate(2u * sizeof(int32_t));
         HIP(hipStreamSynchronize(stream));
     }
+
+    DFlashDrafter(const DFlashDrafter &) = delete;
+    DFlashDrafter &operator=(const DFlashDrafter &) = delete;
+    ~DFlashDrafter() { destroy_graphs(); }
 
     void reset() { ctx_len_ = 0; }
     int ctx_len() const { return ctx_len_; }
     size_t vram_bytes() const { return weights_bytes_ + kv_bytes_ + scratch_bytes_; }
+    const int32_t *draft_out_dev() const { return d_draft_out_; }
+    int graph_captures() const { return graph_captures_; }
+    int graph_replays() const { return graph_replays_; }
+    void set_graph_enabled(bool enabled) {
+        if (!enabled)
+            destroy_graphs();
+        graph_enabled_ = enabled;
+    }
 
     void commit_context(hipStream_t stream, const uint16_t *d_taps_bf16, int count,
                         double *elapsed_ms = nullptr) {
@@ -276,10 +285,111 @@ public:
         }
     }
 
+    void draft_block_async(hipStream_t stream, int anchor_token, int block_size,
+                           DFlashTimingEvents *events = nullptr) {
+        int bidx = block_index(block_size);
+        int ctx_count = std::min(ctx_len_, kWindow);
+        int splits = dflash_attn_splits(ctx_count + block_size);
+        int sidx = split_index(splits);
+
+        auto *hs = h_state_.as<int32_t>();
+        hs[0] = int32_t(anchor_token);
+        hs[1] = int32_t(ctx_len_);
+        HIP(hipMemcpyAsync(d_state_, h_state_.ptr, 2u * sizeof(int32_t), hipMemcpyHostToDevice,
+                           stream));
+
+        auto enqueue_eager = [&]() {
+            if (events)
+                HIP(hipEventRecord(events->ev_start.handle, stream));
+            enqueue_draft_fwd(stream, block_size, splits);
+            if (events)
+                HIP(hipEventRecord(events->ev_fwd.handle, stream));
+            enqueue_draft_head(stream, block_size);
+            if (events)
+                HIP(hipEventRecord(events->ev_head.handle, stream));
+            enqueue_draft_sel(stream, block_size);
+            if (events)
+                HIP(hipEventRecord(events->ev_sel.handle, stream));
+        };
+
+        if (graph_enabled_ && !graph_failed_) {
+            GraphSlot &slot = graphs_[bidx][sidx];
+            if (!events) {
+                if (!slot.full && !capture_graph(stream, slot.full, [&]() {
+                        enqueue_draft_fwd(stream, block_size, splits);
+                        enqueue_draft_head(stream, block_size);
+                        enqueue_draft_sel(stream, block_size);
+                    })) {
+                    enqueue_eager();
+                    return;
+                }
+                hipError_t lerr = hipGraphLaunch(slot.full, stream);
+                if (lerr != hipSuccess) {
+                    destroy_graphs();
+                    graph_failed_ = true;
+                    (void)hipGetLastError();
+                    enqueue_eager();
+                    return;
+                }
+                ++graph_replays_;
+                return;
+            }
+            if ((!slot.fwd && !capture_graph(stream, slot.fwd, [&]() {
+                     enqueue_draft_fwd(stream, block_size, splits);
+                 })) ||
+                (!slot.sel && !capture_graph(stream, slot.sel, [&]() {
+                     enqueue_draft_sel(stream, block_size);
+                 }))) {
+                enqueue_eager();
+                return;
+            }
+            HIP(hipEventRecord(events->ev_start.handle, stream));
+            hipError_t lerr = hipGraphLaunch(slot.fwd, stream);
+            if (lerr == hipSuccess) {
+                HIP(hipEventRecord(events->ev_fwd.handle, stream));
+                enqueue_draft_head(stream, block_size);
+                HIP(hipEventRecord(events->ev_head.handle, stream));
+                lerr = hipGraphLaunch(slot.sel, stream);
+            }
+            if (lerr != hipSuccess) {
+                destroy_graphs();
+                graph_failed_ = true;
+                (void)hipGetLastError();
+                enqueue_eager();
+                return;
+            }
+            HIP(hipEventRecord(events->ev_sel.handle, stream));
+            ++graph_replays_;
+            return;
+        }
+
+        enqueue_eager();
+    }
+
     std::vector<int> draft_block(hipStream_t stream, int anchor_token, int block_size,
                                  DFlashTiming *timing = nullptr, DFlashTrace *trace = nullptr) {
-        if (block_size != 16 && block_size != 8)
-            throw std::invalid_argument("draft block_size must be 16 or 8");
+        (void)block_index(block_size);
+        int slots = block_size - 1;
+        if (!trace) {
+            DFlashTimingEvents evs;
+            draft_block_async(stream, anchor_token, block_size, timing ? &evs : nullptr);
+            std::vector<int32_t> h_draft(size_t(slots), 0);
+            HIP(hipMemcpyAsync(h_draft.data(), d_draft_out_, size_t(slots) * sizeof(int32_t),
+                               hipMemcpyDeviceToHost, stream));
+            HIP(hipStreamSynchronize(stream));
+            if (timing) {
+                auto ms = [](hipEvent_t a, hipEvent_t b) {
+                    float v = 0.0f;
+                    HIP(hipEventElapsedTime(&v, a, b));
+                    return double(v);
+                };
+                timing->fwd_ms = ms(evs.ev_start.handle, evs.ev_fwd.handle);
+                timing->head_ms = ms(evs.ev_fwd.handle, evs.ev_head.handle);
+                timing->selector_ms = ms(evs.ev_head.handle, evs.ev_sel.handle);
+                timing->total_ms = ms(evs.ev_start.handle, evs.ev_sel.handle);
+            }
+            return std::vector<int>(h_draft.begin(), h_draft.end());
+        }
 
         Event ev_start, ev_fwd, ev_head, ev_sel;
         if (timing)
@@ -292,11 +402,9 @@ public:
 
         hipLaunchKernelGGL(dflash_embed_bf16_kernel, dim3(kHidden / 256, block_size), dim3(256), 0,
                            stream, embed_codes_, embed_meta_, d_ids_, unsigned(kHidden), d_h_);
-        if (trace) {
-            trace->block_size = block_size;
-            trace->embed = copy_bf16_as_f32(stream, d_h_, size_t(block_size) * kHidden);
-            trace->layers.assign(kNumLayers, {});
-        }
+        trace->block_size = block_size;
+        trace->embed = copy_bf16_as_f32(stream, d_h_, size_t(block_size) * kHidden);
+        trace->layers.assign(kNumLayers, {});
 
         float attn_scale = 1.0f / std::sqrt(float(kHeadDim));
         for (int i = 0; i < kNumLayers; ++i) {
@@ -362,21 +470,19 @@ public:
                                dim3((size_t(block_size) * kHidden + 255) / 256), dim3(256), 0,
                                stream, d_h_, d_conv_out_, size_t(block_size) * kHidden);
 
-            if (trace)
-                trace->layers[size_t(i)] = copy_bf16_as_f32(stream, d_h_, size_t(block_size) * kHidden);
+            trace->layers[size_t(i)] = copy_bf16_as_f32(stream, d_h_, size_t(block_size) * kHidden);
         }
 
         hipLaunchKernelGGL(dflash_rmsnorm_bf16_kernel, dim3(block_size), dim3(256), 0, stream, d_h_,
                            final_norm_, unsigned(kHidden), kRmsEps, d_h_norm_);
         if (timing)
             HIP(hipEventRecord(ev_fwd.handle, stream));
-        if (trace)
-            trace->final_norm = copy_bf16_as_f32(stream, d_h_norm_, size_t(block_size) * kHidden);
+        trace->final_norm = copy_bf16_as_f32(stream, d_h_norm_, size_t(block_size) * kHidden);
 
-        int slots = block_size - 1;
         const uint16_t *pred_h = d_h_norm_ + kHidden;
-        launch_w4a16_projection<false, kProjectionRows>(stream, lm_head_codes_, lm_head_meta_, pred_h, kHidden,
-                                       unsigned(slots), kVocab, kHidden, d_logits_, kVocab);
+        launch_w4a16_projection<false, kProjectionRows>(
+            stream, lm_head_codes_, lm_head_meta_, pred_h, kHidden, unsigned(slots), kVocab,
+            kHidden, d_logits_, kVocab);
         if (timing)
             HIP(hipEventRecord(ev_head.handle, stream));
 
@@ -388,9 +494,8 @@ public:
         hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_topk_merge_and_select_kernel<kSelectorTopK>),
                            dim3(1), dim3(256), 0, stream, d_topk_vals_, d_topk_ids_,
                            unsigned(kTopkChunks), unsigned(slots), int32_t(anchor_token), d_h_sel_,
-                           sel_pred_, sel_succ_, unsigned(kSelectorRank),
-                           trace ? d_cand_ids_ : nullptr, trace ? d_unary_logits_ : nullptr,
-                           d_draft_out_);
+                           sel_pred_, sel_succ_, unsigned(kSelectorRank), d_cand_ids_,
+                           d_unary_logits_, d_draft_out_);
         if (timing)
             HIP(hipEventRecord(ev_sel.handle, stream));
 
@@ -412,18 +517,16 @@ public:
         }
 
         std::vector<int> out(h_draft.begin(), h_draft.end());
-        if (trace) {
-            trace->logits.resize(size_t(slots) * kVocab);
-            HIP(hipMemcpy(trace->logits.data(), d_logits_, trace->logits.size() * sizeof(float),
-                          hipMemcpyDeviceToHost));
-            trace->cand_ids.resize(size_t(slots) * kSelectorTopK);
-            HIP(hipMemcpy(trace->cand_ids.data(), d_cand_ids_,
-                          trace->cand_ids.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
-            trace->unary_logits.resize(size_t(slots) * kSelectorTopK);
-            HIP(hipMemcpy(trace->unary_logits.data(), d_unary_logits_,
-                          trace->unary_logits.size() * sizeof(float), hipMemcpyDeviceToHost));
-            trace->drafts = out;
-        }
+        trace->logits.resize(size_t(slots) * kVocab);
+        HIP(hipMemcpy(trace->logits.data(), d_logits_, trace->logits.size() * sizeof(float),
+                      hipMemcpyDeviceToHost));
+        trace->cand_ids.resize(size_t(slots) * kSelectorTopK);
+        HIP(hipMemcpy(trace->cand_ids.data(), d_cand_ids_,
+                      trace->cand_ids.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
+        trace->unary_logits.resize(size_t(slots) * kSelectorTopK);
+        HIP(hipMemcpy(trace->unary_logits.data(), d_unary_logits_,
+                      trace->unary_logits.size() * sizeof(float), hipMemcpyDeviceToHost));
+        trace->drafts = out;
         return out;
     }
 
@@ -463,13 +566,190 @@ private:
     const uint16_t *sel_succ_ = nullptr;
     Layer layers_[kNumLayers]{};
 
+    struct GraphSlot {
+        hipGraphExec_t full = nullptr;
+        hipGraphExec_t fwd = nullptr;
+        hipGraphExec_t sel = nullptr;
+    };
+
     Buffer d_weights_;
     Buffer d_kv_cache_;
     Buffer d_scratch_;
+    PinnedBuffer h_state_;
+    GraphSlot graphs_[3][3]{};
+    bool graph_enabled_ = true;
+    bool graph_failed_ = false;
+    int graph_captures_ = 0;
+    int graph_replays_ = 0;
     size_t weights_bytes_ = 0;
     size_t kv_bytes_ = 0;
     size_t scratch_bytes_ = 0;
     int ctx_len_ = 0;
+
+    static int block_index(int block_size) {
+        if (block_size == 4)
+            return 0;
+        if (block_size == 8)
+            return 1;
+        if (block_size == 16)
+            return 2;
+        throw std::invalid_argument("draft block_size must be 4, 8, or 16");
+    }
+
+    static int split_index(int splits) {
+        if (splits == 1)
+            return 0;
+        if (splits == 8)
+            return 1;
+        return 2;
+    }
+
+    void destroy_graphs() {
+        for (int b = 0; b < 3; ++b) {
+            for (int s = 0; s < 3; ++s) {
+                auto &g = graphs_[b][s];
+                if (g.full) {
+                    (void)hipGraphExecDestroy(g.full);
+                    g.full = nullptr;
+                }
+                if (g.fwd) {
+                    (void)hipGraphExecDestroy(g.fwd);
+                    g.fwd = nullptr;
+                }
+                if (g.sel) {
+                    (void)hipGraphExecDestroy(g.sel);
+                    g.sel = nullptr;
+                }
+            }
+        }
+    }
+
+    template <typename Fn>
+    bool capture_graph(hipStream_t stream, hipGraphExec_t &slot_exec, Fn &&enqueue_fn) {
+        hipGraph_t graph = nullptr;
+        hipError_t err = hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal);
+        if (err == hipSuccess) {
+            enqueue_fn();
+            err = hipStreamEndCapture(stream, &graph);
+        }
+        if (err == hipSuccess && graph != nullptr) {
+            err = hipGraphInstantiate(&slot_exec, graph, nullptr, nullptr, 0);
+            (void)hipGraphDestroy(graph);
+            graph = nullptr;
+        } else if (graph != nullptr) {
+            (void)hipGraphDestroy(graph);
+            graph = nullptr;
+        }
+        if (err != hipSuccess || !slot_exec) {
+            destroy_graphs();
+            graph_failed_ = true;
+            (void)hipGetLastError();
+            return false;
+        }
+        ++graph_captures_;
+        return true;
+    }
+
+    void enqueue_draft_fwd(hipStream_t stream, int block_size, int splits) {
+        const int32_t *d_anchor = d_state_;
+        const int32_t *d_ctx_pos = d_state_ + 1;
+        hipLaunchKernelGGL(dflash_prepare_draft_ids_kernel, dim3(1), dim3(64), 0, stream, d_anchor,
+                           int32_t(kMaskTokenId), block_size, d_ids_);
+        hipLaunchKernelGGL(dflash_embed_bf16_kernel, dim3(kHidden / 256, block_size), dim3(256), 0,
+                           stream, embed_codes_, embed_meta_, d_ids_, unsigned(kHidden), d_h_);
+
+        float attn_scale = 1.0f / std::sqrt(float(kHeadDim));
+        for (int i = 0; i < kNumLayers; ++i) {
+            const auto &L = layers_[i];
+            hipLaunchKernelGGL(dflash_rmsnorm_bf16_kernel, dim3(block_size), dim3(256), 0, stream,
+                               d_h_, L.in_norm, unsigned(kHidden), kRmsEps, d_h_norm_);
+            launch_bf16_linear<true>(stream, L.attn_conv_proj, d_h_norm_, kHidden,
+                                     unsigned(block_size), kConvProjDim, kHidden, d_conv_proj_,
+                                     kConvProjDim);
+            hipLaunchKernelGGL(dflash_conv2_bf16_kernel, dim3(kHidden / 256, block_size), dim3(256),
+                               0, stream, d_h_norm_, L.attn_conv_base, d_conv_proj_,
+                               unsigned(kHidden), 0u, d_conv_out_);
+
+            launch_w4a16_projection<true, kProjectionRows>(
+                stream, L.qkv_codes, L.qkv_meta, d_conv_out_, kHidden, unsigned(block_size),
+                kQkvDim, kHidden, d_qkv_, kQkvDim);
+
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_head_norm_rope_bf16_kernel<false>),
+                               dim3(kQHeads, block_size), dim3(64), 0, stream, d_qkv_, L.q_norm,
+                               unsigned(kQHeads), 0, kWindow, kRmsEps, kRopeTheta, d_q_,
+                               unsigned(kQkvDim), d_ctx_pos);
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_head_norm_rope_bf16_kernel<false>),
+                               dim3(kKvHeads, block_size), dim3(64), 0, stream, d_qkv_ + kQDim,
+                               L.k_norm, unsigned(kKvHeads), 0, kWindow, kRmsEps, kRopeTheta, d_k_,
+                               unsigned(kQkvDim), d_ctx_pos);
+
+            launch_dflash_attn_bf16(stream, d_q_, L.k_ring, L.v_ring, d_k_,
+                                    d_qkv_ + kQDim + kKvDim, 0, block_size, kWindow,
+                                    unsigned(kQHeads), unsigned(kKvHeads), unsigned(kQkvDim),
+                                    attn_scale, d_attn_pm_, d_attn_pl_, d_attn_po_, d_attn_,
+                                    d_ctx_pos, splits);
+
+            launch_w4a16_projection<true, kProjectionRows>(
+                stream, L.o_codes, L.o_meta, d_attn_, kQDim, unsigned(block_size), kHidden, kQDim,
+                d_delta_, kHidden);
+            hipLaunchKernelGGL(dflash_conv2_bf16_kernel, dim3(kHidden / 256, block_size), dim3(256),
+                               0, stream, d_delta_, L.attn_conv_base, d_conv_proj_,
+                               unsigned(kHidden), 1u, d_conv_out_);
+            hipLaunchKernelGGL(dflash_add_bf16_kernel,
+                               dim3((size_t(block_size) * kHidden + 255) / 256), dim3(256), 0,
+                               stream, d_h_, d_conv_out_, size_t(block_size) * kHidden);
+
+            hipLaunchKernelGGL(dflash_rmsnorm_bf16_kernel, dim3(block_size), dim3(256), 0, stream,
+                               d_h_, L.post_attn_norm, unsigned(kHidden), kRmsEps, d_h_norm_);
+            launch_bf16_linear<true>(stream, L.mlp_conv_proj, d_h_norm_, kHidden,
+                                     unsigned(block_size), kConvProjDim, kHidden, d_conv_proj_,
+                                     kConvProjDim);
+            hipLaunchKernelGGL(dflash_conv2_bf16_kernel, dim3(kHidden / 256, block_size), dim3(256),
+                               0, stream, d_h_norm_, L.mlp_conv_base, d_conv_proj_,
+                               unsigned(kHidden), 0u, d_conv_out_);
+
+            launch_w4a16_projection<true, kProjectionRows>(
+                stream, L.gu_codes, L.gu_meta, d_conv_out_, kHidden, unsigned(block_size), kGateUp,
+                kHidden, d_gate_up_, kGateUp);
+            hipLaunchKernelGGL(dflash_swiglu_bf16_kernel, dim3((kInter + 255) / 256, block_size),
+                               dim3(256), 0, stream, d_gate_up_, unsigned(kInter), d_swiglu_);
+            launch_w4a16_projection<true, kProjectionRows>(
+                stream, L.dn_codes, L.dn_meta, d_swiglu_, kInter, unsigned(block_size), kHidden,
+                kInter, d_delta_, kHidden);
+            hipLaunchKernelGGL(dflash_conv2_bf16_kernel, dim3(kHidden / 256, block_size), dim3(256),
+                               0, stream, d_delta_, L.mlp_conv_base, d_conv_proj_,
+                               unsigned(kHidden), 1u, d_conv_out_);
+            hipLaunchKernelGGL(dflash_add_bf16_kernel,
+                               dim3((size_t(block_size) * kHidden + 255) / 256), dim3(256), 0,
+                               stream, d_h_, d_conv_out_, size_t(block_size) * kHidden);
+        }
+
+        hipLaunchKernelGGL(dflash_rmsnorm_bf16_kernel, dim3(block_size), dim3(256), 0, stream, d_h_,
+                           final_norm_, unsigned(kHidden), kRmsEps, d_h_norm_);
+    }
+
+    void enqueue_draft_head(hipStream_t stream, int block_size) {
+        int slots = block_size - 1;
+        const uint16_t *pred_h = d_h_norm_ + kHidden;
+        launch_w4a16_projection<false, kProjectionRows>(
+            stream, lm_head_codes_, lm_head_meta_, pred_h, kHidden, unsigned(slots), kVocab,
+            kHidden, d_logits_, kVocab);
+    }
+
+    void enqueue_draft_sel(hipStream_t stream, int block_size) {
+        int slots = block_size - 1;
+        const uint16_t *pred_h = d_h_norm_ + kHidden;
+        launch_bf16_linear<true>(stream, sel_proj_, pred_h, kHidden, unsigned(slots), kSelectorRank,
+                                 kHidden, d_h_sel_, kSelectorRank);
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_topk_stage1_kernel<kSelectorTopK>),
+                           dim3(kTopkChunks, slots), dim3(256), 0, stream, d_logits_,
+                           unsigned(kVocab), d_topk_vals_, d_topk_ids_);
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_topk_merge_and_select_kernel<kSelectorTopK>),
+                           dim3(1), dim3(256), 0, stream, d_topk_vals_, d_topk_ids_,
+                           unsigned(kTopkChunks), unsigned(slots), int32_t(0), d_h_sel_, sel_pred_,
+                           sel_succ_, unsigned(kSelectorRank), nullptr, nullptr, d_draft_out_,
+                           d_state_);
+    }
 
     uint16_t *d_h_ = nullptr;
     uint16_t *d_ctx_h_ = nullptr;
@@ -494,6 +774,7 @@ private:
     float *d_unary_logits_ = nullptr;
     int32_t *d_ids_ = nullptr;
     int32_t *d_draft_out_ = nullptr;
+    int32_t *d_state_ = nullptr;
 
     void allocate_scratch() {
         size_t off = 0;
@@ -530,6 +811,7 @@ private:
         size_t o_ul = alloc(size_t(kMaxBlock - 1) * kSelectorTopK * sizeof(float));
         size_t o_ids = alloc(size_t(kMaxBlock) * sizeof(int32_t));
         size_t o_dout = alloc(size_t(kMaxBlock - 1) * sizeof(int32_t));
+        size_t o_state = alloc(2u * sizeof(int32_t));
 
         scratch_bytes_ = align_up(off);
         d_scratch_.allocate(scratch_bytes_);
@@ -558,6 +840,7 @@ private:
         d_unary_logits_ = reinterpret_cast<float *>(ptr(o_ul));
         d_ids_ = reinterpret_cast<int32_t *>(ptr(o_ids));
         d_draft_out_ = reinterpret_cast<int32_t *>(ptr(o_dout));
+        d_state_ = reinterpret_cast<int32_t *>(ptr(o_state));
     }
 
     static std::vector<float> copy_bf16_as_f32(hipStream_t stream, const uint16_t *dev_bf16,

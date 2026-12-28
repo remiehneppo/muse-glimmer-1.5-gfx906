@@ -1298,8 +1298,8 @@ int main(int argc, char **argv) {
                 engine.reset();
                 auto ref_b16 = engine.generate_tokens(ids, max_tokens, SamplerConfig{});
 
-                // 3. Normal DFlash block=16 and block=8 parity
-                DFlashStats st16{}, st8{};
+                // 3. Normal DFlash block=16, block=8, and block=4 parity
+                DFlashStats st16{}, st8{}, st4{};
                 auto out16 =
                     engine.generate_tokens_dflash(drafter, ids, max_tokens, 16, SamplerConfig{}, &st16);
                 if (out16 != ref_b16)
@@ -1308,6 +1308,12 @@ int main(int argc, char **argv) {
                     engine.generate_tokens_dflash(drafter, ids, max_tokens, 8, SamplerConfig{}, &st8);
                 if (out8 != ref_b16)
                     throw std::runtime_error("DFlash block=8 greedy parity mismatch");
+                auto out4 =
+                    engine.generate_tokens_dflash(drafter, ids, max_tokens, 4, SamplerConfig{}, &st4);
+                if (out4 != ref_b16)
+                    throw std::runtime_error("DFlash block=4 greedy parity mismatch");
+                if (drafter.graph_replays() <= 0)
+                    throw std::runtime_error("DFlash HIP Graph did not replay");
 
                 // 4. Forced edge cases: immediate reject (0), mid-block reject (4), full accept (15)
                 if (ref_b16.size() >= 20) {
@@ -1366,7 +1372,11 @@ int main(int argc, char **argv) {
                 print_dflash_stats_json(std::cout, st16, true);
                 std::cout << ",\"block8\":";
                 print_dflash_stats_json(std::cout, st8, true);
-                std::cout << ",\"ring_wrap_2048_exact\":true"
+                std::cout << ",\"block4\":";
+                print_dflash_stats_json(std::cout, st4, true);
+                std::cout << ",\"drafter_graph_captures\":" << drafter.graph_captures()
+                          << ",\"drafter_graph_replays\":" << drafter.graph_replays()
+                          << ",\"ring_wrap_2048_exact\":true"
                           << ",\"ring_wrap_cycles\":" << sr.cycles
                           << ",\"forced_cases_exact\":true}\n";
                 return 0;
