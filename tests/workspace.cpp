@@ -22,7 +22,7 @@ int main() {
         assert(w.off_decode_tok + 4 <= w.off_rope_freq);
         assert(w.off_rope_freq + 64 * 8 <= w.off_stage_base);
         // Ensure attention sub-arena non-overlap
-        assert(w.split_states == 64 * 32 * 4);
+        assert(w.split_states == 32 * 16 * 64);
         assert(w.off_qkvg + 64 * 8704 * 4 <= w.off_q);
         assert(w.off_q + 64 * 4096 * 4 <= w.off_attn_out);
         assert(w.off_attn_out + 64 * 4096 * 4 <= w.off_splitk_m);
@@ -78,6 +78,25 @@ int main() {
         assert(w128k_q4.split_states == 32 * 128);
         auto w128k_fp16 = WorkspacePlan::create(Plan(131072, 1), weights, KvMode::Fp16);
         assert(w128k_fp16.split_states == 32 * 256);
+
+        // chunk=16 verify batching: split_states must hold up to 16 * max_decode_splits per head.
+        auto w8k_c16 = WorkspacePlan::create(Plan(8192, 16), weights, KvMode::GlobalQ4);
+        assert(w8k_c16.split_states == 32 * 16 * 64);
+        assert(w8k_c16.off_splitk_o + w8k_c16.split_states * 128 * 4 <= w8k_c16.off_o_out);
+        assert(w8k_c16.off_o_out + 16 * 6656 * 4 <= w8k_c16.scratch_bytes);
+        assert(w8k_c16.total_required_bytes() < (16ULL << 30));
+
+        auto w32k_c16 = WorkspacePlan::create(Plan(32768, 16), weights, KvMode::GlobalQ4);
+        assert(w32k_c16.split_states == 32 * 16 * 128);
+        assert(w32k_c16.off_splitk_o + w32k_c16.split_states * 128 * 4 <= w32k_c16.off_o_out);
+        assert(w32k_c16.off_o_out + 16 * 6656 * 4 <= w32k_c16.scratch_bytes);
+        assert(w32k_c16.total_required_bytes() < (17ULL << 30));
+
+        auto w128k_c16 = WorkspacePlan::create(Plan(131072, 16), weights, KvMode::GlobalQ4);
+        assert(w128k_c16.split_states == 32 * 16 * 128);
+        assert(w128k_c16.off_splitk_o + w128k_c16.split_states * 128 * 4 <= w128k_c16.off_o_out);
+        assert(w128k_c16.off_o_out + 16 * 6656 * 4 <= w128k_c16.scratch_bytes);
+        assert(w128k_c16.total_required_bytes() < (18ULL << 30));
         auto w1m_c1 = WorkspacePlan::create(Plan(1 << 20, 1), weights, KvMode::GlobalQ4);
         assert(w1m_c1.split_states == 32 * 512);
         assert(w1m_c1.off_splitk_o + w1m_c1.split_states * 128 * 4 <= w1m_c1.off_o_out);

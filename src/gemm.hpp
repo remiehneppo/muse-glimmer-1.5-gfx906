@@ -491,6 +491,288 @@ void gemm_prefill(const uint32_t *__restrict__ codes, const Params *__restrict__
     }
 }
 
+struct SplitGLinearStore {
+    template <unsigned TileM, unsigned TileN, unsigned RegM, unsigned RegN>
+    __device__ __forceinline__ void operator()(uint32_t *, const float (&acc)[RegM][RegN],
+                                               const float *sx, unsigned m, unsigned n,
+                                               unsigned n_base, unsigned tm, unsigned tn,
+                                               unsigned, unsigned stride_out, float *out) const {
+#pragma unroll
+        for (unsigned rm = 0; rm < RegM; ++rm) {
+            unsigned gm = tm * RegM + rm;
+            if (gm < m) {
+                float scale_x = sx[gm];
+#pragma unroll
+                for (unsigned rn = 0; rn < RegN; ++rn) {
+                    unsigned gn = n_base + tn * RegN + rn;
+                    if (gn < n)
+                        out[size_t(gm) * stride_out + gn] = acc[rm][rn] * scale_x;
+                }
+            }
+        }
+    }
+};
+
+// 2-barrier in-block Split-K GEMM for small-M repacked (weight_group<128>) W4A8 projections.
+// SplitG waves cooperate on one K-group g (exact int32 reduction via each wave's own w_lds[sub_id]),
+// then wave 0 accumulates (dot + sum * offset) * scale in exact g = 0 .. groups - 1 FP32 order.
+// Matches gemm_ref bit-for-bit (memcmp == 0) with zero register spill and Wave64 lockstep.
+template <unsigned TileM, unsigned TileN, unsigned RegM, unsigned RegN,
+          unsigned SplitG, int MinBlocks, int CUnroll = 4, bool Prefetch = false,
+          typename StoreOp = SplitGLinearStore>
+__global__ __launch_bounds__(SplitG * (TileM / RegM) * (TileN / RegN), MinBlocks)
+void gemm_splitg_smallm(const uint32_t *__restrict__ codes, const Params *__restrict__ params,
+                        const uint32_t *__restrict__ a, unsigned stride_a_words,
+                        const int32_t *__restrict__ sums, unsigned stride_sums,
+                        const float *__restrict__ sx, unsigned m, unsigned n, unsigned groups,
+                        float *__restrict__ out, unsigned stride_out,
+                        StoreOp store = StoreOp{}) {
+    static_assert(SplitG == 2 || SplitG == 4);
+    constexpr unsigned ThreadsM = TileM / RegM;
+    constexpr unsigned ThreadsN = TileN / RegN;
+    constexpr unsigned WaveThreads = ThreadsM * ThreadsN;
+    static_assert(WaveThreads == 64);
+    constexpr unsigned SubsPerWave = 4u / SplitG;
+    constexpr unsigned kASt = (TileM == 16) ? 24u : (TileM == 8) ? 12u : TileM;
+    constexpr unsigned kWG = kProjectionRows;
+    constexpr unsigned kALoads = (TileM * 4u) / WaveThreads;
+    constexpr unsigned kWLoads = (TileN * 2u) / WaveThreads;
+    static_assert(TileM * 4u % WaveThreads == 0 || TileM == 8);
+    static_assert(TileN * 2u % WaveThreads == 0);
+    constexpr unsigned kALoadsEff = (TileM * 4u >= WaveThreads) ? kALoads : 1u;
+    constexpr bool kExactA = (TileM * 4u >= WaveThreads);
+
+    unsigned tid = threadIdx.x;
+    unsigned sub_id = tid / WaveThreads;
+    unsigned wtid = tid % WaveThreads;
+    unsigned tm = wtid / ThreadsN;
+    unsigned tn = wtid % ThreadsN;
+    unsigned n_base = blockIdx.x * TileN;
+
+    __shared__ __align__(16) uint32_t a_lds[SplitG][4][4][kASt];
+    __shared__ __align__(16) uint32_t w_lds[SplitG][2][8][TileN];
+
+    unsigned a_lm[kALoadsEff], a_c[kALoadsEff];
+    const uint32_t *a_ptr[kALoadsEff];
+#pragma unroll
+    for (unsigned i = 0; i < kALoadsEff; ++i) {
+        unsigned idx = i * WaveThreads + wtid;
+        unsigned cidx = (kExactA || idx < TileM * 4u) ? idx : 0u;
+        a_lm[i] = cidx / 4u;
+        a_c[i] = cidx % 4u;
+        unsigned gm = (a_lm[i] < m) ? a_lm[i] : (m - 1u);
+        a_ptr[i] = a + size_t(gm) * stride_a_words + size_t(sub_id * SubsPerWave) * 16u + a_c[i] * 4u;
+    }
+
+    unsigned w_c[kWLoads], w_r[kWLoads];
+    const uint32_t *w_ptr[kWLoads];
+#pragma unroll
+    for (unsigned i = 0; i < kWLoads; ++i) {
+        unsigned idx = i * WaveThreads + wtid;
+        unsigned ln = idx / 2u;
+        w_c[i] = idx % 2u;
+        w_r[i] = ln ^ (w_c[i] << (TileN >= 32 ? 4 : 3));
+        w_ptr[i] = codes + size_t(weight_group<kWG>(n_base + ln, groups, 0)) * 32u +
+                   size_t(sub_id * SubsPerWave) * 8u + w_c[i] * 4u;
+    }
+
+    const Params *p_ptr = params + weight_group<kWG>(n_base + tn * RegN, groups, 0);
+    const int32_t *s_ptr = sums + size_t(tm * RegM) * stride_sums;
+
+    auto issue_a = [&](uint4 av[kALoadsEff], unsigned sub_off) {
+#pragma unroll
+        for (unsigned i = 0; i < kALoadsEff; ++i)
+            if (kExactA || (i * WaveThreads + wtid) < TileM * 4u)
+                av[i] = *reinterpret_cast<const uint4 *>(__builtin_assume_aligned(a_ptr[i] + sub_off, 16));
+    };
+    auto issue_w = [&](uint4 wv[kWLoads], unsigned sub_off) {
+#pragma unroll
+        for (unsigned i = 0; i < kWLoads; ++i)
+            wv[i] = *reinterpret_cast<const uint4 *>(__builtin_assume_aligned(w_ptr[i] + sub_off, 16));
+    };
+    auto store_lds = [&](const uint4 av[kALoadsEff], const uint4 wv[kWLoads]) {
+#pragma unroll
+        for (unsigned i = 0; i < kALoadsEff; ++i) {
+            if (kExactA || (i * WaveThreads + wtid) < TileM * 4u) {
+                unsigned c = a_c[i], lm = a_lm[i];
+                a_lds[sub_id][c][0][lm] = av[i].x;
+                a_lds[sub_id][c][1][lm] = av[i].y;
+                a_lds[sub_id][c][2][lm] = av[i].z;
+                a_lds[sub_id][c][3][lm] = av[i].w;
+            }
+        }
+#pragma unroll
+        for (unsigned i = 0; i < kWLoads; ++i) {
+            unsigned c = w_c[i], r = w_r[i];
+            w_lds[sub_id][c][0][r] = wv[i].x & 0x0f0f0f0fu;
+            w_lds[sub_id][c][1][r] = (wv[i].x >> 4) & 0x0f0f0f0fu;
+            w_lds[sub_id][c][2][r] = wv[i].y & 0x0f0f0f0fu;
+            w_lds[sub_id][c][3][r] = (wv[i].y >> 4) & 0x0f0f0f0fu;
+            w_lds[sub_id][c][4][r] = wv[i].z & 0x0f0f0f0fu;
+            w_lds[sub_id][c][5][r] = (wv[i].z >> 4) & 0x0f0f0f0fu;
+            w_lds[sub_id][c][6][r] = wv[i].w & 0x0f0f0f0fu;
+            w_lds[sub_id][c][7][r] = (wv[i].w >> 4) & 0x0f0f0f0fu;
+        }
+    };
+
+    auto load_dot = [&](unsigned c, int32_t dot[RegM][RegN]) {
+        unsigned cw = c >> 1;
+        unsigned jw_base = (c & 1u) << 2;
+        unsigned rw = (tn * RegN) ^ (cw << (TileN >= 32 ? 4 : 3));
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            uint32_t av[RegM], wv[RegN];
+            const uint32_t *ap = &a_lds[sub_id][c][j][tm * RegM];
+            if constexpr (RegM == 1) {
+                av[0] = *ap;
+            } else if constexpr (RegM == 2) {
+                uint2 v2 = *reinterpret_cast<const uint2 *>(ap);
+                av[0] = v2.x;
+                av[1] = v2.y;
+            } else {
+                uint4 v4 = *reinterpret_cast<const uint4 *>(ap);
+                av[0] = v4.x;
+                av[1] = v4.y;
+                av[2] = v4.z;
+                av[3] = v4.w;
+            }
+            const uint32_t *wp = &w_lds[sub_id][cw][jw_base + j][rw];
+            if constexpr (RegN == 2) {
+                uint2 v2 = *reinterpret_cast<const uint2 *>(wp);
+                wv[0] = v2.x;
+                wv[1] = v2.y;
+            } else {
+                uint4 v4 = *reinterpret_cast<const uint4 *>(wp);
+                wv[0] = v4.x;
+                wv[1] = v4.y;
+                wv[2] = v4.z;
+                wv[3] = v4.w;
+            }
+#pragma unroll
+            for (unsigned rm = 0; rm < RegM; ++rm)
+#pragma unroll
+                for (unsigned rn = 0; rn < RegN; ++rn)
+                    dot[rm][rn] = __builtin_amdgcn_sdot4(wv[rn], av[rm], dot[rm][rn], false);
+        }
+    };
+
+    auto compute_sub = [&](int32_t dot[RegM][RegN]) {
+        if constexpr (CUnroll == 2) {
+#pragma clang loop unroll_count(2)
+            for (unsigned c = 0; c < 4; ++c)
+                load_dot(c, dot);
+        } else {
+#pragma unroll
+            for (unsigned c = 0; c < 4; ++c)
+                load_dot(c, dot);
+        }
+    };
+
+    float acc[RegM][RegN];
+#pragma unroll
+    for (unsigned rm = 0; rm < RegM; ++rm)
+#pragma unroll
+        for (unsigned rn = 0; rn < RegN; ++rn)
+            acc[rm][rn] = 0.0f;
+
+    uint4 pf_a[kALoadsEff], pf_w[kWLoads];
+    if constexpr (Prefetch) {
+        issue_a(pf_a, 0u);
+        issue_w(pf_w, 0u);
+    }
+
+#pragma clang loop unroll(disable)
+    for (unsigned g = 0; g < groups; ++g) {
+        int32_t dot[RegM][RegN];
+#pragma unroll
+        for (unsigned rm = 0; rm < RegM; ++rm)
+#pragma unroll
+            for (unsigned rn = 0; rn < RegN; ++rn)
+                dot[rm][rn] = 0;
+
+        if constexpr (Prefetch && SubsPerWave == 2) {
+            store_lds(pf_a, pf_w);
+            issue_a(pf_a, 16u);
+            issue_w(pf_w, 8u);
+            compute_sub(dot);
+            store_lds(pf_a, pf_w);
+            if (g + 1 < groups) {
+                issue_a(pf_a, 64u);
+                issue_w(pf_w, 32u * kWG);
+            }
+            compute_sub(dot);
+        } else if constexpr (Prefetch && SubsPerWave == 1) {
+            store_lds(pf_a, pf_w);
+            if (g + 1 < groups) {
+                issue_a(pf_a, 64u);
+                issue_w(pf_w, 32u * kWG);
+            }
+            compute_sub(dot);
+        } else {
+            for (unsigned s = 0; s < SubsPerWave; ++s) {
+                uint4 av_g[kALoadsEff], wv_g[kWLoads];
+                issue_a(av_g, s * 16u);
+                issue_w(wv_g, s * 8u);
+                store_lds(av_g, wv_g);
+                compute_sub(dot);
+            }
+        }
+
+        // Single Wave64 per sub_id finishes compute_sub in lockstep before writing w_lds[sub_id].
+        if (sub_id > 0) {
+            int32_t *dst = reinterpret_cast<int32_t *>(&w_lds[sub_id][0][0][0]) +
+                           wtid * (RegM * RegN);
+#pragma unroll
+            for (unsigned rm = 0; rm < RegM; ++rm)
+#pragma unroll
+                for (unsigned rn = 0; rn < RegN; ++rn)
+                    dst[rm * RegN + rn] = dot[rm][rn];
+        }
+        __syncthreads();
+        if (sub_id == 0) {
+#pragma unroll
+            for (unsigned w = 1; w < SplitG; ++w) {
+                const int32_t *src = reinterpret_cast<const int32_t *>(&w_lds[w][0][0][0]) +
+                                     wtid * (RegM * RegN);
+#pragma unroll
+                for (unsigned rm = 0; rm < RegM; ++rm)
+#pragma unroll
+                    for (unsigned rn = 0; rn < RegN; ++rn)
+                        dot[rm][rn] += src[rm * RegN + rn];
+            }
+            float s_val[RegN], o_val[RegN];
+#pragma unroll
+            for (unsigned rn = 0; rn < RegN; ++rn) {
+                Params p = p_ptr[rn];
+                s_val[rn] = float(p.scale);
+                o_val[rn] = float(p.offset);
+            }
+#pragma unroll
+            for (unsigned rm = 0; rm < RegM; ++rm) {
+                unsigned gm = tm * RegM + rm;
+                int32_t sum_g = (gm < m) ? s_ptr[size_t(rm) * stride_sums] : 0;
+#pragma unroll
+                for (unsigned rn = 0; rn < RegN; ++rn)
+                    acc[rm][rn] += (dot[rm][rn] + sum_g * o_val[rn]) * s_val[rn];
+            }
+            p_ptr += kWG;
+            s_ptr += 1;
+        }
+        __syncthreads();
+#pragma unroll
+        for (unsigned i = 0; i < kALoadsEff; ++i)
+            a_ptr[i] += 64u;
+#pragma unroll
+        for (unsigned i = 0; i < kWLoads; ++i)
+            w_ptr[i] += 32u * kWG;
+    }
+
+    if (sub_id == 0)
+        store.template operator()<TileM, TileN, RegM, RegN>(
+            reinterpret_cast<uint32_t *>(w_lds), acc, sx, m, n, n_base, tm, tn, wtid, stride_out,
+            out);
+}
+
 #endif // __HIPCC__
 
 } // namespace muse

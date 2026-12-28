@@ -265,8 +265,13 @@ class MuseEngine {
     template <typename KV>
     void attend(const float *q, const KV *k, const KV *v, const float *qkvg, float *out, float *pm,
                 float *pl, float *po, int pos, int m, const int32_t *device_pos, int slots, bool local,
-                int splits, bool fast_prefill = false) {
+                int splits, bool fast_prefill = false, bool verify_wave = false) {
         if (m > 1) {
+            if (verify_wave && adaptive_split_k_ && splits > 1) {
+                launch_wave_attention_verify(stream_.handle, q, k, v, pm, pl, po, pos, m, slots,
+                                             local, splits);
+                return;
+            }
             launch_prefill_attention(stream_.handle, q, k, v, qkvg, out, pm, pl, po, pos, m, slots,
                                      local, splits, fast_prefill);
             return;
@@ -589,7 +594,8 @@ public:
     // Returns true because valid logits for the last token (or all tokens if `all_logits`) are
     // left in `scratch[off_logits]`.
     bool forward_chunk(int pos, std::span<const int> ids, bool all_logits = false,
-                       TraceData *trace = nullptr, uint16_t *d_taps_out = nullptr) {
+                       TraceData *trace = nullptr, uint16_t *d_taps_out = nullptr,
+                       int32_t *d_verify_preds_out = nullptr) {
         plan_.validate(pos, ids);
         int m = static_cast<int>(ids.size());
         if (m > plan_.chunk)
@@ -685,10 +691,9 @@ public:
                     auto schedule = verify ? splits_for(pos + first) : partition;
                     int splits = local ? schedule.local : schedule.global;
                     int count = m - first;
-                    if (verify && adaptive_split_k_ && splits > 1) {
-                        // Reuse the single-token partial buffers on this stream.
-                        count = 1;
-                    } else if (verify) {
+                    if (verify) {
+                        if (count > 16)
+                            count = 16;
                         while (count > 1 && splits_for(pos + first + count - 1) != schedule)
                             --count;
                     }
@@ -696,7 +701,7 @@ public:
                     auto *out = d_attn_out + first * kNumQHeads * kHeadDim;
                     attend(d_q + first * kNumQHeads * kHeadDim, keys, values, gate, out,
                            d_pm, d_pl, d_po, pos + first, count, nullptr, slots, local, splits,
-                           adaptive_split_k_ && !verify);
+                           adaptive_split_k_ && !verify, verify);
                     if (splits > 1) {
                         hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, count), kHeadDim,
                                            0, stream_.handle, d_pm, d_pl, d_po, gate, out, count,
@@ -862,6 +867,19 @@ public:
         if (trace) {
             trace->m = m;
             trace->final_norm = copy_vec(d_norm, size_t(lm_m) * WorkspacePlan::kHidden);
+        }
+        if (d_verify_preds_out != nullptr && trace == nullptr && all_logits &&
+            m <= DFlashDrafter::kMaxBlock) {
+            unsigned nblocks = launch_lm_head_verify_argmax_stage1(
+                stream_.handle, lm_head_codes_, lm_head_meta_,
+                reinterpret_cast<const uint32_t *>(d_a8), WorkspacePlan::kHidden / 4, d_sums,
+                WorkspacePlan::kHidden / 256, d_sx, unsigned(m), vocab,
+                WorkspacePlan::kHidden / 256, d_dflash_batch_vals_.as<float>(),
+                d_dflash_batch_ids_.as<int32_t>());
+            hipLaunchKernelGGL(dflash_batch_argmax_stage2_kernel, dim3(1, unsigned(m)), dim3(256),
+                               0, stream_.handle, d_dflash_batch_vals_.as<float>(),
+                               d_dflash_batch_ids_.as<int32_t>(), nblocks, d_verify_preds_out);
+            return true;
         }
         launch_projection<kProjectionRows>(stream_.handle, lm_head_codes_, lm_head_meta_,
                           reinterpret_cast<const uint32_t *>(d_a8), WorkspacePlan::kHidden / 4, d_sums,
@@ -1659,8 +1677,11 @@ public:
             d_dflash_taps_.allocate(need_taps);
             d_dflash_swa_backup_.allocate(WorkspacePlan::kLocalLayers * 2u *
                                           size_t(DFlashDrafter::kMaxBlock) * 512u);
-            d_dflash_batch_vals_.allocate(size_t(DFlashDrafter::kMaxBlock) * 64u * sizeof(float));
-            d_dflash_batch_ids_.allocate(size_t(DFlashDrafter::kMaxBlock) * 64u * sizeof(int32_t));
+            size_t max_argmax_blocks = verify_argmax_blocks(kPaddedVocab);
+            d_dflash_batch_vals_.allocate(size_t(DFlashDrafter::kMaxBlock) * max_argmax_blocks *
+                                          sizeof(float));
+            d_dflash_batch_ids_.allocate(size_t(DFlashDrafter::kMaxBlock) * max_argmax_blocks *
+                                         sizeof(int32_t));
             d_dflash_batch_preds_.allocate(size_t(DFlashDrafter::kMaxBlock) * sizeof(int32_t));
         }
     }
@@ -1778,7 +1799,6 @@ public:
 
         size_t layer_stride_u32 = ws_.kv_local_per_layer_kv_bytes / sizeof(uint32_t);
         uint32_t *kv_local = static_cast<uint32_t *>(d_kv_.ptr);
-        constexpr int kVerifyChunks = 64;
 
         Event ev_v0, ev_v1, ev_rb0, ev_rb1;
         while (anchor != eos && anchor != eot && int(out.size()) < limit) {
@@ -1835,19 +1855,9 @@ public:
             if (stats)
                 HIP(hipEventRecord(ev_v0.handle, stream_.handle));
             prefix_.forward(verify_ids, [&](int p, std::span<const int> ids) {
-                return forward_chunk(p, ids, true, nullptr, d_taps);
+                return forward_chunk(p, ids, true, nullptr, d_taps,
+                                     d_dflash_batch_preds_.as<int32_t>());
             });
-            const float *d_logits = scratch_ptr<float>(ws_.off_logits);
-            hipLaunchKernelGGL(dflash_batch_argmax_stage1_kernel,
-                               dim3(kVerifyChunks, unsigned(draft_block)), dim3(256), 0,
-                               stream_.handle, d_logits, vocab,
-                               d_dflash_batch_vals_.as<float>(),
-                               d_dflash_batch_ids_.as<int32_t>());
-            hipLaunchKernelGGL(dflash_batch_argmax_stage2_kernel,
-                               dim3(1, unsigned(draft_block)), dim3(256), 0, stream_.handle,
-                               d_dflash_batch_vals_.as<float>(),
-                               d_dflash_batch_ids_.as<int32_t>(), unsigned(kVerifyChunks),
-                               d_dflash_batch_preds_.as<int32_t>());
             if (stats)
                 HIP(hipEventRecord(ev_v1.handle, stream_.handle));
 

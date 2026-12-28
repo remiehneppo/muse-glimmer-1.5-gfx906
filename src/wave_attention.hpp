@@ -267,5 +267,158 @@ inline void launch_wave_attention(hipStream_t stream, const float *q, const KV *
     hipLaunchKernelGGL(wave_attention<KV>, dim3(kNumQHeads, 1, splits), 64, 0, stream, q, k, v, pm, pl,
                        po, pos, device_pos, slots, local, splits);
 }
+
+// Batched verify variant of wave_attention for M <= 16 speculative tokens in the same split
+// regime. Preserves the exact per-token key_ranges(pos + tok, ...) and FP32 reduction order
+// of single-token wave_attention<KV, Heads, false>.
+// Grid: dim3(count, kNumQHeads / Heads, splits), Block: 64.
+template <typename KV, int Heads = 1>
+__global__ __launch_bounds__(64, 2) void wave_attention_verify(
+    const float *__restrict__ q, const KV *__restrict__ keys, const KV *__restrict__ values,
+    float *__restrict__ pm, float *__restrict__ pl, float *__restrict__ po, int pos,
+    int slots, bool local, int splits) {
+    constexpr float log2e = 1.44269504089f, ln2 = 0.69314718056f;
+    constexpr bool q4 = std::is_same_v<KV, KvQ4Group>;
+    using Vector = std::conditional_t<q4, WaveQ4, WaveHalf>;
+    constexpr int lanes = q4 ? 8 : 16, width = kHeadDim / lanes, stride = 64 / lanes;
+    static_assert(Heads == 1 || Heads == 2);
+    static_assert((kNumQHeads / kNumKVHeads) % Heads == 0);
+    int tok = blockIdx.x;
+    int head_base = blockIdx.y * Heads;
+    int seg = blockIdx.z;
+    int lane = threadIdx.x % lanes;
+    int kv_head = head_base / (kNumQHeads / kNumKVHeads);
+    auto ranges = key_ranges(pos + tok, slots, local, seg, splits);
+
+    const float *q_tok = q + size_t(tok) * kNumQHeads * kHeadDim;
+    float query[Heads][width];
+    float q_sum[Heads] = {};
+#pragma unroll
+    for (int g = 0; g < Heads; ++g) {
+#pragma unroll
+        for (int i = 0; i < width; ++i) {
+            float x = q_tok[(head_base + g) * kHeadDim + lane * width + i] *
+                      (kInvSqrtHeadDim * log2e);
+            query[g][i] = x;
+            q_sum[g] += x;
+        }
+    }
+    float acc[Heads][width] = {};
+    float peak[Heads], sum[Heads] = {}, offset[Heads] = {};
+#pragma unroll
+    for (int g = 0; g < Heads; ++g)
+        peak[g] = -INFINITY;
+
+    auto update = [&]<int Tile>(int slot) {
+        Vector k[Tile], v[Tile];
+        float score[Heads][Tile];
+#pragma unroll
+        for (int u = 0; u < Tile; ++u) {
+            int row = (slot + u * stride) * kNumKVHeads + kv_head;
+            k[u].load(keys, row, lane);
+            v[u].load(values, row, lane);
+        }
+#pragma unroll
+        for (int u = 0; u < Tile; ++u) {
+#pragma unroll
+            for (int g = 0; g < Heads; ++g)
+                score[g][u] = k[u].dot(query[g], q_sum[g]);
+        }
+#pragma unroll
+        for (int u = 0; u < Tile; ++u) {
+#pragma unroll
+            for (int g = 0; g < Heads; ++g) {
+                float &x = score[g][u];
+                if constexpr (Heads > 1) {
+                    x = q4 ? sum_eight_score(x) : sum_half_score(x);
+                } else {
+#pragma unroll
+                    for (int d = lanes / 2; d > 0; d >>= 1)
+                        x += __shfl_xor(x, d, lanes);
+                }
+            }
+        }
+
+#pragma unroll
+        for (int g = 0; g < Heads; ++g) {
+            float next = peak[g];
+#pragma unroll
+            for (int u = 0; u < Tile; ++u)
+                next = fmaxf(next, score[g][u]);
+            if (Heads == 1 || next > peak[g]) {
+                float scale = exp2f(peak[g] - next);
+                peak[g] = next;
+                sum[g] *= scale;
+                offset[g] *= scale;
+#pragma unroll
+                for (int i = 0; i < width; ++i)
+                    acc[g][i] *= scale;
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < Tile; ++u) {
+#pragma unroll
+            for (int g = 0; g < Heads; ++g) {
+                float p = exp2f(score[g][u] - peak[g]);
+                sum[g] += p;
+                v[u].add(p, acc[g], offset[g]);
+            }
+        }
+    };
+
+#pragma clang loop unroll(disable)
+    for (int part = 0; part < 2; ++part) {
+        auto span = part ? ranges.second : ranges.first;
+        int t = 0;
+        for (; t + 2 * stride <= span.length; t += 2 * stride)
+            update.template operator()<2>(span.first + t + threadIdx.x / lanes);
+        for (t += threadIdx.x / lanes; t < span.length; t += stride)
+            update.template operator()<1>(span.first + t);
+    }
+
+#pragma unroll
+    for (int g = 0; g < Heads; ++g) {
+        float max_all = peak[g];
+#pragma unroll
+        for (int d = 32; d >= lanes; d >>= 1)
+            max_all = fmaxf(max_all, __shfl_xor(max_all, d));
+        float w = peak[g] == -INFINITY ? 0.0f : exp2f(peak[g] - max_all);
+        sum[g] *= w;
+#pragma unroll
+        for (int i = 0; i < width; ++i)
+            acc[g][i] = (acc[g][i] + offset[g]) * w;
+#pragma unroll
+        for (int d = 32; d >= lanes; d >>= 1) {
+            sum[g] += __shfl_xor(sum[g], d);
+#pragma unroll
+            for (int i = 0; i < width; ++i)
+                acc[g][i] += __shfl_xor(acc[g][i], d);
+        }
+        size_t idx = (size_t(tok) * kNumQHeads + size_t(head_base + g)) * size_t(splits) +
+                     size_t(seg);
+        if (threadIdx.x == 0) {
+            pm[idx] = max_all * ln2;
+            pl[idx] = sum[g];
+        }
+        if (threadIdx.x < lanes)
+            __builtin_memcpy(po + idx * kHeadDim + lane * width, acc[g], sizeof(acc[g]));
+    }
+}
+
+template <typename KV>
+inline void launch_wave_attention_verify(hipStream_t stream, const float *q, const KV *k,
+                                         const KV *v, float *pm, float *pl, float *po, int pos,
+                                         int count, int slots, bool local, int splits) {
+    constexpr bool q4 = std::is_same_v<KV, KvQ4Group>;
+    if (q4 ? q4_heads_per_wave(splits) == 2 : local && splits >= 16) {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(wave_attention_verify<KV, 2>),
+                           dim3(unsigned(count), kNumQHeads / 2, unsigned(splits)), 64, 0, stream,
+                           q, k, v, pm, pl, po, pos, slots, local, splits);
+        return;
+    }
+    hipLaunchKernelGGL(wave_attention_verify<KV>,
+                       dim3(unsigned(count), kNumQHeads, unsigned(splits)), 64, 0, stream, q, k, v,
+                       pm, pl, po, pos, slots, local, splits);
+}
 } // namespace muse
 #endif

@@ -163,7 +163,8 @@ struct WorkspacePlan {
         const auto decode = adaptive_splits(plan.capacity - 1, kv_mode == KvMode::GlobalQ4);
         size_t prefill = checked_mul(m, size_t(prefill_splits(plan.capacity - 1)));
         size_t single = size_t(std::max(decode.local, decode.global));
-        w.split_states = checked_mul(kQHeads, std::max(prefill, single));
+        size_t verify = checked_mul(std::min<size_t>(m, size_t(16)), single);
+        w.split_states = checked_mul(kQHeads, std::max(prefill, verify));
         w.off_splitk_m = alloc_attn(checked_mul(w.split_states, sizeof(float)));
         w.off_splitk_l = alloc_attn(checked_mul(w.split_states, sizeof(float)));
         w.off_splitk_o = alloc_attn(checked_mul(w.split_states, kHeadDim * sizeof(float)));

@@ -1,7 +1,9 @@
 #pragma once
 #include "bench_input.hpp"
+#include "gemm.hpp"
 #include "gemv_lanes.hpp"
 #include "group_dot.hpp"
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 
@@ -213,6 +215,81 @@ __global__ void greedy_stage2(const float *block_vals, const int32_t *block_ids,
         if (out_val)
             *out_val = s_val[0];
     }
+}
+
+// Fused verify-block LM-head epilogue: applies exact softcap_logit and reduces TileN columns
+// per token inside w_lds with smallest-ID tie-breaking (zero 12.9 MiB VRAM logits write).
+struct VerifyArgmaxStore {
+    float *block_vals;
+    int32_t *block_ids;
+
+    template <unsigned TileM, unsigned TileN, unsigned RegM, unsigned RegN>
+    __device__ __forceinline__ void operator()(uint32_t *scratch_lds,
+                                               const float (&acc)[RegM][RegN], const float *sx,
+                                               unsigned m, unsigned n, unsigned n_base,
+                                               unsigned tm, unsigned tn, unsigned wtid,
+                                               unsigned, float *) const {
+        float *s_v = reinterpret_cast<float *>(scratch_lds);
+        int32_t *s_i = reinterpret_cast<int32_t *>(s_v + TileM * TileN);
+#pragma unroll
+        for (unsigned rm = 0; rm < RegM; ++rm) {
+            unsigned gm = tm * RegM + rm;
+            float scale_x = (gm < m) ? sx[gm] : 0.0f;
+#pragma unroll
+            for (unsigned rn = 0; rn < RegN; ++rn) {
+                unsigned gn = tn * RegN + rn;
+                int row = int(n_base + gn);
+                bool ok = (gm < m) && (unsigned(row) < n);
+                s_v[gm * TileN + gn] = ok ? softcap_logit(acc[rm][rn] * scale_x) : -FLT_MAX;
+                s_i[gm * TileN + gn] = ok ? row : INT32_MAX;
+            }
+        }
+        // Caller wave (sub_id == 0) is a single Wave64 in lockstep.
+        if (wtid < m) {
+            unsigned gm = wtid;
+            float bv = s_v[gm * TileN];
+            int32_t bi = s_i[gm * TileN];
+            for (unsigned gn = 1; gn < TileN; ++gn) {
+                float v = s_v[gm * TileN + gn];
+                int32_t id = s_i[gm * TileN + gn];
+                if (v > bv || (v == bv && id < bi)) {
+                    bv = v;
+                    bi = id;
+                }
+            }
+            size_t o = size_t(gm) * gridDim.x + blockIdx.x;
+            block_vals[o] = bv;
+            block_ids[o] = bi;
+        }
+    }
+};
+
+constexpr unsigned kVerifyArgmaxTileN = 32u;
+
+inline unsigned verify_argmax_blocks(unsigned n) {
+    return (n + kVerifyArgmaxTileN - 1u) / kVerifyArgmaxTileN;
+}
+
+// Launch stage-1 fused LM-head + softcap + per-tile argmax for M in [1..16].
+// Returns grid.x (number of partial blocks written per token row).
+inline unsigned launch_lm_head_verify_argmax_stage1(
+    hipStream_t stream, const uint32_t *codes, const Params *params, const uint32_t *a,
+    unsigned stride_a_words, const int32_t *sums, unsigned stride_sums, const float *sx,
+    unsigned m, unsigned n, unsigned groups, float *block_vals, int32_t *block_ids) {
+    unsigned nblocks = verify_argmax_blocks(n);
+    VerifyArgmaxStore store{block_vals, block_ids};
+    if (m <= 8u) {
+        hipLaunchKernelGGL(
+            HIP_KERNEL_NAME(gemm_splitg_smallm<8, 32, 1, 4, 4, 2, 4, false, VerifyArgmaxStore>),
+            dim3(nblocks), dim3(256), 0, stream, codes, params, a, stride_a_words, sums,
+            stride_sums, sx, m, n, groups, nullptr, 0u, store);
+    } else {
+        hipLaunchKernelGGL(
+            HIP_KERNEL_NAME(gemm_splitg_smallm<16, 32, 2, 4, 2, 3, 2, true, VerifyArgmaxStore>),
+            dim3(nblocks), dim3(128), 0, stream, codes, params, a, stride_a_words, sums,
+            stride_sums, sx, m, n, groups, nullptr, 0u, store);
+    }
+    return nblocks;
 }
 
 } // namespace muse

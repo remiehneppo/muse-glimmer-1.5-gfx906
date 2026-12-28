@@ -233,11 +233,39 @@ inline void launch_projection(hipStream_t stream, const uint32_t *codes, const P
                 vectors.template operator()<3>();
             else if (m == 4)
                 vectors.template operator()<4>();
-            else if (m <= 8)
-                tile.template operator()<8, 16, 1, 2>(m);
-            else if (m <= 16)
-                tile.template operator()<16, 32, 2, 4>(m);
-            else if (m <= 32)
+            else if (m <= 8) {
+                if ((n % 32u) == 0u) {
+                    // In-block Split-K=4 keeps VGPR <= 51 (16 waves/CU) and bit-exact FP32 order.
+                    if (groups == 16u || groups == 78u)
+                        hipLaunchKernelGGL(
+                            HIP_KERNEL_NAME(gemm_splitg_smallm<8, 32, 1, 4, 4, 2, 4, true>),
+                            dim3(n / 32u), dim3(256), 0, stream, codes, params, a, stride_a_words,
+                            sums, stride_sums, sx, m, n, groups, out, stride_out);
+                    else
+                        hipLaunchKernelGGL(
+                            HIP_KERNEL_NAME(gemm_splitg_smallm<8, 32, 1, 4, 4, 2, 4, false>),
+                            dim3(n / 32u), dim3(256), 0, stream, codes, params, a, stride_a_words,
+                            sums, stride_sums, sx, m, n, groups, out, stride_out);
+                } else {
+                    tile.template operator()<8, 16, 1, 2>(m);
+                }
+            } else if (m <= 16) {
+                if ((n % 32u) == 0u) {
+                    // In-block Split-K=2 hits 51-58 VGPR (16 waves/CU); prefetch wins on qkvg/o/down.
+                    if (groups == 26u && n >= 39936u)
+                        hipLaunchKernelGGL(
+                            HIP_KERNEL_NAME(gemm_splitg_smallm<16, 32, 2, 4, 2, 3, 4, false>),
+                            dim3(n / 32u), dim3(128), 0, stream, codes, params, a, stride_a_words,
+                            sums, stride_sums, sx, m, n, groups, out, stride_out);
+                    else
+                        hipLaunchKernelGGL(
+                            HIP_KERNEL_NAME(gemm_splitg_smallm<16, 32, 2, 4, 2, 3, 2, true>),
+                            dim3(n / 32u), dim3(128), 0, stream, codes, params, a, stride_a_words,
+                            sums, stride_sums, sx, m, n, groups, out, stride_out);
+                } else {
+                    tile.template operator()<16, 32, 2, 4>(m);
+                }
+            } else if (m <= 32)
                 tile.template operator()<32, 64, 4, 4>(m);
             else
                 tile.template operator()<64, 64, 4, 4>(m);
