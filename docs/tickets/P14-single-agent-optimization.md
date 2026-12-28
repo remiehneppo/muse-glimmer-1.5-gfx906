@@ -60,7 +60,7 @@ Phụ thuộc: P14-01, P9-05
 - [ ] B tách vòng đời QK/PV hướng tới ≤84 VGPR. C chia sẻ tile giải mã giữa hai nhóm wave.
 - [ ] Đo ghi KV, attention, reduce, decode 32K/64K/128K/256K/1M. Mục tiêu giảm 15–30% attention từ 128K.
 
-Bằng chứng: [Gộp Split-K và thử nghiệm LDS](../results/mi50-p14.md). Kiểm tra riêng bằng `muse-attn --check-long-reduce`. Còn thiếu đánh giá toàn bộ các mốc và mục tiêu attention.
+Bằng chứng: [Gộp Split-K, thử nghiệm LDS và lịch 192/384](../results/mi50-p14.md). Kiểm tra riêng bằng `muse-attn --check-long-reduce`. Còn thiếu đánh giá toàn bộ các mốc và mục tiêu attention.
 
 ## P14-06
 
