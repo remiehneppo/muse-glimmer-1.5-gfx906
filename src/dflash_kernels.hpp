@@ -18,6 +18,24 @@ inline int dflash_ring_slot(int pos, int window) {
     return pos & (window - 1);
 }
 
+// Only full chunks that will be overwritten before the next snapshot or draft can be
+// elided. Keep the original batch boundaries for W4A16 projections.
+constexpr int dflash_expired_prefix(int suffix, int chunk, int window, bool allow_skip,
+                                     int pos = 0, int interval = 0, bool tail_checkpoint = false) {
+    // Chunks begin at the reused prefix, which need not be chunk-aligned.
+    // The extra snapshot observes the ring before the last (possibly short) chunk.
+    if (tail_checkpoint && suffix > chunk)
+        suffix = ((suffix - 1) / chunk) * chunk;
+    if (interval > 0) {
+        // The server saves after the chunk crossing an absolute interval.
+        const int distance = interval - pos % interval;
+        const int64_t boundary = int64_t((distance - 1) / chunk + 1) * chunk;
+        if (boundary < suffix)
+            suffix = int(boundary);
+    }
+    return !allow_skip || suffix <= window ? 0 : (suffix - window) / chunk * chunk;
+}
+
 // Select GQA-4 split-K partition count for assistant bidirectional-in-block attention.
 inline int dflash_attn_splits(int total_keys) {
     return (total_keys <= 128) ? 1 : (total_keys <= 1024) ? 8 : 16;

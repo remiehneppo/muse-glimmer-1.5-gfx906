@@ -9,6 +9,7 @@
 #include "lora.hpp"
 #include "lora_kernels.hpp"
 #include "prefill_attention.hpp"
+#include "sparse_audit.hpp"
 #include "prefix.hpp"
 #include "prompt_lookup.hpp"
 #include "wave_attention.hpp"
@@ -132,10 +133,17 @@ struct SpeculationOptions {
     bool record_gpu_events = true;
     bool lookup = false;
     bool cost_policy = false;
+    bool window_prefill = false;
+    int checkpoint_tokens = 0;
+    bool tail_checkpoint = false;
     const std::vector<std::vector<int>> *forced_cycles = nullptr;
 };
 
 struct DFlashStats {
+    int skipped_prefill_tokens = 0;
+    int calibration_cycles = 0;
+    double calibration_ms = 0;
+    std::array<int, 3> block_cycles{}; // 4, 8, 16
     int lookup_hits = 0, lookup_accepted = 0;
     double lookup_ms = 0;
     const char *source() const {
@@ -156,6 +164,7 @@ struct DFlashStats {
     double decode_tok_s = 0.0;
     double cycle_p50_ms = 0.0;
     double cycle_p95_ms = 0.0;
+    double prefill_commit_ms = 0.0;
     double draft_commit_ms = 0.0;
     double draft_fwd_ms = 0.0;
     double draft_head_ms = 0.0;
@@ -171,6 +180,12 @@ class MuseEngine {
     Plan plan_;
     KvMode kv_mode_;
     const bool adaptive_split_k_;
+    bool qk_int8_ = false;
+    std::unique_ptr<SparseScratch> sparse_;
+    int inv_shift_ = kInvShiftDefault;
+    int sparse_audit_pos_ = -1;
+    bool fuse_gate_up_ = false;
+    bool inv_compact_ = false;
     Stream stream_;
     // Graph replay writes one ID before the host observes stream completion.
     // Keep the mapping stable for the engine lifetime, including graph recapture.
@@ -286,9 +301,16 @@ class MuseEngine {
     template <typename KV>
     void attend(const float *q, const KV *k, const KV *v, const float *qkvg, float *out, float *pm,
                 float *pl, float *po, int pos, int m, const int32_t *device_pos, int slots, bool local,
-                int splits, bool fast_prefill = false, bool verify = false) {
+                int splits, bool fast_prefill = false, bool verify = false, int seg_keys = 0) {
         if (m > 1) {
             if (verify && adaptive_split_k_ && splits > 1) {
+                if constexpr (std::is_same_v<KV, KvQ4Group>) {
+                    if (seg_keys > 0) {
+                        launch_fa2_inv(stream_.handle, q, k, v, pm, pl, po, pos, nullptr, m, slots,
+                                       splits, seg_keys);
+                        return;
+                    }
+                }
                 launch_wave_attention_verify(stream_.handle, q, k, v, pm, pl, po, pos, m, slots,
                                              local, splits);
                 return;
@@ -301,10 +323,17 @@ class MuseEngine {
                 return;
             }
             launch_prefill_attention(stream_.handle, q, k, v, qkvg, out, pm, pl, po, pos, m, slots,
-                                     local, splits, fast_prefill);
+                                     local, splits, fast_prefill, qk_int8_);
             return;
         }
         if (adaptive_split_k_ && splits > 1) {
+            if constexpr (std::is_same_v<KV, KvQ4Group>) {
+                if (seg_keys > 0) {
+                    launch_fa2_inv(stream_.handle, q, k, v, pm, pl, po, pos, device_pos, 1, slots,
+                                   splits, seg_keys);
+                    return;
+                }
+            }
             launch_wave_attention(stream_.handle, q, k, v, pm, pl, po, pos, device_pos, slots, local,
                                   splits);
             return;
@@ -343,7 +372,17 @@ class MuseEngine {
     }
 
     AttentionSplits splits_for(int pos, int m = 1) const {
-        return attention_splits(pos, m, adaptive_split_k_, kv_mode_ == KvMode::GlobalQ4);
+        auto splits = attention_splits(pos, m, adaptive_split_k_, kv_mode_ == KvMode::GlobalQ4,
+                                       inv_shift_);
+        return inv_compact_ ? compact_inv_splits(pos, splits) : splits;
+    }
+
+    // Segment count (2^shift) of the Global Q4 decode and verify schedule. Decode and verify
+    // must share it, so change it only between requests.
+    void set_inv_shift(int shift) {
+        if (shift < 7 || shift > kInvShiftMax)
+            throw std::invalid_argument("inv shift must be in [7, 9]");
+        inv_shift_ = shift;
     }
 
     void sync_rng(uint64_t seed) {
@@ -357,6 +396,37 @@ class MuseEngine {
     }
 
 public:
+    void set_attention_inv_shift(int shift, bool compact = false) {
+        if (compact && (!adaptive_split_k_ || kv_mode_ != KvMode::GlobalQ4))
+            throw std::invalid_argument("--inv-compact requires --adaptive-split-k and Q4 KV");
+        set_inv_shift(shift);
+        inv_compact_ = compact;
+    }
+    // Opt-in: Global Q4 prefill scores with int8 Q and sdot4 (approximate, needs --adaptive-split-k).
+    void set_qk_int8(bool on) { qk_int8_ = on; }
+    void enable_gate_fusion() {
+        if (!adaptive_split_k_)
+            throw std::invalid_argument("--fuse-gate-up requires --adaptive-split-k");
+        fuse_gate_up_ = true;
+    }
+    void set_sparse_audit(int pos) {
+        if (!adaptive_split_k_ || kv_mode_ != KvMode::GlobalQ4 || sparse_ || qk_int8_ ||
+            plan_.chunk != 512 || pos < kSparseMinPos || pos % 512 ||
+            pos > std::min(plan_.capacity, 262144) - 512 ||
+            ws_.split_states < size_t(512 * kNumQHeads * kSparseSplits))
+            throw std::invalid_argument("--audit-sparse-pos needs dense adaptive Q4, chunk 512 "
+                                        "and a full aligned chunk in [16384, 262144)");
+        sparse_audit_pos_ = pos;
+    }
+    // Opt-in (P15-06): block-sparse Global prefill from 16K tokens on, keeping `topk` scored blocks
+    // of 64 keys per KV head and chunk. Approximate. Decode and verify stay dense.
+    void set_sparse_prefill(int topk, int rows = kSparseRowsPerGroup, bool adaptive = false,
+                            unsigned dense_mask = 0) {
+        if (!adaptive_split_k_ || kv_mode_ != KvMode::GlobalQ4)
+            throw std::invalid_argument("--sparse-prefill requires --adaptive-split-k and Q4 KV");
+        sparse_ = std::make_unique<SparseScratch>(topk, plan_.capacity, plan_.chunk, rows,
+                                                   WorkspacePlan::kGlobalLayers, adaptive, dense_mask);
+    }
     MuseEngine(const std::string &mi50_path, int capacity, int chunk,
                bool verify_tensor_sha = false, KvMode kv_mode = KvMode::GlobalQ4,
                bool adaptive_split_k = false, bool direct_io = false,
@@ -614,6 +684,8 @@ public:
     ~MuseEngine() { invalidate_graph(); }
 
     void reset() {
+        if (sparse_)
+            sparse_->truncate(0);
         prefix_.reset();
         rng_initialized_ = false;
         invalidate_graph();
@@ -626,10 +698,26 @@ public:
         if (lora_ != nullptr) {
             ak = AdapterKey{lora_->revision(), lora_->sha256(), "hip-fp32-v1", lora_scale_};
         }
-        return PrefixKey{model_revision_, "a40eef9-tok", layout,
-                         std::string(mode_name()) + (adaptive_split_k_ ? "-adaptive" : "-fixed") +
-                             std::to_string(plan_.chunk),
-                         ak};
+        // Approximate prefill modes write different KV, so they get their own identity: int8 QK,
+        // and sparse prefill with its exact top-k and fixed schedule constants.
+        std::string arithmetic = std::string(mode_name()) + (adaptive_split_k_ ? "-adaptive" : "-fixed") +
+                                 std::to_string(plan_.chunk);
+        if (adaptive_split_k_ && kv_mode_ == KvMode::GlobalQ4)
+            arithmetic += "-inv" + std::to_string(inv_shift_);
+        if (inv_compact_)
+            arithmetic += "-compact64";
+        if (qk_int8_)
+            arithmetic += "-qk8";
+        if (sparse_)
+            arithmetic += "-sparse" + std::to_string(sparse_->topk) + ".q" +
+                          std::to_string(sparse_->rows) + ".r" +
+                          std::to_string(kSparseRecent) + ".s" + std::to_string(kSparseSplits) + ".m" +
+                          std::to_string(kSparseMinPos);
+        if (sparse_ && sparse_->adaptive)
+            arithmetic += ".adaptive128-192-256v1";
+        if (sparse_ && sparse_->dense_mask)
+            arithmetic += ".dense" + std::to_string(sparse_->dense_mask);
+        return PrefixKey{model_revision_, "a40eef9-tok", layout, std::move(arithmetic), ak};
     }
 
     // Run 52 blocks starting at absolute `pos` for `ids.size() <= plan.chunk` tokens.
@@ -712,6 +800,9 @@ public:
                                d_norm, d_sx, d_a8, d_sums);
         }
 
+        if (sparse_)
+            sparse_->truncate(pos);
+
         // 2. 52 transformer blocks
         for (int i = 0; i < int(WorkspacePlan::kLayers); ++i) {
             const auto &lw = layers_[size_t(i)];
@@ -736,9 +827,22 @@ public:
             // DFlash verification must reproduce the partition used by standalone
             // decode for each query. A draft can straddle a graph threshold.
             auto attend_chunk = [&](auto *keys, auto *values) {
+                if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(keys)>>,
+                                             KvQ4Group>) {
+                    if (sparse_ && !local && !verify && sparse_->enabled(pos, m, i / 4)) {
+                        sparse_->select(stream_.handle, keys, d_q, pos, m, i / 4);
+                        sparse_->attend(stream_.handle, keys, values, d_q, d_qkvg, d_attn_out, d_pm,
+                                        d_pl, d_po, pos, plan_.capacity, m, qk_int8_);
+                        hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, m), kHeadDim, 0,
+                                           stream_.handle, d_pm, d_pl, d_po, d_qkvg, d_attn_out, m,
+                                           kSparseSplits);
+                        return;
+                    }
+                }
                 for (int first = 0; first < m;) {
                     auto schedule = verify ? splits_for(pos + first) : partition;
                     int splits = local ? schedule.local : schedule.global;
+                    int seg_keys = local ? 0 : schedule.global_seg;
                     int count = m - first;
                     if (verify) {
                         if (count > 16)
@@ -752,7 +856,7 @@ public:
                     // All draft sources must use the same partitions as M=1.
                     attend(d_q + first * kNumQHeads * kHeadDim, keys, values, gate, out,
                            d_pm, d_pl, d_po, pos + first, count, nullptr, slots, local, splits,
-                           adaptive_split_k_ && !verify, verify);
+                           adaptive_split_k_ && !verify, verify, seg_keys);
                     if (splits > 1) {
                         hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, count), kHeadDim,
                                            0, stream_.handle, d_pm, d_pl, d_po, gate, out, count,
@@ -768,6 +872,9 @@ public:
                 hipLaunchKernelGGL(qkv_norm_kv_write_global_q4, dim3(36, m), dim3(64), 0,
                                    stream_.handle, d_qkvg, d_q, k_q4, v_q4, pos, m);
                 attend_chunk(k_q4, v_q4);
+                if (pos == sparse_audit_pos_ && !verify && m == 512)
+                    audit_sparse_layer(stream_.handle, i, pos, m, plan_.capacity, k_q4, v_q4,
+                                       d_q, d_qkvg, d_attn_out, d_pm, d_pl, d_po, copy_vec);
             } else {
                 hipLaunchKernelGGL(qkv_norm_rope_kv_write, dim3(36, m), dim3(64), 0, stream_.handle,
                                    d_qkvg, d_q, k_cache, v_cache, pos, m, slots, local,
@@ -850,17 +957,25 @@ public:
                                    d_norm, d_sx, d_a8, d_sums);
             }
 
-            project(lw.gate_up_codes, lw.gate_up_meta, reinterpret_cast<const uint32_t *>(d_a8),
-                    WorkspacePlan::kHidden / 4, d_sums, WorkspacePlan::kHidden / 256, d_sx,
-                    unsigned(m), WorkspacePlan::kGateUpCols, WorkspacePlan::kHidden, d_gate_up,
-                    WorkspacePlan::kGateUpCols);
-            if (use_fused && m <= 16) {
-                launch_swiglu_a8(stream_.handle, d_gate_up, m, WorkspacePlan::kFfnHidden,
-                                  d_swiglu, d_swiglu_peaks, d_sx, d_a8, d_sums);
-            } else {
-                hipLaunchKernelGGL(batched_swiglu_a8, dim3(m), dim3(256), 0, stream_.handle,
-                                   d_gate_up, m, int(WorkspacePlan::kFfnHidden), d_swiglu, d_sx,
+            if (fuse_gate_up_ && m % 64 == 0 && !verify && !lora_) {
+                launch_gate_swiglu(stream_.handle, lw.gate_up_codes, lw.gate_up_meta,
+                                   reinterpret_cast<const uint32_t *>(d_a8), d_sums, d_sx, m, d_swiglu);
+                hipLaunchKernelGGL(batched_swiglu_a8<true>, dim3(m), 256, 0, stream_.handle,
+                                   nullptr, m, int(WorkspacePlan::kFfnHidden), d_swiglu, d_sx,
                                    d_a8, d_sums);
+            } else {
+                project(lw.gate_up_codes, lw.gate_up_meta, reinterpret_cast<const uint32_t *>(d_a8),
+                        WorkspacePlan::kHidden / 4, d_sums, WorkspacePlan::kHidden / 256, d_sx,
+                        unsigned(m), WorkspacePlan::kGateUpCols, WorkspacePlan::kHidden, d_gate_up,
+                        WorkspacePlan::kGateUpCols);
+                if (use_fused && m <= 16) {
+                    launch_swiglu_a8(stream_.handle, d_gate_up, m, WorkspacePlan::kFfnHidden,
+                                      d_swiglu, d_swiglu_peaks, d_sx, d_a8, d_sums);
+                } else {
+                    hipLaunchKernelGGL(batched_swiglu_a8<false>, dim3(m), dim3(256), 0, stream_.handle,
+                                       d_gate_up, m, int(WorkspacePlan::kFfnHidden), d_swiglu, d_sx,
+                                       d_a8, d_sums);
+                }
             }
             project(lw.down_codes, lw.down_meta, reinterpret_cast<const uint32_t *>(d_a8),
                     WorkspacePlan::kFfnHidden / 4, d_sums, WorkspacePlan::kFfnHidden / 256, d_sx,
@@ -1139,6 +1254,7 @@ public:
             bool local = (i % 4) != 3;
             int slots = local ? plan_.ring : plan_.capacity;
             int layer_splits = local ? splits.local : splits.global;
+            int layer_seg = local ? 0 : splits.global_seg;
             __half *k_cache = kv_ptr(i, false);
             __half *v_cache = kv_ptr(i, true);
 
@@ -1151,7 +1267,7 @@ public:
                 hipLaunchKernelGGL(qkv_norm_kv_write_global_q4_devpos, dim3(36, 1), dim3(64), 0,
                                    stream_.handle, d_qkvg, d_q, k_q4, v_q4, d_decode_pos);
                 attend(d_q, k_q4, v_q4, d_qkvg, d_attn_out, d_pm, d_pl, d_po, 0, 1, d_decode_pos, slots,
-                       local, layer_splits);
+                       local, layer_splits, false, false, layer_seg);
             } else {
                 hipLaunchKernelGGL(qkv_norm_rope_kv_write_devpos, dim3(36, 1), dim3(64), 0,
                                    stream_.handle, d_qkvg, d_q, k_cache, v_cache, d_decode_pos,
@@ -1313,6 +1429,8 @@ public:
     bool rewind_target_tail(std::span<const int> prompt) {
         if (!prefix_.rewind_last_chunk(prefix_key(), prompt))
             return false;
+        if (sparse_)
+            sparse_->truncate(0);
         // A divergent request used to start with reset(). Preserve its RNG state semantics.
         reset_sampler();
         invalidate_graph();
@@ -1376,6 +1494,8 @@ public:
         }
         if (need_sync)
             HIP(hipStreamSynchronize(stream_.handle));
+        if (sparse_)
+            sparse_->truncate(0);
         prefix_.restore(state.prefix);
         rng_initialized_ = state.initialized;
         rng_seed_ = state.seed;
@@ -1592,6 +1712,7 @@ public:
             __half *k_cache = kv_ptr(layer_idx, false);
             __half *v_cache = kv_ptr(layer_idx, true);
             int splits = local ? prof.op_splits.local : prof.op_splits.global;
+            int seg_keys = local ? 0 : prof.op_splits.global_seg;
 
             if (layer_idx == 0) {
                 lp.in_norm_us = avg_op([&] {
@@ -1620,7 +1741,7 @@ public:
                 if (!local && kv_mode_ == KvMode::GlobalQ4) {
                     attend(d_q, kv_global_q4_ptr(layer_idx, false), kv_global_q4_ptr(layer_idx, true),
                            d_qkvg, d_attn_out, d_pm, d_pl, d_po, 0, 1, d_decode_pos, slots, local,
-                           splits);
+                           splits, false, false, seg_keys);
                 } else {
                     attend(d_q, k_cache, v_cache, d_qkvg, d_attn_out, d_pm, d_pl, d_po, 0, 1,
                            d_decode_pos, slots, local, splits);
@@ -1901,7 +2022,8 @@ public:
         const SamplerConfig &sampler, SpeculationOptions options, DFlashStats *stats = nullptr,
         RunStats *run_stats = nullptr, std::function<void(bool)> checkpoint = {},
         std::function<bool(int)> emit = {}) {
-        const auto [adaptive_block, record_gpu_events, lookup, cost_policy, forced_cycles] = options;
+        const auto [adaptive_block, record_gpu_events, lookup, cost_policy, window_prefill,
+                    checkpoint_tokens, tail_checkpoint, forced_cycles] = options;
         if (sampler.temperature < 0.0f || sampler.top_k < 0 || sampler.top_p <= 0.0f ||
             sampler.top_p > 1.0f)
             throw std::invalid_argument("invalid sampler configuration");
@@ -1932,20 +2054,39 @@ public:
         }
         auto suffix = prompt.subspan(size_t(reused));
         uint16_t *d_taps = drafter ? d_dflash_taps_.as<uint16_t>() : nullptr;
+        // Assistant context KV is a per-token projection of target taps, with
+        // no attention between prompt rows. Each snapshot needs a full SWA ring.
+        int skip = 0;
+        bool resume = false;
         double total_commit_ms = 0.0;
         for (size_t off = 0; off < suffix.size(); off += size_t(plan_.chunk)) {
             auto sub = suffix.subspan(off, std::min(size_t(plan_.chunk), suffix.size() - off));
+            const int pos = reused + int(off);
+            const bool drop = dflash_expired_prefix(int(suffix.size() - off), plan_.chunk,
+                                                    DFlashDrafter::kWindow, drafter && window_prefill,
+                                                    pos, checkpoint_tokens, tail_checkpoint) > 0;
+            auto *taps = drop ? nullptr : d_taps;
             prefix_.forward(sub, [&](int pos, std::span<const int> ids) {
-                return forward_chunk(pos, ids, false, nullptr, d_taps);
+                return forward_chunk(pos, ids, false, nullptr, taps);
             });
             double cm = 0.0;
-            if (drafter)
-                drafter->commit_context(stream_.handle, d_taps, int(sub.size()),
+            if (drop) {
+                skip += int(sub.size());
+                resume = true;
+            } else if (taps) {
+                // Preserve absolute RoPE positions and modulo ring addresses.
+                if (resume) {
+                    drafter->set_ctx_len(pos);
+                    resume = false;
+                }
+                drafter->commit_context(stream_.handle, taps, int(sub.size()),
                                         gpu_timing ? &cm : nullptr);
+            }
             total_commit_ms += cm;
             if (checkpoint)
                 checkpoint(off + sub.size() == suffix.size());
         }
+        const double prefill_commit_ms = total_commit_ms;
         int anchor = sample_token(sampler);
         auto t_first = std::chrono::steady_clock::now();
 
@@ -1996,6 +2137,15 @@ public:
             return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         };
         DraftCosts costs;
+        int calibration_cycles = 0;
+        double calibration_ms = 0;
+        std::array<int, 3> block_cycles{};
+        auto observe = [&](int pos, DraftChoice choice, double ms, int emitted) {
+            if (costs.observe(pos, choice, ms / emitted)) {
+                ++calibration_cycles;
+                calibration_ms += ms;
+            }
+        };
         std::optional<PromptLookup> index;
         size_t indexed = 0;
         int lookup_hits = 0, lookup_accepted = 0;
@@ -2107,12 +2257,13 @@ public:
                 if (cost_policy) {
                     if (drafter)
                         HIP(hipStreamSynchronize(stream_.handle));
-                    costs.observe(verify_pos, {}, elapsed_ms(c0));
+                    observe(verify_pos, {}, elapsed_ms(c0), 1);
                 }
                 continue;
             }
             device_ready = false;
             const int cur_block = choice.block;
+            ++block_cycles[cur_block == 4 ? 0 : cur_block == 8 ? 1 : 2];
             const bool from_lookup = choice.source == DraftSource::Lookup;
             bool need_swa_backup = (verify_pos + cur_block > plan_.ring);
             std::vector<int> verify_ids(static_cast<size_t>(cur_block));
@@ -2236,7 +2387,7 @@ public:
                 policy.observe(accepted);
             if (cost_policy) {
                 HIP(hipStreamSynchronize(stream_.handle));
-                costs.observe(verify_pos, choice, elapsed_ms(c0) / emitted);
+                observe(verify_pos, choice, elapsed_ms(c0), emitted);
             }
 
             auto c1 = std::chrono::steady_clock::now();
@@ -2261,6 +2412,10 @@ public:
             peak_vram_bytes_ = std::max(peak_vram_bytes_, total_vram - free_vram);
         }
         if (stats) {
+            stats->skipped_prefill_tokens = skip;
+            stats->calibration_cycles = calibration_cycles;
+            stats->calibration_ms = calibration_ms;
+            stats->block_cycles = block_cycles;
             stats->lookup_hits = lookup_hits;
             stats->lookup_accepted = lookup_accepted;
             stats->lookup_ms = lookup_ms;
@@ -2289,6 +2444,7 @@ public:
                 stats->cycle_p95_ms = cycle_times_ms[std::min(cycle_times_ms.size() - 1,
                                                               (cycle_times_ms.size() * 95) / 100)];
             }
+            stats->prefill_commit_ms = prefill_commit_ms;
             stats->draft_commit_ms = total_commit_ms;
             stats->draft_fwd_ms = sum_fwd_ms;
             stats->draft_head_ms = sum_head_ms;

@@ -12,7 +12,7 @@ struct Plan {
     const int capacity, chunk, ring;
 
     static int ring_slots(int c, int u) {
-        if (c < 1 || c > max_context || u < 1 || u > std::min(c, 512))
+        if (c < 1 || c > max_context || u < 1 || u > std::min(c, 1024))
             throw std::invalid_argument("invalid capacity or chunk");
         return std::min(c, window + u);
     }

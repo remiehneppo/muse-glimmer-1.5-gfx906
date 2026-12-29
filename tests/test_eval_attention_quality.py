@@ -78,6 +78,22 @@ class EvalAttentionQualityTests(unittest.TestCase):
             self.assertEqual(len(spec["ids"]), 4265)
             self.assertEqual(spec["ids"][0], 200000)
 
+    def test_sparse_capacity_reserves_only_the_longer_tail(self):
+        suite = {"real": {"ids": range(262144), "prefix_len": 262015}}
+        self.assertEqual(eaq._suite_capacity(suite, 129), 262144)
+        self.assertEqual(eaq._suite_capacity(suite, 130), 262145)
+        self.assertEqual(eaq._suite_capacity(suite, 32), 262144)
+
+    def test_aggregate_cannot_hide_regression(self):
+        summary = {"mean_kl": 0.02, "ppl_delta_pct": 0.5, "top1_match_rate": 0.995}
+        for metric, value in [("ppl_delta_pct", -2.1), ("mean_kl", 0.051),
+                              ("top1_match_rate", 0.98)]:
+            with self.subTest(metric=metric):
+                result = eaq.evaluate_verdict(summary, {"recall_rate": 1.0},
+                                              per_prompt={"py": {**summary, metric: value}})
+                self.assertEqual(result["verdict"], "refuted")
+                self.assertFalse(result["checks"][f"py.{metric}"])
+
     def test_evaluate_verdict(self):
         est = eaq.evaluate_verdict(
             {"mean_kl": 0.01, "ppl_delta_pct": 0.5},

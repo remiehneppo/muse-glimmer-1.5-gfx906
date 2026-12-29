@@ -1,4 +1,5 @@
 #pragma once
+#include <bit>
 #include "plan.hpp"
 
 namespace muse {
@@ -9,14 +10,42 @@ constexpr int prefill_splits(int last_pos) {
     return last_pos / kPartitionKeys + 1;
 }
 
+// `global_seg` > 0 selects the batch-invariant fixed-segment Global Q4 schedule: `global`
+// segments of `global_seg` keys each, whatever the row position inside a verify block.
 struct AttentionSplits {
     int local, global;
+    int global_seg = 0;
     bool operator==(const AttentionSplits &) const = default;
 };
 
+// From this position Global Q4 decode and verify use octave-sized fixed segments. A segment
+// holds a power of two keys, so 2^(shift-1)..2^shift segments are active at any position while
+// the grid stays at 2^shift for the whole octave. Each query row masks its own tail, so M=1 and
+// M=16 agree bit for bit. Partial outputs grow with 2^shift: more segments speed up plain decode,
+// fewer speed up 16-row verify. The shift also fixes the FP32 reduction order, so every run that
+// is compared token for token (target, lookup, DFlash) must use the same one.
+constexpr int kInvMinPos = 16384;
+constexpr int kInvShiftDefault = 8;
+constexpr int kInvShiftMax = 9;
+constexpr int kInvMaxSplits = 1 << kInvShiftMax;
+constexpr int inv_segment_keys(int pos, int shift = kInvShiftDefault) {
+    return 1 << (std::bit_width(unsigned(pos) + 1u) - shift);
+}
+
+// Trim only whole Wave64 tiles of empty states. Keep segment boundaries, row
+// order and the full workspace bound intact even when the grid shrinks at 2^n.
+constexpr AttentionSplits compact_inv_splits(int pos, AttentionSplits splits) {
+    if (splits.global_seg) {
+        const int active = pos / splits.global_seg + 1;
+        splits.global = ((active + 63) / 64) * 64;
+    }
+    return splits;
+}
+
 // M=1 needs independent KV workgroups. Keep each grid stable across many steps
 // for HIP Graph replay. The SWA window stops growing after 2048 keys.
-constexpr AttentionSplits adaptive_splits(int pos, bool global_q4 = false) {
+constexpr AttentionSplits adaptive_splits(int pos, bool global_q4 = false,
+                                          int inv_shift = kInvShiftDefault) {
     if (pos < 32)
         return {1, 1};
     if (pos < 512)
@@ -29,9 +58,10 @@ constexpr AttentionSplits adaptive_splits(int pos, bool global_q4 = false) {
         return {32, 32};
     if (pos < 16384)
         return {32, 64};
-    // Two Q4 heads per wave already fill the MI50 at 128 splits. Delay
-    // the extra partial writes and longer reduction to the 128K boundary.
-    if (pos < (global_q4 ? 131072 : 65536))
+    if (global_q4 && pos >= kInvMinPos)
+        return {32, 1 << inv_shift, inv_segment_keys(pos, inv_shift)};
+    // FP16 Global keeps the proportional schedule and delays the extra partial writes.
+    if (pos < 65536)
         return {32, 128};
     if (pos < 262144)
         return {32, 256};
@@ -40,9 +70,10 @@ constexpr AttentionSplits adaptive_splits(int pos, bool global_q4 = false) {
 
 // Split-K changes the FP32 reduction order. Preserve the original schedule by
 // default and for prefill. Speculative verification uses the decode schedule per query.
-constexpr AttentionSplits attention_splits(int pos, int m, bool adaptive, bool global_q4 = false) {
+constexpr AttentionSplits attention_splits(int pos, int m, bool adaptive, bool global_q4 = false,
+                                           int inv_shift = kInvShiftDefault) {
     if (adaptive && m == 1)
-        return adaptive_splits(pos, global_q4);
+        return adaptive_splits(pos, global_q4, inv_shift);
     return {1, prefill_splits(pos + m - 1)};
 }
 

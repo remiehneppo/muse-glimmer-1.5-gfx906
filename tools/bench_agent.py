@@ -24,6 +24,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--max-tokens", type=int, default=2)
     parser.add_argument("--sessions", default="1,4,8,16,32")
+    parser.add_argument("--context-file", type=Path, help="append a real UTF-8 document to each user turn")
     parser.add_argument("--capacity", type=int, default=8192)
     parser.add_argument("--vram-mib", type=int, default=0)
     return parser.parse_args(argv)
@@ -60,13 +61,14 @@ async def main(argv: list[str] | None = None):
         }
     ]
     source = Path("src/plan.hpp").read_text()
+    context = "\n" + args.context_file.read_text(encoding="utf-8") if args.context_file else ""
 
     async def turn(group, i, tool_result):
         begin = time.perf_counter()
         messages = [
             {
                 "role": "user",
-                "content": f"Review context overflow handling in task {group}/{i}. Inspect the implementation in src/plan.hpp.",
+                "content": f"Review context overflow handling in task {group}/{i}. Inspect the implementation in src/plan.hpp." + context,
             }
         ]
         if tool_result:
@@ -122,8 +124,7 @@ async def main(argv: list[str] | None = None):
         await turn(0, 0, False)
         for count in session_counts:
             begin = time.perf_counter()
-            for i in range(count):
-                await turn(count, i, False)
+            cold = [await turn(count, i, False) for i in range(count)]
             rows = await asyncio.gather(*(turn(count, i, True) for i in range(count)))
             assert all(
                 row["cached_tokens"] > 0 and row["prefill_tokens_run"] > 0
@@ -131,12 +132,16 @@ async def main(argv: list[str] | None = None):
             )
             summary = {
                 "sessions": count,
+                "cold_ttft_ms": statistics.median(r["ttft_ms"] for r in cold),
+                "cold_prompt_tokens": statistics.median(r["prompt_tokens"] for r in cold),
                 "elapsed_s": time.perf_counter() - begin,
                 "cached_ratio": sum(r["cached_tokens"] for r in rows)
                 / sum(r["prompt_tokens"] for r in rows),
             }
             for key in (
                 "tokenizer_ms",
+                "json_encode_ms",
+                "pipe_write_ms",
                 "queue_ms",
                 "restore_ms",
                 "save_ms",

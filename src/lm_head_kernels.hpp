@@ -138,7 +138,12 @@ __global__ void tiled_lm_head_greedy_stage1(const uint32_t *codes, const Params 
     bool valid = row < n;
 
     float total = 0.0f;
+// Benchmark paired group loads without changing the FP32 accumulation order.
+#ifdef MUSE_BENCH_DECODE_PAIR
+#pragma unroll 2
+#else
 #pragma clang loop unroll(disable)
+#endif
     for (unsigned g = 0; g < kGroups; ++g) {
         unsigned i = weight_group<kProjectionRows>(row, kGroups, g);
         Params p = params[i];

@@ -33,7 +33,8 @@ int main() {
     DraftCosts policy;
     DraftChoice target{}, copy{DraftSource::Lookup, 4}, assistant{DraftSource::Assistant, 4};
     assert(policy.choose(0, 3, true, 4) == target);
-    policy.observe(0, target, 20);
+    assert(policy.observe(0, target, 20));
+    assert(!policy.observe(1, target, 20));
     assert(policy.choose(1, 3, true, 4) == copy);
     policy.observe(1, copy, 24);
     assert(policy.choose(2, 3, true, 4) == assistant);
@@ -45,11 +46,18 @@ int main() {
     }
     assert(!policy.bypassing(19));
     assert(policy.choose(19, 3, true, 4) == copy);
-    policy.observe(19, copy, 10);
+    assert(policy.observe(19, copy, 10));
     policy.observe(20, assistant, 10.4);
     assert(policy.choose(21, 3, true, 4) == assistant); // <5% difference
     policy.observe(21, assistant, 15);
     assert(policy.choose(22, 3, true, 4) == copy);
     assert(policy.choose(32768, 3, true, 4) == target);
     assert(policy.choose(23, 0, true, 4) == assistant);
+    assert(policy.choose(23, 0, false, 4) == target);
+    for (int pos : {131072, 262144, 524288}) {
+        assert(policy.choose(pos, 3, true, 4) == target);
+        policy.observe(pos, target, 35);
+        policy.observe(pos, copy, 15);
+        assert(policy.choose(pos + 1, 3, false, 4) == copy);
+    }
 }

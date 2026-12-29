@@ -17,7 +17,7 @@ Chạy nhanh trên MI50 (sau khi build `build-native-hip`, mặc định `--mode
 uv run --no-project --with tokenizers==0.23.3 python tools/chat.py --interactive --max-tokens 64
 ~~~
 
-Các hạng mục đã xong: hoàn thành **Target P0–P4 (55/55 ticket)** theo chuẩn Meta QAT gốc (bỏ qua đối chứng Unsloth Q4_K theo chỉ đạo người dùng), **DFlash-2 tùy chọn (`P5`, 8/8 ticket)**, **Profiling (`P6-01`)** và **LoRA tùy chọn trên MI50 (`P7`, 5/5 ticket)** — tổng **69/70 ticket** ở giai đoạn nền tảng (`P6-02` chủ động giữ đóng sau kết luận của `P6-01` rằng chi phí điều phối chỉ còn ~2,8 ms/tok < 9%). **7 trụ cột tối ưu tài nguyên MI50 (`P8`–`P14`, 39 ticket)** được theo dõi trong [Lộ trình tối ưu MI50](docs/MI50_OPTIMIZATION_ROADMAP.md).
+Các hạng mục đã xong: hoàn thành **Target P0–P4 (55/55 ticket)** theo chuẩn Meta QAT gốc (bỏ qua đối chứng Unsloth Q4_K theo chỉ đạo người dùng), **DFlash-2 tùy chọn (`P5`, 8/8 ticket)**, **Profiling (`P6-01`)** và **LoRA tùy chọn trên MI50 (`P7`, 5/5 ticket)** — tổng **69/70 ticket** ở giai đoạn nền tảng (`P6-02` chủ động giữ đóng sau kết luận của `P6-01` rằng chi phí điều phối chỉ còn ~2,8 ms/tok < 9%). **Các thử nghiệm tối ưu MI50 (`P8`–`P19`)** được theo dõi trong [Lộ trình tối ưu MI50](docs/MI50_OPTIMIZATION_ROADMAP.md).
 
 - **DFlash-2 W4A16** bật bằng `--assistant .local/glimmer-assistant.mi50 --draft-block adaptive`. Gateway hỗ trợ LoRA trên target khi chạy greedy. Với sampling non-greedy, target tự sinh token. Từ `c722bf8`, target xác minh draft theo lịch attention của decode từng token sau khi phát hiện FA2 verify làm lệch token thứ ba ở 256K. FA2 vẫn dùng cho prefill. Các số đo [P10-06](docs/results/p10-06-verify-gemm16-fa2v-mi50.json) và [P10-07](docs/results/p10-07-dflash-quickwins-mi50.json) có trước bản sửa.
 - **[Probe P14 ở 128K và 256K](docs/results/mi50-p14.md)** cho thấy lookup, DFlash-2 và hybrid đều khớp 64 token greedy với target sau sửa. Probe chỉ nạp 2.048 ID cuối trên KV tổng hợp và sinh chuỗi lặp. Chưa đủ dữ liệu để chọn mặc định cho coding thực tế. [Cách đo lại](docs/BUILD.md#so-sánh-speculative-decode-ở-128k-và-256k).
@@ -29,9 +29,14 @@ Các hạng mục đã xong: hoàn thành **Target P0–P4 (55/55 ticket)** theo
 | Build, chạy test hoặc kiểm mẫu thật | [Hướng dẫn chạy](docs/BUILD.md) |
 | Xem code hiện có và thiết kế dự kiến | [Kiến trúc](docs/ARCHITECTURE.md) |
 | Chọn việc tiếp theo và ghi bằng chứng | [Bảng tiến độ](docs/tickets/README.md) |
-| Xem thứ tự triển khai và cách đo | [Kế hoạch P0–P14](docs/IMPLEMENTATION_PLAN.md) |
-| Lộ trình tối ưu phần cứng MI50 (`P8`–`P14`) | [Tối ưu MI50 P8–P14](docs/MI50_OPTIMIZATION_ROADMAP.md) |
+| Xem thứ tự triển khai và cách đo | [Kế hoạch P0–P19](docs/IMPLEMENTATION_PLAN.md) |
+| Lộ trình tối ưu phần cứng MI50 (`P8`–`P19`) | [Tối ưu MI50 P8–P19](docs/MI50_OPTIMIZATION_ROADMAP.md) |
 | Tối ưu một coding agent, đo sửa prompt và decode 128K–256K | [P14](docs/MI50_SINGLE_AGENT_OPTIMIZATION_PLAN.md) · [Kết quả MI50](docs/results/mi50-p14.md) |
+| Attention và verify ở ngữ cảnh dài, lịch segment bất biến theo batch | [P15](docs/MI50_LONG_CONTEXT_PLAN.md) · [Kết quả MI50](docs/results/mi50-p15.md) |
+| Đo FA2, GEMM và decode tới 1M trên MI50 | [P16](docs/tickets/P16-long-context.md) · [Kết quả](docs/results/mi50-p16.md) |
+| Triển khai tối ưu context dài sau P16 | [Kế hoạch P17](docs/MI50_P17_OPTIMIZATION_PLAN.md) · [Checklist](docs/tickets/P17-long-context.md) · [Kết quả](docs/results/mi50-p17.md#nghiệm-thu-p17-07) |
+| Giảm độ trễ cho coding agent | [Kế hoạch P18](docs/MI50_P18_OPTIMIZATION_PLAN.md) · [Kết quả](docs/results/mi50-p18.md) |
+| Giảm prefill khi sửa cuối prompt | [Kế hoạch P19](docs/MI50_P19_OPTIMIZATION_PLAN.md) · [Số đo](docs/results/mi50-p19.md) |
 | Quyết định kiến trúc (`ADR-0001`..`ADR-0003`) | [Chỉ mục ADR](docs/adr/README.md) |
 | Đối chiếu tốc độ & điểm nghẽn với `llama.cpp` | [Benchmark vs llama.cpp](docs/BENCHMARK_VS_LLAMACPP.md) |
 

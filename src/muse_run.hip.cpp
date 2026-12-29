@@ -209,6 +209,10 @@ std::string speculation_json(const DFlashStats &st) {
     std::ostringstream os;
     os << ",\"lookup_hits\":" << st.lookup_hits
        << ",\"lookup_accepted\":" << st.lookup_accepted
+       << ",\"calibration_cycles\":" << st.calibration_cycles
+       << ",\"calibration_ms\":" << st.calibration_ms
+       << ",\"block_cycles\":{\"4\":" << st.block_cycles[0] << ",\"8\":" << st.block_cycles[1]
+       << ",\"16\":" << st.block_cycles[2] << "}"
        << ",\"lookup_ms\":" << st.lookup_ms
        << ",\"verify_ms\":" << st.target_verify_ms
        << ",\"draft_source\":\"" << st.source() << "\""
@@ -263,6 +267,8 @@ int main(int argc, char **argv) {
         bool direct_io = false;
         int draft_block = 16;
         bool draft_adaptive = false;
+        bool tail_checkpoint = false;
+        bool profile_draft = false;
         bool prompt_lookup = false, cost_policy = false, agent_checkpoints = false;
         bool draft_block_set = false;
         int max_tokens = 32;
@@ -294,6 +300,12 @@ int main(int argc, char **argv) {
         bool profile_decode = false;
         bool no_graph = false;
         bool adaptive_split_k = false;
+        bool qk_int8 = false;
+        std::optional<int> sparse_audit_pos;
+        int sparse_prefill = 0, sparse_rows = 4, sparse_dense_mask = 0;
+        bool sparse_adaptive = false;
+        int inv_shift = kInvShiftDefault;
+        bool inv_compact = false, fuse_gate_up = false;
 
         for (int i = 1; i < argc; ++i) {
             std::string arg = argv[i];
@@ -328,8 +340,12 @@ int main(int argc, char **argv) {
                 model_path = need("--model");
             else if (arg == "--prompt-lookup")
                 prompt_lookup = true;
+            else if (arg == "--kv-cache-tail-checkpoint")
+                tail_checkpoint = true;
             else if (arg == "--agent-checkpoints")
                 agent_checkpoints = true;
+            else if (arg == "--profile-draft")
+                profile_draft = true;
             else if (arg == "--draft-policy") {
                 if (need("--draft-policy") != std::string("cost"))
                     throw std::invalid_argument("expected --draft-policy cost");
@@ -427,6 +443,24 @@ int main(int argc, char **argv) {
                 profile_decode = true;
             else if (arg == "--adaptive-split-k")
                 adaptive_split_k = true;
+            else if (arg == "--qk-int8")
+                qk_int8 = true;
+            else if (arg == "--sparse-rows")
+                sparse_rows = std::stoi(need("--sparse-rows"));
+            else if (arg == "--sparse-prefill") {
+                auto value = need("--sparse-prefill");
+                sparse_adaptive = value == "adaptive";
+                sparse_prefill = sparse_adaptive ? 256 : std::stoi(value);
+            } else if (arg == "--sparse-dense-mask")
+                sparse_dense_mask = std::stoi(need("--sparse-dense-mask"), nullptr, 0);
+            else if (arg == "--audit-sparse-pos")
+                sparse_audit_pos = std::stoi(need("--audit-sparse-pos"));
+            else if (arg == "--fuse-gate-up")
+                fuse_gate_up = true;
+            else if (arg == "--inv-compact")
+                inv_compact = true;
+            else if (arg == "--inv-shift")
+                inv_shift = std::stoi(need("--inv-shift"));
             else if (arg == "--no-graph")
                 no_graph = true;
             else
@@ -475,6 +509,10 @@ int main(int argc, char **argv) {
             if (!vram_mib && !ram_mib)
                 vram_mib = 512;
         }
+        if (tail_checkpoint && (!serve || (!ram_mib && !vram_mib)))
+            throw std::invalid_argument("--kv-cache-tail-checkpoint requires --serve and a cache budget");
+        if (profile_draft && (!serve || assistant_path.empty()))
+            throw std::invalid_argument("--profile-draft requires --serve and --assistant");
         if (cost_policy && !prompt_lookup && assistant_path.empty())
             throw std::invalid_argument("cost policy requires a draft source");
         if ((prompt_lookup || cost_policy) && !adapter_name.empty())
@@ -506,15 +544,33 @@ int main(int argc, char **argv) {
         SamplerConfig sampler{temp, top_k, top_p, seed};
         const SpeculationOptions speculation{
             .adaptive_block = serve && !draft_block_set ? true : draft_adaptive,
-            .record_gpu_events = !serve || prompt_lookup || cost_policy,
+            .record_gpu_events = !serve || prompt_lookup || cost_policy || profile_draft,
             .lookup = prompt_lookup,
             .cost_policy = cost_policy,
+            .window_prefill = serve,
+            .checkpoint_tokens = (ram_mib || vram_mib) ? checkpoint_tokens : 0,
+            .tail_checkpoint = tail_checkpoint,
         };
 
         if (serve)
             std::signal(SIGUSR1, [](int) { cancelled = 1; });
         MuseEngine engine(model_path, capacity, chunk, verify_sha, kv_mode, adaptive_split_k,
                           direct_io, size_t(vram_mib) << 20);
+        engine.set_attention_inv_shift(inv_shift, inv_compact);
+        if (sparse_prefill < 0 || (sparse_dense_mask && !sparse_prefill) ||
+            (sparse_rows != 4 && (!sparse_prefill || qk_int8)))
+            throw std::invalid_argument("invalid sparse prefill configuration");
+        if (sparse_prefill > 0)
+            engine.set_sparse_prefill(sparse_prefill, sparse_rows, sparse_adaptive, sparse_dense_mask);
+        if (qk_int8) {
+            if (!adaptive_split_k)
+                throw std::invalid_argument("--qk-int8 requires --adaptive-split-k");
+            engine.set_qk_int8(true);
+        }
+        if (fuse_gate_up)
+            engine.enable_gate_fusion();
+        if (sparse_audit_pos)
+            engine.set_sparse_audit(*sparse_audit_pos);
         std::unique_ptr<LoraAdapter> active_lora;
         if (!adapter_name.empty()) {
             active_lora =
@@ -562,9 +618,20 @@ int main(int argc, char **argv) {
             else
                 output = engine.generate_tokens(ids, max_tokens, sampler, &run);
             std::string extra = ",\"synthetic_prefix_tokens\":" + std::to_string(probe_pos - suffix);
-            if (drafter || prompt_lookup)
-                extra += speculation_json(spec) + ",\"cycles\":" + std::to_string(spec.cycles) +
-                         ",\"accepted_drafts\":" + std::to_string(spec.total_accepted_drafts);
+            if (drafter || prompt_lookup) {
+                std::ostringstream details;
+                details << speculation_json(spec) << ",\"cycles\":" << spec.cycles
+                        << ",\"accepted_drafts\":" << spec.total_accepted_drafts
+                        << ",\"proposed_drafts\":" << spec.total_proposed
+                        << ",\"accept_rate\":" << spec.accept_rate
+                        << ",\"bypass_steps\":" << spec.bypass_steps
+                        << ",\"draft_fwd_ms\":" << spec.draft_fwd_ms
+                        << ",\"draft_head_ms\":" << spec.draft_head_ms
+                        << ",\"draft_selector_ms\":" << spec.draft_selector_ms
+                        << ",\"rollback_ms\":" << spec.rollback_ms
+                        << ",\"commit_ms\":" << spec.draft_commit_ms;
+                extra += details.str();
+            }
             print_bench_json(std::cout, mode_str, capacity, chunk, run, output, extra);
             return 0;
         }
@@ -1386,7 +1453,7 @@ int main(int argc, char **argv) {
                         if (cancelled)
                             throw std::runtime_error("cancelled");
                         int n = engine.prefix_position();
-                        if (last ||
+                        if (last || (tail_checkpoint && int(req_ids.size()) - n <= chunk) ||
                             n / checkpoint_tokens >
                                 (n - engine.active_prefix().schedule().back()) / checkpoint_tokens)
                             save();
@@ -1436,17 +1503,25 @@ int main(int argc, char **argv) {
                         df_st.decode_ms = st.decode_ms;
                         df_st.generated_tokens = st.generated_tokens;
                     }
-                    if (prompt_lookup || cost_policy || agent_checkpoints)
+                    if (prompt_lookup || cost_policy || agent_checkpoints || profile_draft)
                         extra << speculation_json(df_st)
                               << ",\"recomputed_tokens\":" << st.prefill_tokens_run
                               << ",\"checkpoint_restore_ms\":" << restore_ms;
+                    if (profile_draft && use_dflash)
+                        extra << ",\"draft_fwd_ms\":" << df_st.draft_fwd_ms
+                              << ",\"draft_head_ms\":" << df_st.draft_head_ms
+                              << ",\"draft_selector_ms\":" << df_st.draft_selector_ms
+                              << ",\"rollback_ms\":" << df_st.rollback_ms
+                              << ",\"prefill_commit_ms\":" << df_st.prefill_commit_ms
+                              << ",\"decode_commit_ms\":" << df_st.draft_commit_ms - df_st.prefill_commit_ms;
                     if (use_dflash)
                         extra << ",\"dflash\":true,\"dflash_cycles\":" << df_st.cycles
                               << ",\"dflash_accept_rate\":" << df_st.accept_rate
                               << ",\"dflash_mean_tokens_per_cycle\":"
                               << df_st.mean_tokens_per_cycle
                               << ",\"dflash_block_transitions\":" << df_st.block_transitions
-                              << ",\"dflash_bypass_steps\":" << df_st.bypass_steps;
+                              << ",\"dflash_bypass_steps\":" << df_st.bypass_steps
+                              << ",\"dflash_skipped_prefill_tokens\":" << df_st.skipped_prefill_tokens;
                     if (startup_breakdown)
                         extra << format_startup_json(engine.startup_timing());
                     print_bench_json(std::cout, mode_str, capacity, chunk, st, out_ids, extra.str());
@@ -1592,6 +1667,45 @@ int main(int argc, char **argv) {
                                              std::to_string(diff.first - ring_df.begin()));
                 }
 
+                // 6. Compare the entire BF16 ring after skipping a full chunk.
+                // The extra 17 tokens force an unaligned end and ring wrap.
+                int skipped = 0;
+                const int n = ((DFlashDrafter::kWindow + chunk - 1) / chunk + 1) * chunk + 17;
+                if (capacity > n) {
+                    auto prompt = make_repeated_prompt(ids, n);
+                    auto capture = [&](bool trim) {
+                        engine.reset();
+                        drafter.reset();
+                        DFlashStats st{};
+                        const int interval = n - 17;
+                        std::vector<uint8_t> ring;
+                        auto snapshot = [&](bool last) {
+                            if (!last && engine.prefix_position() != interval)
+                                return;
+                            if (drafter.ctx_len() != engine.prefix_position())
+                                throw std::runtime_error("wrong assistant checkpoint position");
+                            const size_t bytes = drafter.kv_cache_bytes();
+                            const size_t offset = ring.size();
+                            ring.resize(offset + bytes);
+                            HIP(hipStreamSynchronize(engine.stream_handle()));
+                            HIP(hipMemcpy(ring.data() + offset, drafter.kv_cache_dev(), bytes,
+                                          hipMemcpyDeviceToHost));
+                        };
+                        auto anchor = engine.generate_speculative(
+                            &drafter, prompt, 1, 16, SamplerConfig{},
+                            {.window_prefill = trim, .checkpoint_tokens = interval}, &st,
+                            nullptr, snapshot);
+                        if (drafter.ctx_len() != n || ring.size() != 2 * drafter.kv_cache_bytes())
+                            throw std::runtime_error("wrong assistant checkpoint count or length");
+                        skipped = st.skipped_prefill_tokens;
+                        return std::make_pair(std::move(anchor), std::move(ring));
+                    };
+                    auto full = capture(false);
+                    HIP(hipMemset(drafter.kv_cache_dev(), 0xa5, drafter.kv_cache_bytes()));
+                    if (capture(true) != full || skipped < chunk)
+                        throw std::runtime_error("DFlash window prefill ring mismatch");
+                }
+
                 std::cout << "{\"dflash_parity_ok\":true,\"refused_non_greedy\":true"
                           << ",\"block16\":";
                 print_dflash_stats_json(std::cout, st16, true);
@@ -1606,6 +1720,7 @@ int main(int argc, char **argv) {
                           << ",\"drafter_graph_replays\":" << drafter.graph_replays()
                           << ",\"ring_wrap_2048_exact\":true"
                           << ",\"ring_wrap_cycles\":" << sr.cycles
+                          << ",\"verified_skipped_prefill_tokens\":" << skipped
                           << ",\"forced_cases_exact\":true}\n";
                 return 0;
             }

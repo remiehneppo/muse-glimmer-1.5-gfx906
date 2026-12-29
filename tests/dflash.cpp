@@ -16,6 +16,29 @@ int main() {
     assert(dflash_ring_slot(2048, 2048) == 0);
     assert(dflash_ring_slot(2055, 2048) == 7);
 
+    static_assert(dflash_expired_prefix(32768, 512, 2048, true) == 30720);
+    static_assert(dflash_expired_prefix(32768, 512, 2048, false) == 0);
+    static_assert(dflash_expired_prefix(2048, 512, 2048, true) == 0);
+    static_assert(dflash_expired_prefix(2559, 512, 2048, true) == 0);
+    static_assert(dflash_expired_prefix(2560, 512, 2048, true) == 512);
+    static_assert(dflash_expired_prefix(2577, 512, 2048, true) == 512);
+    static_assert(dflash_expired_prefix(1, 64, 2048, true) == 0);
+    static_assert(dflash_expired_prefix(4097, 192, 2048, true) == 1920);
+
+    static_assert(dflash_expired_prefix(8192, 512, 2048, true, 0, 4096) == 2048);
+    static_assert(dflash_expired_prefix(8192, 512, 2048, true, 4096, 4096) == 2048);
+    static_assert(dflash_expired_prefix(8192, 512, 2048, true, 2047, 4096) == 512);
+    static_assert(dflash_expired_prefix(8192, 512, 2048, true, 2048, 4096) == 0);
+    static_assert(dflash_expired_prefix(8192, 512, 2048, true, 1, 512) == 0);
+    static_assert(dflash_expired_prefix(8192, 512, 2048, true, 0, 2147483647) == 6144);
+
+    // The optional tail snapshot must already have 2048 valid assistant rows.
+    static_assert(dflash_expired_prefix(2560, 512, 2048, true, 512, 4096, true) == 0);
+    static_assert(dflash_expired_prefix(2561, 512, 2048, true, 511, 4096, true) == 512);
+    static_assert(dflash_expired_prefix(4096, 512, 2048, true, 0, 4096, true) == 1536);
+    static_assert(dflash_expired_prefix(4096, 512, 2048, true, 2048, 4096, true) == 0);
+    static_assert(dflash_expired_prefix(512, 512, 2048, true, 0, 4096, true) == 0);
+
     // Verify assistant GQA-4 split-K selection boundaries
     assert(dflash_attn_splits(1) == 1);
     assert(dflash_attn_splits(128) == 1);

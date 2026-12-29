@@ -75,7 +75,7 @@ int main() {
 
     {
         auto w128k_q4 = WorkspacePlan::create(Plan(131072, 1), weights, KvMode::GlobalQ4);
-        assert(w128k_q4.split_states == 32 * 128);
+        assert(w128k_q4.split_states == 32 * kInvMaxSplits);
         auto w128k_fp16 = WorkspacePlan::create(Plan(131072, 1), weights, KvMode::Fp16);
         assert(w128k_fp16.split_states == 32 * 256);
 
@@ -87,13 +87,13 @@ int main() {
         assert(w8k_c16.total_required_bytes() < (16ULL << 30));
 
         auto w32k_c16 = WorkspacePlan::create(Plan(32768, 16), weights, KvMode::GlobalQ4);
-        assert(w32k_c16.split_states == 32 * 16 * 128);
+        assert(w32k_c16.split_states == 32 * 16 * kInvMaxSplits);
         assert(w32k_c16.off_splitk_o + w32k_c16.split_states * 128 * 4 <= w32k_c16.off_o_out);
         assert(w32k_c16.off_o_out + 16 * 6656 * 4 <= w32k_c16.scratch_bytes);
         assert(w32k_c16.total_required_bytes() < (17ULL << 30));
 
         auto w128k_c16 = WorkspacePlan::create(Plan(131072, 16), weights, KvMode::GlobalQ4);
-        assert(w128k_c16.split_states == 32 * 16 * 128);
+        assert(w128k_c16.split_states == 32 * 16 * kInvMaxSplits);
         assert(w128k_c16.off_splitk_o + w128k_c16.split_states * 128 * 4 <= w128k_c16.off_o_out);
         assert(w128k_c16.off_o_out + 16 * 6656 * 4 <= w128k_c16.scratch_bytes);
         assert(w128k_c16.total_required_bytes() < (18ULL << 30));

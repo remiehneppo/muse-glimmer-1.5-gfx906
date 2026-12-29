@@ -183,6 +183,22 @@ python3 tools/bench_prefill_ab.py --baseline /path/to/previous/muse-run --runs 1
 
 Trên Linux, `--cold` yêu cầu bỏ cache riêng tệp target trước mỗi lượt. Đợi các tác vụ sao chép kết thúc để tránh tranh băng thông. Phép đo prefill giữ cả hai model trên GPU, cần đủ VRAM cho hai tiến trình. Xem [kết quả MI50](MI50_DECODE_PLAN.md) và [cách chạy gateway nhiều phiên](SESSION_CACHE.md).
 
+## Đo toàn prompt dài trên một MI50
+
+Lưu binary nền trước khi build. Mỗi cặp chạy luân phiên hai binary trên cùng prompt, chỉ một tiến trình giữ model tại một thời điểm. Sáu cặp tương ứng ba vòng ABBA. `--ids` nhận mảng JSON token ID hoặc object có trường `ids`. Bỏ tùy chọn này để dùng prompt tổng hợp.
+
+```bash
+unset HSA_OVERRIDE_GFX_VERSION
+.venv/bin/python -m tools.bench_longctx --base .local/p16/muse-run --runs 6 \
+    --lengths 32768 131072 --tokens 129 --chunk 512 --schedule adaptive \
+    --ids .local/prompt.json --out .local/long-ab.json
+.venv/bin/python -m tools.bench_longctx --lengths 32768 --append 256 --tokens 33
+build-native-hip/muse-attn --bench-schedules
+build-native-hip/muse-gemm --bench-interleaved
+```
+
+`--append` chỉ sinh một token ở lượt đầu để giữ nguyên KV của prompt, sau đó nối suffix vào cùng phiên. Xem `prefill_tokens_run` để xác nhận lượng KV đã dùng lại. `wall_ms` của lượt đầu có thể bao gồm khởi động tiến trình. Dùng `ttft_ms` để so sánh engine. Chọn `--schedule fixed` để kiểm tra lịch mặc định. Dense hỗ trợ chunk đến 1024, sparse tối đa 512. Xem [kết quả và giới hạn P16](results/mi50-p16.md).
+
 ## Đo riêng chi phí nối thêm một chunk vào ngữ cảnh dài
 
 Khi đo decode bằng `--probe-pos`, JSON trả thêm `local_gate_up_us`, `local_swiglu_us`, `local_down_us` cho layer 0 và các trường tương ứng có tiền tố `global_` cho layer 3. Engine đo từng phép toán riêng bằng GPU event. Các giá trị này không đại diện cho tổng thời gian FFN của cả 52 layer.
@@ -240,3 +256,281 @@ Công cụ chạy target, lookup, DFlash adaptive và hybrid (lookup + DFlash v�
 `muse-run --probe-generation --probe-pos N` nhận phần cuối prompt qua `--ids`. N là số token của toàn prompt trước khi sinh. Engine khởi tạo KV trung tính và ID 0 cho phần đầu, sau đó forward toàn bộ ID đã cung cấp ở vị trí tuyệt đối. Cần ít nhất 2.048 ID để ghi đủ ring của assistant trước khi draft. Chỉ dùng cho CLI greedy, không dùng với `--serve` hay `--probe-prefill`.
 
 Mặc định lấy 2.048 ID cuối của workload `complete` 8K đã ghim. TTFT chỉ bao gồm xử lý phần cuối và lấy token đầu. KV tổng hợp có thể làm đầu ra lặp và tăng tỷ lệ chấp nhận draft. Dùng kết quả để kiểm tra cơ chế và chi phí decode. Đánh giá chất lượng hoặc tốc độ coding thực tế cần prompt nạp đầy đủ.
+
+### Thử nghiệm P17
+
+Xem [kết quả, giới hạn và lệnh ABBA](results/mi50-p17.md). Chạy từng phép đo GPU tuần tự. Bản P16 gốc phải được lưu trước khi build P17. Kiểm tra SHA-256 theo báo cáo.
+
+```bash
+unset HSA_OVERRIDE_GFX_VERSION
+.venv/bin/python -m tools.p17_prompt
+build-native-hip/muse-attn --check-invariant
+build-native-hip/muse-attn --check-sparse
+build-native-hip/muse-attn --bench-sparse-select
+.venv/bin/python -m tools.bench_probe_ab --base .local/p17/muse-run-p16 \
+  --new build-native-hip/muse-run --base-arg=--inv-shift --base-arg=8 \
+  --new-arg=--inv-shift --new-arg=9 --new-arg=--inv-compact \
+  --positions 8192 131072 262144 --rounds 6 --tokens 48 --out .local/p17/ab.json
+```
+
+- `--inv-compact` yêu cầu `--adaptive-split-k` và Global Q4. Cố định cùng shift và compact trong cả phiên, kể cả target đối chứng khi kiểm tra greedy của DFlash hoặc lookup.
+- `--sparse-prefill adaptive` chọn K theo vị trí đầu chunk. `--sparse-dense-mask 0x1ffe` giữ dense ở mọi layer Global trừ layer 3. Để đánh giá riêng layer Global thứ j, dùng mask `8191 ^ (1 << j)` với j từ 0 tới 12. Giới hạn capacity 262.144, kể cả đầu ra. Khi đo needle với 16 token sinh, độ dài tối đa là 262.128.
+- `tools.bench_longctx --append 256 --cache-replay` đo đủ năm bước từ cold đến khôi phục. So sánh `restore_exact`, `greedy_exact`, số token cache và TTFT trước khi thay đổi chính sách lưu phiên.
+- `tools.probe_speculation --inv-shift 9 --inv-compact --draft-block 8 --modes dflash --abba` chạy target, DFlash, DFlash, target. Chọn 4, 8, 16 hoặc adaptive. Các chu kỳ hiệu chỉnh đã nằm trong tổng thời gian.
+
+### Chẩn đoán P17
+
+Dùng cùng prompt throughput đã tạo bằng `tools.p17_prompt`. Chọn hai đoạn ID rời nhau. Mỗi lần bật `--audit-sparse-pos` cần adaptive Q4 dense, chunk 512, vị trí bắt đầu chia hết cho 512 và chunk nằm trong khoảng [16.384, 262.144). Để nhận đủ 117 dòng `sparse_audit` trên stderr, chạy cold prefill một lần, không bật QK int8 hoặc sparse prefill. Phép đo làm đồng bộ GPU ở mỗi layer, chỉ dùng để đối chiếu sai số.
+
+```bash
+unset HSA_OVERRIDE_GFX_VERSION
+d=.local/p17
+py=.venv/bin/python
+$py -c 'import json,sys; print(json.dumps(json.load(sys.stdin)[32768:65536]))' \
+  < "$d/prompt.json" > "$d/second.json"
+for name in prompt second; do
+  $py -m tools.bench_longctx --ids "$d/$name.json" --lengths 32768 --runs 1 \
+    --tokens 129 --out "$d/$name-audit.json" -- --audit-sparse-pos 32256 \
+    2> "$d/$name-audit.log"
+done
+$py -m tools.p17_calibrate "$d/prompt-audit.log" "$d/second-audit.log" > "$d/calibration.json"
+$py -m tools.bench_p17 --lengths 0 1024 --fixed-blocks --tokens 32 > "$d/stream.jsonl"
+build-native-hip/muse-gemm --bench-metadata
+```
+
+Đo cache ở biên Split-K với prefix nhân tạo, dùng `--verify-cache` để đối chiếu dữ liệu sao lưu, trạng thái sampler và các token tiếp theo.
+
+```bash
+unset HSA_OVERRIDE_GFX_VERSION
+for mib in 0 64 512; do
+  build-native-hip/muse-run --model .local/glimmer-target.mi50 --capacity 32896 \
+    --chunk 512 --ids 200000,40,104,324,10733 --adaptive-split-k --inv-compact \
+    --synthetic-cache-prefix --verify-cache 32765 --kv-cache-vram-mib "$mib"
+done
+```
+
+Tái lập holdout Python bằng CPython 3.12.15 và tokenizer target. Tách 20.480 token prefix và 33 ID kế tiếp để đánh giá 32 bước teacher forcing. Chỉ lưu ID cục bộ.
+
+```bash
+unset HSA_OVERRIDE_GFX_VERSION
+d=.local/p17
+.venv/bin/python - <<'PY'
+import hashlib
+import inspect
+import json
+from pathlib import Path
+from tokenizers import Tokenizer
+
+path = Path(inspect.__file__)
+sha = hashlib.sha256(path.read_bytes()).hexdigest()
+assert sha == "5c54ebf0bfdc25397750e5d0f63800751650ee50e65325ff3ea4069c9bfa5f75"
+tok = Tokenizer.from_file(".local/target/tokenizer.json")
+ids = [200000] + tok.encode(path.read_text(), add_special_tokens=False).ids
+spec = {"prefix_len": 20480, "source": "CPython 3.12.15 Lib/inspect.py " + sha, "ids": ids[:20513]}
+Path(".local/p17/inspect.json").write_text(json.dumps({"python_inspect": spec}))
+PY
+.venv/bin/python -m tools.eval_attention_quality --ref-binary "$d/muse-run-p16" \
+  --ref-arg=--adaptive-split-k --cand-arg=--adaptive-split-k \
+  --cand-arg=--sparse-prefill --cand-arg=adaptive --suite "$d/inspect.json" \
+  --prefix-len 20480 --gen-tokens 32 --out "$d/inspect-quality.json"
+```
+
+### Gate/Up và SwiGLU trên MI50
+
+`--fuse-gate-up` yêu cầu `--adaptive-split-k`. Engine áp dụng cho prefill target có số hàng chia hết cho 64, dùng tile 64×64 với 4×4 phần tử mỗi thread. Các chunk lẻ, LoRA, verify và decode giữ đường cũ. Cờ không thay đổi định dạng trọng số hoặc KV. Dùng cùng binary ở hai nhánh để đo riêng tác động của cờ trên máy hiện tại.
+
+```bash
+unset HSA_OVERRIDE_GFX_VERSION
+b=build-native-hip
+d=.local/p17
+$b/muse-gemm --bench-gate-fusion
+.venv/bin/python -m tools.bench_longctx --base "$b/muse-run" --binary "$b/muse-run" \
+  --new-arg=--fuse-gate-up --lengths 512 2048 --tokens 17 --runs 10 \
+  --ids "$d/prompt.json" --out "$d/fusion-abba.json"
+.venv/bin/python -m tools.eval_attention_quality --mode needle \
+  --ref-binary "$d/muse-run-p16" --cand-arg=--adaptive-split-k \
+  --cand-arg=--sparse-prefill --cand-arg=adaptive --lengths 20480 \
+  --depths 0.1 0.5 0.9 --needle-filler "$d/prompt.json" --out "$d/sparse-needle.json"
+```
+
+### Nghiệm thu P17-07
+
+Đo hai cấu hình dense trên cùng binary. Cả hai dùng shift 8. Nhánh thứ hai bật fusion và DFlash adaptive. Dùng một GPU, chạy tuần tự, giữ nguyên binary và bộ ID từ đầu tới cuối. Cần bản P16 lưu riêng, tokenizer, template ATEM và hai container target, assistant. Đặt `d` vào một thư mục mới cho mỗi lần đo.
+
+```bash
+set -eu
+unset HSA_OVERRIDE_GFX_VERSION
+d=.local/p17-integration
+py=.venv/bin/python
+b=build-native-hip
+$py -m tools.p17_prompt
+$py -m tools.p17_integration inputs "$d"
+$py -m tools.bench_p17 --integration --lengths 0 1024 --tokens 32 > "$d/short.jsonl"
+$py -m tools.bench_longctx --base "$b/muse-run" --binary "$b/muse-run" \
+  --ids "$d/code.json" --lengths 32768 --tokens 129 --runs 2 \
+  --new-arg=--fuse-gate-up --new-arg=--assistant \
+  --new-arg=.local/glimmer-assistant.mi50 --new-arg=--draft-block \
+  --new-arg=adaptive --out "$d/long.json"
+$py -m tools.eval_attention_quality --ref-binary .local/p17/muse-run-p16 \
+  --ref-arg=--adaptive-split-k --cand-arg=--adaptive-split-k --cand-arg=--fuse-gate-up \
+  --suite "$d/quality-input.json" --prefix-len 128 --gen-tokens 32 --out "$d/quality.json"
+$b/muse-run --model .local/glimmer-target.mi50 --assistant .local/glimmer-assistant.mi50 \
+  --capacity 8192 --chunk 128 --max-tokens 64 --adaptive-split-k --inv-shift 8 \
+  --fuse-gate-up --ids 200000,40,104,324,10733,159276,1556,198 --test-dflash > "$d/dflash.json"
+$py -m tools.p17_integration report "$d" > "$d/report.json"
+```
+
+`report` kiểm tra thứ tự ABBA, hash binary, ID vào/ra, độ dài cold prefill, số token assistant bỏ qua và đủ năm miền chất lượng. Nếu có `full-commit.json` từ bản cũ, lệnh cũng đối chiếu prompt và chuỗi sinh của bản đó. Mục `checks` báo riêng ngưỡng hồi quy 2% cho từng loại độ trễ và tốc độ decode. Lệnh vẫn xuất kết quả khi một ngưỡng không đạt. Một vòng ABBA dùng để sàng lọc, chưa đủ kết luận chênh lệch nhỏ hoặc phát hành preset.
+
+Để kiểm tra đường lưu checkpoint, chạy thêm một cặp trên 2.577 token. Với chunk 512, `dflash_skipped_prefill_tokens` phải bằng 512 khi không dùng cache phiên và bằng 0 khi lưu checkpoint mỗi 512 token. Kiểm tra `greedy_exact` và số ID sinh của cả hai lượt.
+
+```bash
+$py -m tools.bench_longctx --base "$b/muse-run" --binary "$b/muse-run" \
+  --lengths 2577 --tokens 17 --runs 1 --ids "$d/code.json" \
+  --new-arg=--kv-cache-vram-mib --new-arg=512 \
+  --new-arg=--kv-cache-checkpoint-tokens --new-arg=512 --out "$d/checkpoint.json" \
+  -- --fuse-gate-up --assistant .local/glimmer-assistant.mi50 --draft-block adaptive
+```
+
+### Kiểm tra P18
+
+[Lệnh đo kernel, ABBA và khôi phục checkpoint](results/mi50-p18.md#tái-lập) dùng cùng ID đầu vào với P17. Lưu binary P17 vào `.local/p18/p17` trước khi build bản mới. Chạy từng phép đo GPU tuần tự với `HSA_OVERRIDE_GFX_VERSION` đã bỏ đặt.
+
+### Đo chi phí DFlash P18-03
+
+Chạy với tokenizer và hai container trong `.local`. Dùng thư mục mới cho từng lần đo.
+
+```bash
+unset HSA_OVERRIDE_GFX_VERSION
+d=.local/p18a
+mkdir -p "$d"
+sha256sum build-native-hip/muse-run >"$d/binary.sha"
+.venv/bin/python -m tools.bench_p18_draft --tokens 49 >"$d/all.jsonl"
+sha256sum -c "$d/binary.sha"
+.venv/bin/python -m tools.bench_p18_draft --report "$d/all.jsonl" >"$d/report.json"
+```
+
+`--profile-draft` chỉ dùng với `muse-run --serve --assistant <path>`. Khi DFlash hoạt động, JSONL ghi thời gian HIP event bằng ms cho `draft_fwd_ms`, `draft_head_ms`, `draft_selector_ms`, `verify_ms`, `rollback_ms`, `prefill_commit_ms` và `decode_commit_ms`. Đo chi tiết tách graph draft thành nhiều phần. Khi đo tốc độ phục vụ thông thường, bỏ cờ này. [Kết quả và giới hạn](results/mi50-p18.md#p18-03--chọn-block-dflash).
+
+### Đo GEMM P18-01
+
+Dùng Bash từ gốc repo. Lưu binary P18-03 trước khi thay đổi mã hoặc dùng bản build thường làm nền khi tái kiểm tra. Dùng thư mục mới và lưu binary nền dưới tên `base`. Bản thử chỉ bật khi biên dịch với `MUSE_BENCH_NEXT_GROUP`. Chỉ build target `muse-run` trong thư mục thử, đo microbenchmark bằng bản thường.
+
+```bash
+set -e
+unset HSA_OVERRIDE_GFX_VERSION
+d=.local/p18b
+mkdir -p "$d"
+cp -n build-native-hip/muse-run "$d/base"
+cmake --build build-native-hip -j
+cmake -S . -B "$d/candidate" -DMUSE_HIP=ON -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++ -DCMAKE_HIP_FLAGS=-DMUSE_BENCH_NEXT_GROUP
+cmake --build "$d/candidate" --target muse-run -j
+.venv/bin/python -m tools.p17_prompt
+build-native-hip/muse-gemm --bench-pipeline >"$d/micro3.jsonl"
+ids=$(.venv/bin/python -c 'import json; print(",".join(map(str,json.load(open(".local/p17/prompt.json"))[:128])))')
+for bin in base candidate/muse-run; do
+  name=base
+  if [[ "$bin" != base ]]; then name=new; fi
+  .venv/bin/python -m tools.bench_longctx --binary "$d/$bin" --lengths 2048 8192 32768 \
+    --runs 1 --tokens 17 --ids .local/p17/prompt.json --out "$d/$name.json"
+done
+for bin in base candidate/muse-run; do
+  "$d/$bin" --model .local/glimmer-target.mi50 --chunk 512 --capacity 1024 \
+    --ids "$ids" --dump-dir "$d/$bin-trace"
+done
+.venv/bin/python -m tools.report_p18_gemm "$d" >"$d/report.json"
+```
+
+[Trình kiểm tra](../tools/report_p18_gemm.py) yêu cầu đủ 24 phép đo, không có bộ nhớ private, khớp trace fixed và ID greedy ở cả ba độ dài. Chạy thêm kiểm tra ISA theo hướng dẫn chung trước khi quyết định đổi kernel.
+
+### Đo Global Attention P18-02
+
+Dùng Bash và một thư mục mới. Lưu binary P18-01 dưới tên `base` trước khi build hoặc dùng binary thường khi tái kiểm tra. Cờ biên dịch `MUSE_BENCH_LDS` chọn XOR K (1), V (2) hoặc cả hai (3) cho Global Q4 prefill adaptive với M từ 128. Bản thường dùng 0.
+
+```bash
+set -e
+unset HSA_OVERRIDE_GFX_VERSION
+d="$PWD/.local/p18c"
+model="$PWD/.local/glimmer-target.mi50"
+mkdir -p "$d"
+cp -n build-native-hip/muse-run "$d/base"
+cmake --build build-native-hip -j
+cmake -S . -B "$d/candidate" -DMUSE_HIP=ON -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++ -DCMAKE_HIP_FLAGS=-DMUSE_BENCH_LDS=2
+cmake --build "$d/candidate" --target muse-run -j
+.venv/bin/python -m tools.p17_prompt
+for n in 32768 131072; do
+  mkdir "$d/$n"
+  (cd "$d/$n" && rocprofv3 -d "$PWD" -f csv --kernel-trace -- "$d/base" \
+    --model "$model" --chunk 512 --capacity $((n+256)) --adaptive-split-k \
+    --max-tokens 5 --probe-pos $((n-512)) --probe-prefill >log 2>&1)
+done
+build-native-hip/muse-attn --bench-lds >"$d/lds.jsonl"
+ids=$(.venv/bin/python -c 'import json; print(",".join(map(str,json.load(open(".local/p17/prompt.json"))[:512])))')
+for bin in "$d/base" "$d/candidate/muse-run"; do
+  "$bin" --model "$model" --capacity 1024 --chunk 512 --adaptive-split-k \
+    --ids "$ids" --dump-dir "$bin-trace"
+done
+.venv/bin/python -m tools.bench_longctx --base "$d/base" --binary "$d/candidate/muse-run" \
+  --lengths 4096 --runs 2 --tokens 17 --ids .local/p17/prompt.json --out "$d/ab.json"
+.venv/bin/python -m tools.report_p18_attention "$d" >"$d/report.json"
+build-native-hip/muse-attn --check-invariant >"$d/invariants.jsonl"
+build-native-hip/muse-attn --check-long-reduce
+```
+
+[Kết quả](results/mi50-p18.md#p18-02--global-attention) gồm số đo theo lớp và thời gian xử lý prompt thật. Giữ riêng các phép đo có profiler và ABBA.
+
+### Đo decode P18-05
+
+Chạy Bash từ gốc repo, dùng thư mục mới. Hai cờ thử chỉ dùng khi biên dịch các binary riêng. Đo tuần tự trên một MI50.
+
+```bash
+set -e
+unset HSA_OVERRIDE_GFX_VERSION
+d="$PWD/.local/p18d"
+mkdir "$d"
+cmake --build build-native-hip -j
+cp build-native-hip/muse-run "$d/base"
+for mode in candidate single; do
+  flag=MUSE_BENCH_DECODE_PAIR
+  if [[ $mode == single ]]; then flag=MUSE_BENCH_OUT_SINGLE; fi
+  cmake -S . -B "$d/$mode" -DMUSE_HIP=ON -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++ -DCMAKE_HIP_FLAGS="-D$flag"
+  cmake --build "$d/$mode" --target muse-run muse-gemm -j
+done
+cmake --build "$d/candidate" --target muse-lm-head -j
+cp "$d/candidate/muse-run" "$d/pair"
+.venv/bin/python -m tools.p17_prompt
+tools/profile-p18-decode.sh "$d" base pair single
+args=(--base "$d/base" --lengths 2048 --runs 2 --tokens 129 --ids .local/p17/prompt.json)
+.venv/bin/python -m tools.bench_longctx "${args[@]}" --binary "$d/base" --new-arg=--no-graph --out "$d/graph.json"
+.venv/bin/python -m tools.bench_longctx "${args[@]}" --binary "$d/pair" --out "$d/ab.json"
+.venv/bin/python -m tools.bench_longctx "${args[@]}" --binary "$d/single/muse-run" --out "$d/single.json"
+"$d/candidate/muse-gemm" --check-interleaved >"$d/gemm.json"
+"$d/single/muse-gemm" --check-interleaved >"$d/single-gemm.json"
+"$d/candidate/muse-lm-head" >"$d/lm.json"
+.venv/bin/python -m tools.report_p18_decode "$d" >"$d/report.json"
+```
+
+[Phân tích kết quả](results/mi50-p18.md#p18-05--gemv-và-lm-head) tách probe KV trung tính ở 32K khỏi số đo p50 và p95 trên prompt thật 2K.
+
+### Kiểm tra gateway và nghiệm thu P18
+
+Dùng môi trường có HTTPX, Uvicorn, FastAPI, tokenizer và template ATEM. Benchmark gateway tự tạo khóa tạm và mở cổng ngẫu nhiên trên loopback. Dùng Python 3.11 trở lên cho `asyncio.timeout`. Phép đo cuối cần binary P17 đã lưu trong bước P18-04. Đối chiếu SHA-256 với báo cáo P18 trước khi chạy.
+
+```bash
+set -e
+unset HSA_OVERRIDE_GFX_VERSION
+d=.local/p18f
+mkdir -p "$d"
+.venv/bin/python -m tools.bench_p18_gateway >"$d/gateway.json"
+.venv/bin/python -m tools.p18_holdout "$d/ids.json"
+.venv/bin/python -m tools.bench_longctx --base .local/p18/p17 --binary build-native-hip/muse-run \
+  --lengths 512 4096 --runs 6 --tokens 33 --ids "$d/ids.json" --out "$d/ab.json" -- \
+  --assistant .local/glimmer-assistant.mi50 --draft-block adaptive \
+  --kv-cache-vram-mib 1024 --kv-cache-checkpoint-tokens 4096
+.venv/bin/python -m tools.report_p18_integration "$d/ab.json" >"$d/report.json"
+```
+
+[Kiểm tra gateway](results/mi50-p18.md#p18-06--gateway-và-cache-phiên) và [nghiệm thu](results/mi50-p18.md#p18-07--nghiệm-thu) dùng hai cấu hình tách biệt. Mỗi lượt đo hiệu năng chỉ có một worker GPU.

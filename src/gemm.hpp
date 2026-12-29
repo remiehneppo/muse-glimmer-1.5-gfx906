@@ -1,6 +1,7 @@
 #pragma once
 #include "bench_input.hpp"
 #include "group_dot.hpp"
+#include "swiglu_op.hpp"
 #include <bit>
 #include <cstdint>
 #include <cstring>
@@ -160,11 +161,13 @@ __global__ void small_m_gemm(const uint32_t *codes, const Params *params, const 
 // transposed 16-byte-aligned LDS with ds_read_b128, and software-pipelined sub-steps.
 // Matches gemm_ref bit-for-bit with zero cross-lane shuffles.
 template <unsigned TileM, unsigned TileN, unsigned RegM, unsigned RegN, unsigned Rows = 1,
-          bool Aligned = false, bool FullM = false, bool WeightFirst = false>
+          bool Aligned = false, bool FullM = false, bool WeightFirst = false,
+          bool EarlyMetadata = false, bool ShareSums = false, bool FuseGateUp = false,
+          bool NextGroup = false, unsigned MinBlocks = 3>
 __global__ __launch_bounds__((TileM / RegM) * (TileN / RegN),
                              (Aligned && FullM && WeightFirst && TileM == 64 && TileN == 64 &&
                               RegM == 4 && RegN == 4 && Rows == kProjectionRows)
-                                 ? 3
+                                 ? MinBlocks
                                  : 2)
 void gemm_prefill(const uint32_t *__restrict__ codes, const Params *__restrict__ params,
                   const uint32_t *__restrict__ a, unsigned stride_a_words,
@@ -181,6 +184,7 @@ void gemm_prefill(const uint32_t *__restrict__ codes, const Params *__restrict__
 
     constexpr bool kFastSwiz64 = Aligned && FullM && WeightFirst && TileM == 64 && TileN == 64 &&
                                  RegM == 4 && RegN == 4 && Rows == kProjectionRows;
+    static_assert(!FuseGateUp || kFastSwiz64);
     if constexpr (kFastSwiz64) {
         // Bank-conflict-free XOR-swizzled 64x64 W4A8 kernel (16 KiB LDS, 84 VGPR, 12 waves/CU).
         // Grouping K into 4x4 (c_grp, j) enables ds_write2st64_b32 (half the LDS stores),
@@ -251,6 +255,12 @@ void gemm_prefill(const uint32_t *__restrict__ codes, const Params *__restrict__
             }
         };
 
+        // Prime buffer zero once. While the final substep reads buffer one,
+        // buffer zero is free for the first substep of the following group.
+        if constexpr (NextGroup) {
+            load_a(0, 0u);
+            load_w(0, 0u);
+        }
         float acc[4][4];
 #pragma unroll
         for (unsigned rm = 0; rm < 4; ++rm)
@@ -266,20 +276,31 @@ void gemm_prefill(const uint32_t *__restrict__ codes, const Params *__restrict__
                 for (unsigned rn = 0; rn < 4; ++rn)
                     dot[rm][rn] = 0;
 
-            load_a(0, 0u);
-            load_w(0, 0u);
+            if constexpr (!NextGroup) {
+                load_a(0, 0u);
+                load_w(0, 0u);
+            }
             __syncthreads();
             compute_buf(0, dot, true, 16u, 8u);
             __syncthreads();
             compute_buf(1, dot, true, 32u, 16u);
             __syncthreads();
+            // Benchmark-only alternatives for the aligned 64x64 path. Start
+            // the metadata load halfway through the group's dot products.
+            uint4 pv;
+            if constexpr (EarlyMetadata)
+                pv = *reinterpret_cast<const uint4 *>(p_ptr);
             compute_buf(0, dot, true, 48u, 24u);
             __syncthreads();
-            compute_buf(1, dot, false, 0u, 0u);
+            // Repeat the current addresses on the last group to keep the
+            // unrolled load schedule uniform without reading beyond K.
+            const bool more = g + 1 < groups;
+            compute_buf(1, dot, NextGroup, more ? kAGroupStep : 0, more ? kWGroupStep : 0);
 
             // Apply group offset and scale in exact Grouped FP32 order.
             float s_val[4], o_val[4];
-            uint4 pv = *reinterpret_cast<const uint4 *>(p_ptr);
+            if constexpr (!EarlyMetadata)
+                pv = *reinterpret_cast<const uint4 *>(p_ptr);
             const uint32_t words[4] = {pv.x, pv.y, pv.z, pv.w};
 #pragma unroll
             for (unsigned rn = 0; rn < 4; ++rn) {
@@ -288,7 +309,14 @@ void gemm_prefill(const uint32_t *__restrict__ codes, const Params *__restrict__
             }
 #pragma unroll
             for (unsigned rm = 0; rm < 4; ++rm) {
-                int32_t sum_g = s_ptr[size_t(rm) * stride_sums];
+                int32_t sum_g;
+                if constexpr (ShareSums) {
+                    // Load one sum per lane and broadcast from lanes 0..3 in each row.
+                    int32_t value = s_ptr[size_t(tn & 3u) * stride_sums];
+                    sum_g = __builtin_amdgcn_ds_bpermute(((tid & 48u) + rm) * 4u, value);
+                } else {
+                    sum_g = s_ptr[size_t(rm) * stride_sums];
+                }
 #pragma unroll
                 for (unsigned rn = 0; rn < 4; ++rn)
                     acc[rm][rn] += (dot[rm][rn] + sum_g * o_val[rn]) * s_val[rn];
@@ -304,9 +332,18 @@ void gemm_prefill(const uint32_t *__restrict__ codes, const Params *__restrict__
         for (unsigned rm = 0; rm < 4; ++rm) {
             unsigned gm = m_base + tm * 4u + rm;
             float scale_x = sx[gm];
+            if constexpr (FuseGateUp) {
+                // Every 4-column register tile owns two complete (gate, up) pairs.
 #pragma unroll
-            for (unsigned rn = 0; rn < 4; ++rn)
-                out[size_t(gm) * stride_out + n_base + tn * 4u + rn] = acc[rm][rn] * scale_x;
+                for (unsigned rn = 0; rn < 4; rn += 2) {
+                    float z = swiglu(acc[rm][rn] * scale_x, acc[rm][rn + 1] * scale_x);
+                    out[size_t(gm) * stride_out + (n_base + tn * 4u + rn) / 2] = z;
+                }
+            } else {
+#pragma unroll
+                for (unsigned rn = 0; rn < 4; ++rn)
+                    out[size_t(gm) * stride_out + n_base + tn * 4u + rn] = acc[rm][rn] * scale_x;
+            }
         }
         return;
     }
@@ -334,7 +371,7 @@ void gemm_prefill(const uint32_t *__restrict__ codes, const Params *__restrict__
     static_assert(!FullM || Aligned);
     auto input_row = [=](unsigned row) { return Aligned && !FullM ? min(row, m - 1) : row; };
     // The 128x64 benchmark tile spills with two K steps in flight on gfx906.
-    constexpr int kUnroll = TileM == 128 ? 1 : !Aligned ? 2 : TileM == 64 ? 16 : 4;
+    constexpr int kUnroll = TileM == 128 ? 1 : (!Aligned || RegM * RegN > 16) ? 2 : TileM == 64 ? 16 : 4;
     const bool a_vec_aligned =
         (stride_a_words % 4) == 0 && reinterpret_cast<uintptr_t>(a) % alignof(uint4) == 0;
 

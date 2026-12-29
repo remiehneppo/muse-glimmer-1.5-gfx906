@@ -1,19 +1,12 @@
 #pragma once
 #include "norm_case.hpp"
+#include "swiglu_op.hpp"
 #include <cstring>
 #include <iomanip>
 
 namespace muse {
 constexpr unsigned ffn = 19968, tiles = ffn / 256;
 static_assert(tiles == 78 && threads == 256);
-
-#ifdef __HIP__
-__host__ __device__
-#endif
-inline float swiglu(float gate, float up) {
-    float sigmoid = expf(-(fmaxf(0.f, -gate) + log1pf(expf(-fabsf(gate)))));
-    return (gate * sigmoid) * up;
-}
 
 struct SwiCase {
     std::vector<float> pairs;

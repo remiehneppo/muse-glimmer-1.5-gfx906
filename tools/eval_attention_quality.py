@@ -7,6 +7,7 @@ alternate candidate binary/flags) using real prefill KV cache.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -270,6 +271,8 @@ def evaluate_verdict(
     max_mean_kl: float = 0.05,
     max_ppl_delta_pct: float = 2.0,
     min_needle_recall: float = 1.0,
+    per_prompt: dict[str, dict[str, Any]] | None = None,
+    min_top1: float = 0.99,
 ) -> dict[str, Any]:
     """Produce a structured verdict: established, limited, or refuted."""
     checks: dict[str, bool] = {}
@@ -287,6 +290,20 @@ def evaluate_verdict(
                 reasons.append(
                     f"ppl_delta_pct={dist_summary['ppl_delta_pct']:.3f}% exceeds +/-{max_ppl_delta_pct}%"
                 )
+
+    if per_prompt is not None:
+        if not per_prompt:
+            checks["holdouts_present"] = False
+            reasons.append("empty holdout suite")
+        for name, metrics in per_prompt.items():
+            for metric, passed in (
+                ("mean_kl", metrics["mean_kl"] <= max_mean_kl),
+                ("ppl_delta_pct", abs(metrics.get("ppl_delta_pct", math.inf)) <= max_ppl_delta_pct),
+                ("top1_match_rate", metrics["top1_match_rate"] >= min_top1),
+            ):
+                checks[f"{name}.{metric}"] = passed
+                if not passed:
+                    reasons.append(f"{name}.{metric}={metrics.get(metric, 'missing')}")
 
     if needle_summary is not None:
         recall_ok = needle_summary["recall_rate"] >= min_needle_recall
@@ -309,6 +326,7 @@ def evaluate_verdict(
             "max_mean_kl": max_mean_kl,
             "max_ppl_delta_pct": max_ppl_delta_pct,
             "min_needle_recall": min_needle_recall,
+            "min_top1": min_top1,
         },
         "checks": checks,
         "reasons": reasons,
@@ -334,11 +352,16 @@ def _write_prompts_file(path: Path, suite: dict[str, dict[str, Any]]) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _suite_capacity(suite: dict[str, dict[str, Any]], gen_tokens: int) -> int:
+    return max(max(len(spec["ids"]), spec["prefix_len"] + gen_tokens) for spec in suite.values())
+
+
 def _run_dist_eval(args: argparse.Namespace, suite: dict[str, dict[str, Any]]) -> dict[str, Any]:
     env = dict(os.environ)
     env.pop("HSA_OVERRIDE_GFX_VERSION", None)
-    max_len = max(len(spec["ids"]) for spec in suite.values())
-    capacity = max(args.capacity, max_len + args.gen_tokens + 64)
+    # Teacher forcing and greedy generation start from the same prefix in
+    # separate runs. Reserving both tails can exceed the sparse 256K limit.
+    capacity = max(args.capacity, args.chunk, _suite_capacity(suite, args.gen_tokens))
 
     with tempfile.TemporaryDirectory(prefix="muse_p904_dist_") as tmp:
         tmp_path = Path(tmp)
@@ -450,8 +473,6 @@ def _try_tokenize(tokenizer_path: Path | None, text: str) -> list[int] | None:
 def _run_needle_eval(args: argparse.Namespace) -> dict[str, Any]:
     env = dict(os.environ)
     env.pop("HSA_OVERRIDE_GFX_VERSION", None)
-    max_len = max(args.lengths)
-    capacity = max_len + args.needle_max_tokens + 256
     cand_extra = list(args.cand_arg) if args.cand_arg else ["--adaptive-split-k"]
 
     tok_path = args.tokenizer if args.tokenizer else Path(".local/target/tokenizer.json")
@@ -475,8 +496,13 @@ def _run_needle_eval(args: argparse.Namespace) -> dict[str, Any]:
         filler_ids = None
         using_text = False
 
+    if args.needle_filler:
+        filler_ids = json.loads(args.needle_filler.read_text())
+        if not isinstance(filler_ids, list) or len(filler_ids) < max(args.lengths):
+            raise ValueError("needle filler must be a token array covering the longest prompt")
+
     def run_batch(binary: Path, extra_args: list[str], cases_spec: list[tuple[int, float]]) -> list[dict[str, Any]]:
-        cap = max(length for length, _ in cases_spec) + args.needle_max_tokens + 256
+        cap = max(args.chunk, max(length for length, _ in cases_spec) + args.needle_max_tokens)
         cmd = [
             str(binary),
             "--model",
@@ -511,6 +537,8 @@ def _run_needle_eval(args: argparse.Namespace) -> dict[str, Any]:
             check=True,
         )
         rows = [json.loads(line) for line in res.stdout.strip().splitlines() if line.strip()]
+        if len(rows) != len(meta_cases) or any(not row.get("out_ids") for row in rows):
+            raise RuntimeError("incomplete needle results")
         out: list[dict[str, Any]] = []
         for meta, row in zip(meta_cases, rows):
             out_ids = row.get("out_ids", [])
@@ -573,6 +601,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tokenizer", type=Path, default=None)
     parser.add_argument("--lengths", type=int, nargs="+", default=[8192, 32768, 131072])
     parser.add_argument("--depths", type=float, nargs="+", default=[0.1, 0.5, 0.9])
+    parser.add_argument("--needle-filler", type=Path, help="JSON token array, used without repetition")
+    parser.add_argument("--min-top1", type=float, default=0.99)
     parser.add_argument("--needle-max-tokens", type=int, default=16)
     parser.add_argument("--max-mean-kl", type=float, default=0.05)
     parser.add_argument("--max-ppl-delta-pct", type=float, default=2.0)
@@ -593,8 +623,17 @@ def main(argv: list[str] | None = None) -> int:
         max_mean_kl=args.max_mean_kl,
         max_ppl_delta_pct=args.max_ppl_delta_pct,
         min_needle_recall=args.min_needle_recall,
+        min_top1=args.min_top1,
+        per_prompt=dist_result["per_prompt"] if dist_result else None,
     )
+    def provenance(path):
+        return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
     report = {
+        "reference": {**provenance(args.ref_binary), "args": args.ref_arg},
+        "candidate": {**provenance(args.cand_binary), "args": args.cand_arg or ["--adaptive-split-k"]},
+        "suite": provenance(args.suite) if args.suite else None,
+        "needle_filler": provenance(args.needle_filler) if args.needle_filler else None,
         "mode": args.mode,
         "kv_mode": args.kv_mode,
         "chunk": args.chunk,

@@ -1,6 +1,7 @@
 #include "bench_stats.hpp"
 #include "hip_bench.hpp"
 #include "prefill_attention.hpp"
+#include "sparse_attention.hpp"
 #include "wave_attention.hpp"
 #include <algorithm>
 #include <cmath>
@@ -13,6 +14,10 @@
 namespace {
 using namespace muse;
 
+#ifndef MUSE_INV_SHIFT
+#define MUSE_INV_SHIFT kInvShiftDefault
+#endif
+constexpr int kBenchShift = MUSE_INV_SHIFT;
 constexpr unsigned kWarmup = 6;
 constexpr unsigned kRepeats = 40;
 
@@ -550,7 +555,7 @@ void bench_prefill_fa2(const char *label, int pos, int m, int splits, bool local
                                    dim3(kNumKVHeads, (m + TQ - 1) / TQ, splits), BT, 0,
                                    stream, q.as<float>(), k.as<KV>(), v.as<KV>(), g.as<float>(),
                                    d_out.as<float>(), d_pm.as<float>(), d_pl.as<float>(),
-                                   d_po.as<float>(), pos, slots, local, splits, m);
+                                   d_po.as<float>(), pos, slots, local, splits, m, nullptr, 0);
             },
             reinterpret_cast<const void *>(prefill_attention_fa2_s<KV, TK, BT>), &ref_out);
     };
@@ -559,7 +564,7 @@ void bench_prefill_fa2(const char *label, int pos, int m, int splits, bool local
     test_fa2_s.template operator()<64, 512>("fa2_t4_k64");
 }
 
-void bench_fa2_q4_verify_and_prefill(const char *label, int pos, int m, int splits, bool is_verify) {
+void bench_fa2_q4_verify_and_prefill(const char *label, int pos, int m, int splits, bool is_verify, bool bench_lds = false) {
     Stream st;
     auto stream = st.handle;
     int slots = pos + m;
@@ -611,11 +616,14 @@ void bench_fa2_q4_verify_and_prefill(const char *label, int pos, int m, int spli
         HIP(hipStreamSynchronize(stream));
         double rel = 0.0;
         if (ref) {
-            if (!is_verify && std::memcmp(out.data(), ref->data(), out.size() * sizeof(float)))
+            const std::string name(variant);
+            const bool approx = name.size() > 3 && name.compare(name.size() - 3, 3, "_i8") == 0;
+            if (!approx && !is_verify &&
+                std::memcmp(out.data(), ref->data(), out.size() * sizeof(float)))
                 throw std::runtime_error(std::string(label) + " FA2 pair unroll changed output");
             auto e = error(out, *ref);
             rel = e.rel_l2;
-            if (!(rel < 1e-3))
+            if (!(rel < (approx ? 2e-2 : 1e-3)))
                 throw std::runtime_error(std::string(label) + " " + variant +
                                          " rel_l2=" + std::to_string(rel));
         }
@@ -661,7 +669,7 @@ void bench_fa2_q4_verify_and_prefill(const char *label, int pos, int m, int spli
                                    0, stream, d_q.as<float>(), d_k.as<KvQ4Group>(),
                                    d_v.as<KvQ4Group>(), d_g.as<float>(), d_out.as<float>(),
                                    d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(), pos, slots,
-                                   false, splits, m);
+                                   false, splits, m, nullptr, 0);
             },
             reinterpret_cast<const void *>(prefill_attention_fa2_s<KvQ4Group, 64, 512, 1>), nullptr,
             0.0);
@@ -669,7 +677,40 @@ void bench_fa2_q4_verify_and_prefill(const char *label, int pos, int m, int spli
         ref_p50 = r.second;
     }
 
+    if (bench_lds) {
+        auto test = [&]<int Layout>(const char *name) {
+            auto kernel = prefill_attention_fa2_s<KvQ4Group, 64, 512, 8, false, false, false, Layout>;
+            run_reduced(name, splits, [&]() {
+                hipLaunchKernelGGL(kernel, dim3(kNumKVHeads, unsigned((m + 3) / 4), unsigned(splits)),
+                                   512, 0, stream, d_q.as<float>(), d_k.as<KvQ4Group>(),
+                                   d_v.as<KvQ4Group>(), d_g.as<float>(), d_out.as<float>(),
+                                   d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(), pos, slots,
+                                   false, splits, m, nullptr, 0);
+            }, reinterpret_cast<const void *>(kernel), &ref_out, ref_p50);
+        };
+        test.template operator()<0>("baseline");
+        test.template operator()<1>("xor_k");
+        test.template operator()<2>("xor_v");
+        test.template operator()<3>("xor_kv");
+        return;
+    }
+
     auto test_sp = [&](int sp) {
+        if (!is_verify) {
+            run_reduced(
+                "fa2_t4_k64_i8", sp,
+                [&]() {
+                    hipLaunchKernelGGL(
+                        HIP_KERNEL_NAME(prefill_attention_fa2_s<KvQ4Group, 64, 512, 8, false, true>),
+                        dim3(kNumKVHeads, unsigned((m + 3) / 4), unsigned(sp)), 512, 0, stream,
+                        d_q.as<float>(), d_k.as<KvQ4Group>(), d_v.as<KvQ4Group>(), d_g.as<float>(),
+                        d_out.as<float>(), d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(),
+                        pos, slots, false, sp, m, nullptr, 0);
+                },
+                reinterpret_cast<const void *>(
+                    prefill_attention_fa2_s<KvQ4Group, 64, 512, 8, false, true>),
+                &ref_out, ref_p50);
+        }
         if (is_verify) {
             run_reduced(
                 "fa2_t4_k32", sp,
@@ -679,7 +720,7 @@ void bench_fa2_q4_verify_and_prefill(const char *label, int pos, int m, int spli
                                        0, stream, d_q.as<float>(), d_k.as<KvQ4Group>(),
                                        d_v.as<KvQ4Group>(), d_g.as<float>(), d_out.as<float>(),
                                        d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(), pos,
-                                       slots, false, sp, m);
+                                       slots, false, sp, m, nullptr, 0);
                 },
                 reinterpret_cast<const void *>(prefill_attention_fa2_s<KvQ4Group, 32, 512>),
                 &ref_out, ref_p50);
@@ -691,7 +732,7 @@ void bench_fa2_q4_verify_and_prefill(const char *label, int pos, int m, int spli
                                    dim3(kNumKVHeads, unsigned((m + 3) / 4), unsigned(sp)), 512, 0,
                                    stream, d_q.as<float>(), d_k.as<KvQ4Group>(), d_v.as<KvQ4Group>(),
                                    d_g.as<float>(), d_out.as<float>(), d_pm.as<float>(),
-                                   d_pl.as<float>(), d_po.as<float>(), pos, slots, false, sp, m);
+                                   d_pl.as<float>(), d_po.as<float>(), pos, slots, false, sp, m, nullptr, 0);
             },
             reinterpret_cast<const void *>(prefill_attention_fa2_s<KvQ4Group, 64, 512>), &ref_out,
             ref_p50);
@@ -712,6 +753,703 @@ void bench_fa2_q4_verify_and_prefill(const char *label, int pos, int m, int spli
         test_sp(splits);
     }
 }
+
+// Batch invariance of the fixed-segment Global Q4 kernel: partials of row t computed inside an
+// M-row verify block (TileQ=4) must equal bit for bit the partials of the same row computed as
+// an M=1 decode step (TileQ=1, position from device memory).
+void check_invariant(int pos, int m, int shift) {
+    Stream st;
+    auto stream = st.handle;
+    const int splits = 1 << shift, seg = inv_segment_keys(pos, shift);
+    if (inv_segment_keys(pos + m - 1, shift) != seg)
+        throw std::runtime_error("test rows cross an octave");
+    const int slots = pos + m;
+    uint32_t seed = 4242u + uint32_t(pos * 3 + m);
+    auto rand_vec = [&](size_t n) {
+        std::vector<float> v(n);
+        for (float &x : v)
+            x = rand_f32(seed);
+        return v;
+    };
+    auto make_q4 = [&]() {
+        auto x = rand_vec(size_t(slots) * kNumKVHeads * kHeadDim);
+        std::vector<KvQ4Group> h(x.size() / kKvQ4GroupSize);
+        for (size_t i = 0; i < h.size(); ++i)
+            kv_q4_quantize_group(x.data() + i * kKvQ4GroupSize, h[i]);
+        return h;
+    };
+    auto q = rand_vec(size_t(m) * kNumQHeads * kHeadDim);
+    auto keys = make_q4(), vals = make_q4();
+    Buffer d_q, d_k, d_v, d_pos;
+    upload(d_q, q, stream);
+    upload(d_k, keys, stream);
+    upload(d_v, vals, stream);
+    d_pos.allocate(sizeof(int32_t));
+    const size_t states = size_t(kNumQHeads) * splits;
+    Buffer pm_a, pl_a, po_a, pm_b, pl_b, po_b;
+    pm_a.allocate(size_t(m) * states * 4);
+    pl_a.allocate(size_t(m) * states * 4);
+    po_a.allocate(size_t(m) * states * kHeadDim * 4);
+    pm_b.allocate(states * 4);
+    pl_b.allocate(states * 4);
+    po_b.allocate(states * kHeadDim * 4);
+    launch_fa2_inv(stream, d_q.as<float>(), d_k.as<KvQ4Group>(), d_v.as<KvQ4Group>(),
+                   pm_a.as<float>(), pl_a.as<float>(), po_a.as<float>(), pos, nullptr, m, slots,
+                   splits, seg);
+    HIP(hipGetLastError());
+    HIP(hipStreamSynchronize(stream));
+    auto fetch = [&](const Buffer &b, size_t off, size_t n) {
+        std::vector<float> h(n);
+        HIP(hipMemcpy(h.data(), b.as<float>() + off, n * 4, hipMemcpyDeviceToHost));
+        return h;
+    };
+    for (int t = 0; t < m; ++t) {
+        int32_t row_pos = pos + t;
+        HIP(hipMemcpy(d_pos.ptr, &row_pos, 4, hipMemcpyHostToDevice));
+        launch_fa2_inv(stream, d_q.as<float>() + size_t(t) * kNumQHeads * kHeadDim,
+                       d_k.as<KvQ4Group>(), d_v.as<KvQ4Group>(), pm_b.as<float>(), pl_b.as<float>(),
+                       po_b.as<float>(), 0, d_pos.as<int32_t>(), 1, slots, splits, seg);
+        HIP(hipGetLastError());
+        HIP(hipStreamSynchronize(stream));
+        bool same = fetch(pm_b, 0, states) == fetch(pm_a, size_t(t) * states, states) &&
+                    fetch(pl_b, 0, states) == fetch(pl_a, size_t(t) * states, states);
+        auto a = fetch(po_a, size_t(t) * states * kHeadDim, states * kHeadDim);
+        auto b = fetch(po_b, 0, states * kHeadDim);
+        same = same && !std::memcmp(a.data(), b.data(), a.size() * 4);
+        if (!same)
+            throw std::runtime_error("batch invariance violated: pos=" + std::to_string(pos) +
+                                     " m=" + std::to_string(m) + " row=" + std::to_string(t));
+    }
+    // Check the final output as well. A verify batch can straddle a compact
+    // grid change. Match the engine's subdivision and its different M=1 reducer.
+    constexpr size_t width = size_t(kNumQHeads) * kHeadDim;
+    Buffer out;
+    out.allocate(m * width * sizeof(float));
+    auto reduce = [&](int first, int rows, int parts, bool decode) {
+        auto kernel = decode && parts >= 256 ? attention_splitk_reduce_long : attention_splitk_reduce;
+        hipLaunchKernelGGL(kernel, dim3(kNumQHeads, rows), kHeadDim, 0, stream,
+                           pm_a.as<float>(), pl_a.as<float>(), po_a.as<float>(), nullptr,
+                           out.as<float>() + first * width, rows, parts);
+    };
+    reduce(0, m, splits, false);
+    HIP(hipStreamSynchronize(stream));
+    auto full = fetch(out, 0, m * width);
+    auto grid = [&](int t) { return compact_inv_splits(pos + t, adaptive_splits(pos + t, true, shift)); };
+    for (bool decode : {false, true}) {
+        for (int first = 0; first < m;) {
+            int rows = 1;
+            while (!decode && first + rows < m && grid(first) == grid(first + rows))
+                ++rows;
+            int parts = grid(first).global;
+            launch_fa2_inv(stream, d_q.as<float>() + first * width, d_k.as<KvQ4Group>(),
+                           d_v.as<KvQ4Group>(), pm_a.as<float>(), pl_a.as<float>(), po_a.as<float>(),
+                           pos + first, nullptr, rows, slots, parts, seg);
+            reduce(first, rows, parts, decode);
+            first += rows;
+        }
+        HIP(hipGetLastError());
+        HIP(hipStreamSynchronize(stream));
+        auto compact = fetch(out, 0, m * width);
+        if (std::memcmp(full.data(), compact.data(), full.size() * sizeof(float)))
+            throw std::runtime_error("compact target/verify reduction mismatch");
+    }
+    std::cout << "{\"check\":\"invariant\",\"pos\":" << pos << ",\"m\":" << m
+              << ",\"shift\":" << shift << ",\"seg_keys\":" << seg << ",\"bitwise_equal\":true}\n";
+}
+
+// One workgroup per (group, KV head). Forced: block 0, the `recent` blocks before the chunk and
+// every block the chunk touches. Then `topk` highest scored older blocks. Output is ascending.
+__global__ __launch_bounds__(1024) void sparse_select(const float *__restrict__ score,
+                                                      int32_t *__restrict__ list, int pos, int m,
+                                                      int topk, int recent) {
+    __shared__ float val[kSparseMaxBlocks];
+    __shared__ unsigned char flag[kSparseMaxBlocks];
+    __shared__ float wv[16];
+    __shared__ int wi[16];
+    __shared__ int best_shared;
+    __shared__ int scan[1024];
+    const int g = blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x, lane = tid & 63, wave = tid >> 6;
+    const float *my_score = score + (size_t(kvh) * kSparseMaxGroups + g) * kSparseMaxBlocks;
+    const int nbt = (pos + m + kSparseKeys - 1) / kSparseKeys;
+    const int cand_end = max(pos / kSparseKeys - recent, 1);
+    for (int b = tid; b < kSparseMaxBlocks; b += 1024) {
+        flag[b] = (b == 0 || (b >= cand_end && b < nbt)) ? 1 : 0;
+        val[b] = (b >= 1 && b < cand_end) ? my_score[b] : -INFINITY;
+    }
+    __syncthreads();
+    for (int it = 0; it < topk; ++it) {
+        float bv = -INFINITY;
+        int bi = -1;
+        for (int b = tid; b < cand_end; b += 1024)
+            if (val[b] > bv) {
+                bv = val[b];
+                bi = b;
+            }
+#pragma unroll
+        for (int d = 32; d > 0; d >>= 1) {
+            float ov = __shfl_xor(bv, d);
+            int oi = __shfl_xor(bi, d);
+            if (ov > bv || (ov == bv && oi >= 0 && (bi < 0 || oi < bi))) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            wv[wave] = bv;
+            wi[wave] = bi;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float v = wv[0];
+            int i = wi[0];
+            for (int w = 1; w < 16; ++w)
+                if (wv[w] > v || (wv[w] == v && wi[w] >= 0 && (i < 0 || wi[w] < i))) {
+                    v = wv[w];
+                    i = wi[w];
+                }
+            best_shared = v > -INFINITY ? i : -1;
+            if (best_shared >= 0) {
+                flag[best_shared] = 1;
+                val[best_shared] = -INFINITY;
+            }
+        }
+        __syncthreads();
+        if (best_shared < 0)
+            break;
+    }
+    __syncthreads();
+    int cnt = 0;
+    for (int k = 0; k < 4; ++k)
+        cnt += flag[tid * 4 + k];
+    scan[tid] = cnt;
+    __syncthreads();
+    for (int off = 1; off < 1024; off <<= 1) {
+        int add = tid >= off ? scan[tid - off] : 0;
+        __syncthreads();
+        scan[tid] += add;
+        __syncthreads();
+    }
+    int pos_out = scan[tid] - cnt;
+    int32_t *base = list + (size_t(kvh) * kSparseMaxGroups + g) * kSparseListStride;
+    for (int k = 0; k < 4; ++k)
+        if (flag[tid * 4 + k]) {
+            if (pos_out < kSparseMaxSel)
+                base[1 + pos_out] = tid * 4 + k;
+            ++pos_out;
+        }
+    if (tid == 1023)
+        base[0] = min(scan[1023], kSparseMaxSel);
+}
+
+// Compare the selector alone, including repeated scores and the capacity tail.
+void check_sparse_select(int pos, int rows, bool bench) {
+    Stream st;
+    auto stream = st.handle;
+    constexpr int m = 512;
+    const int groups = bench ? m / rows : 4;
+    const int topk = sparse_budget(pos);
+    const int n = kNumKVHeads * kSparseMaxGroups;
+    std::vector<float> scores(size_t(n) * kSparseMaxBlocks);
+    uint32_t seed = 211u;
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < kSparseMaxBlocks; ++j) {
+            float v = rand_f32(seed);
+            if (i % 4 == 0)
+                v = j & 1 ? 0.0f : -0.0f;
+            if (i % 4 == 1)
+                v = float(j % 7) - 4;
+            scores[size_t(i) * kSparseMaxBlocks + j] = v;
+        }
+    Buffer score, old_list, new_list;
+    upload(score, scores, stream);
+    const size_t bytes = size_t(n) * kSparseListStride * sizeof(int32_t);
+    old_list.allocate(bytes);
+    new_list.allocate(bytes);
+    auto reference = [&] {
+        hipLaunchKernelGGL(sparse_select, dim3(groups, kNumKVHeads), 1024, 0, stream,
+                           score.as<float>(), old_list.as<int32_t>(), pos, m, topk, kSparseRecent);
+    };
+    auto candidate = [&] {
+        launch_sparse_select(stream, groups, score.as<float>(), new_list.as<int32_t>(), pos, m, topk);
+    };
+    reference();
+    candidate();
+    HIP(hipGetLastError());
+    HIP(hipStreamSynchronize(stream));
+    std::vector<int32_t> a(bytes / 4), b(bytes / 4);
+    HIP(hipMemcpy(a.data(), old_list.ptr, bytes, hipMemcpyDeviceToHost));
+    HIP(hipMemcpy(b.data(), new_list.ptr, bytes, hipMemcpyDeviceToHost));
+    for (int h = 0; h < kNumKVHeads; ++h)
+        for (int g = 0; g < groups; ++g) {
+            size_t start = (h * kSparseMaxGroups + g) * kSparseListStride;
+            int count = a[start];
+            if (count < 1 || count > kSparseMaxSel ||
+                std::memcmp(a.data() + start, b.data() + start, (count + 1) * sizeof(int32_t)))
+                throw std::runtime_error("Wave64 top-k list differs at " + std::to_string(pos));
+        }
+    if (bench) {
+        double p95 = 0;
+        auto base = measure_us(reference, stream, p95);
+        auto wave = measure_us(candidate, stream, p95);
+        std::cout << "{\"bench\":\"sparse_select\",\"pos\":" << pos << ",\"rows\":" << rows
+                  << ",\"k\":" << topk << ",\"base_us\":" << base << ",\"wave_us\":" << wave
+                  << ",\"wave_p95_us\":" << p95 << ",\"exact\":true}\n";
+    }
+}
+
+// P15-06: GPU block scores and selection against a CPU reference, per KV head and row group. With
+// `dense_check`, every block is selected and the sparse FA2 output must match dense FA2 (rel_l2 1e-3
+// for the reordered FP32 partials, int8 QK 2e-2).
+void check_sparse(int pos, int m, int topk, bool dense_check, int rows = 4) {
+    Stream st;
+    auto stream = st.handle;
+    const int kv_end = pos + m, nb = (kv_end + kSparseKeys - 1) / kSparseKeys;
+    const int groups = (m + rows - 1) / rows;
+    uint32_t seed = 4242u + uint32_t(pos) + uint32_t(m);
+    auto rand_vec = [&](size_t n) {
+        std::vector<float> v(n);
+        for (float &x : v)
+            x = rand_f32(seed);
+        return v;
+    };
+    auto make_q4 = [&](std::vector<float> *deq) {
+        auto x = rand_vec(size_t(kv_end) * kNumKVHeads * kHeadDim);
+        std::vector<KvQ4Group> h(x.size() / kKvQ4GroupSize);
+        if (deq)
+            deq->resize(x.size());
+        for (size_t i = 0; i < h.size(); ++i) {
+            kv_q4_quantize_group(x.data() + i * kKvQ4GroupSize, h[i]);
+            if (deq)
+                kv_q4_dequantize_group(h[i], deq->data() + i * kKvQ4GroupSize);
+        }
+        return h;
+    };
+    std::vector<float> kdeq;
+    auto keys = make_q4(&kdeq);
+    auto vals = make_q4(nullptr);
+    auto q = rand_vec(size_t(m) * kNumQHeads * kHeadDim);
+    Buffer d_q, d_k, d_v, d_g, d_pm, d_pl, d_po, d_out, d_out_dense;
+    upload(d_q, q, stream);
+    upload(d_k, keys, stream);
+    upload(d_v, vals, stream);
+    std::vector<float> gate(size_t(m) * kQkvgCols, 0.0f);
+    upload(d_g, gate, stream);
+    SparseScratch sp(topk, kv_end, m, rows);
+    // Prime the cache through a partial block, then append. A stale partial
+    // or an off-by-one in the first dirty block will disagree with the CPU.
+    sp.select(stream, d_k.as<KvQ4Group>(), d_q.as<float>(), pos - 17, 16);
+    sp.truncate(pos);
+    sp.select(stream, d_k.as<KvQ4Group>(), d_q.as<float>(), pos, m);
+    HIP(hipStreamSynchronize(stream));
+    std::vector<float> score(size_t(kNumKVHeads) * kSparseMaxGroups * kSparseMaxBlocks);
+    std::vector<int32_t> list(size_t(kNumKVHeads) * kSparseMaxGroups * kSparseListStride);
+    HIP(hipMemcpy(score.data(), sp.score.ptr, score.size() * 4, hipMemcpyDeviceToHost));
+    HIP(hipMemcpy(list.data(), sp.list.ptr, list.size() * 4, hipMemcpyDeviceToHost));
+
+    double worst = 0.0;
+    int bad = 0;
+    const int cand_end = std::max(pos / kSparseKeys - kSparseRecent, 1);
+    for (int kvh = 0; kvh < kNumKVHeads; ++kvh) {
+        std::vector<std::vector<float>> mn(nb, std::vector<float>(kHeadDim, INFINITY)),
+            mx(nb, std::vector<float>(kHeadDim, -INFINITY));
+        for (int key = 0; key < kv_end; ++key)
+            for (int d = 0; d < kHeadDim; ++d) {
+                float v = kdeq[(size_t(key) * kNumKVHeads + kvh) * kHeadDim + d];
+                int b = key / kSparseKeys;
+                mn[b][d] = std::min(mn[b][d], v);
+                mx[b][d] = std::max(mx[b][d], v);
+            }
+        for (int g = 0; g < groups; ++g) {
+            std::vector<double> cpu(nb, -1e300);
+            const int row = g * rows;
+            for (int hh = 0; hh < kHeadsPerKV; ++hh) {
+                const float *qv = q.data() + (size_t(row) * kNumQHeads + kvh * kHeadsPerKV + hh) * kHeadDim;
+                double n2 = 0;
+                for (int d = 0; d < kHeadDim; ++d)
+                    n2 += double(qv[d]) * qv[d];
+                double inv = 1.0 / std::sqrt(n2 + 1e-12);
+                for (int b = 0; b < nb; ++b) {
+                    double a = 0;
+                    for (int d = 0; d < kHeadDim; ++d)
+                        a += (qv[d] > 0 ? qv[d] * mx[b][d] : qv[d] * mn[b][d]) * inv;
+                    cpu[b] = std::max(cpu[b], a);
+                }
+            }
+            const float *gs = score.data() + (size_t(kvh) * kSparseMaxGroups + g) * kSparseMaxBlocks;
+            for (int b = 0; b < nb; ++b) {
+                double err = std::fabs(gs[b] - cpu[b]) / std::max(1.0, std::fabs(cpu[b]));
+                worst = std::max(worst, err);
+                if (err > 2e-3)
+                    ++bad;
+            }
+            const int32_t *l = list.data() + (size_t(kvh) * kSparseMaxGroups + g) * kSparseListStride;
+            const int n = l[0];
+            std::vector<char> in(nb, 0);
+            for (int i = 0; i < n; ++i) {
+                if (l[1 + i] < 0 || l[1 + i] >= nb || in[l[1 + i]] || (i && l[1 + i] <= l[i]))
+                    throw std::runtime_error("sparse list not ascending/unique");
+                in[l[1 + i]] = 1;
+            }
+            std::vector<double> cand;
+            for (int b = 1; b < cand_end; ++b)
+                cand.push_back(cpu[b]);
+            std::sort(cand.rbegin(), cand.rend());
+            const int want = std::min<int>(topk, int(cand.size()));
+            const double kth = want ? cand[want - 1] : 1e300, tol = 2e-3 * std::max(1.0, std::fabs(kth));
+            int extra = 0;
+            for (int b = 0; b < nb; ++b) {
+                bool forced = b == 0 || b >= cand_end;
+                if (forced && !in[b])
+                    throw std::runtime_error("sparse list misses a forced block");
+                if (!forced && in[b]) {
+                    ++extra;
+                    if (cpu[b] < kth - tol)
+                        throw std::runtime_error("sparse list keeps a low-scoring block");
+                }
+                if (!forced && !in[b] && cpu[b] > kth + tol)
+                    throw std::runtime_error("sparse list drops a top-k block");
+            }
+            if (extra != want)
+                throw std::runtime_error("sparse list top-k count " + std::to_string(extra) +
+                                         " != " + std::to_string(want));
+        }
+    }
+    if (bad)
+        throw std::runtime_error("sparse block scores differ from CPU: " + std::to_string(bad));
+
+    double rel_fp = -1, rel_i8 = -1;
+    if (dense_check) {
+        const int splits = kSparseSplits;
+        const size_t states = size_t(m) * kNumQHeads * splits;
+        d_pm.allocate(states * 4);
+        d_pl.allocate(states * 4);
+        d_po.allocate(states * kHeadDim * 4);
+        d_out.allocate(size_t(m) * kNumQHeads * kHeadDim * 4);
+        d_out_dense.allocate(size_t(m) * kNumQHeads * kHeadDim * 4);
+        auto reduce = [&](Buffer &out) {
+            hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, m), kHeadDim, 0, stream,
+                               d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(), d_g.as<float>(),
+                               out.as<float>(), m, splits);
+            HIP(hipStreamSynchronize(stream));
+            std::vector<float> h(size_t(m) * kNumQHeads * kHeadDim);
+            HIP(hipMemcpy(h.data(), out.ptr, h.size() * 4, hipMemcpyDeviceToHost));
+            return h;
+        };
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(prefill_attention_fa2_s<KvQ4Group, 64, 512, 8>),
+                           dim3(kNumKVHeads, unsigned((m + 3) / 4), unsigned(splits)), 512, 0, stream,
+                           d_q.as<float>(), d_k.as<KvQ4Group>(), d_v.as<KvQ4Group>(), d_g.as<float>(),
+                           d_out_dense.as<float>(), d_pm.as<float>(), d_pl.as<float>(),
+                           d_po.as<float>(), pos, kv_end, false, splits, m, nullptr, 0);
+        auto dense = reduce(d_out_dense);
+        sp.attend(stream, d_k.as<KvQ4Group>(), d_v.as<KvQ4Group>(), d_q.as<float>(),
+                  d_g.as<float>(), d_out.as<float>(), d_pm.as<float>(), d_pl.as<float>(),
+                  d_po.as<float>(), pos, kv_end, m, false);
+        rel_fp = error(reduce(d_out), dense).rel_l2;
+        if (rows == 4) {
+            sp.attend(stream, d_k.as<KvQ4Group>(), d_v.as<KvQ4Group>(), d_q.as<float>(),
+                      d_g.as<float>(), d_out.as<float>(), d_pm.as<float>(), d_pl.as<float>(),
+                      d_po.as<float>(), pos, kv_end, m, true);
+            rel_i8 = error(reduce(d_out), dense).rel_l2;
+        }
+        if (!(rel_fp < 1e-3) || !(rel_i8 < 2e-2))
+            throw std::runtime_error("sparse FA2 differs from dense: " + std::to_string(rel_fp) +
+                                     " int8 " + std::to_string(rel_i8));
+    }
+    std::cout << std::scientific << "{\"check\":\"sparse\",\"pos\":" << pos << ",\"m\":" << m
+              << ",\"rows\":" << rows << ",\"topk\":" << topk << ",\"score_err\":" << worst << ",\"rel_fp\":" << rel_fp
+              << ",\"rel_i8\":" << rel_i8 << ",\"ok\":true}\n";
+}
+
+// Causality: with the same keys and the same queries for rows [0, split), changing the queries of
+// rows >= split must not change the outputs of rows < split (what prefix KV reuse relies on).
+// Returns the number of early rows whose output differs bit for bit.
+int check_sparse_causal(int pos, int m, int split, int topk, bool expect_causal, int rows = 4) {
+    Stream st;
+    auto stream = st.handle;
+    const int kv_end = pos + m;
+    uint32_t seed = 9001u + uint32_t(pos) + uint32_t(m);
+    auto rand_vec = [&](size_t n) {
+        std::vector<float> v(n);
+        for (float &x : v)
+            x = rand_f32(seed);
+        return v;
+    };
+    auto make_q4 = [&]() {
+        auto x = rand_vec(size_t(kv_end) * kNumKVHeads * kHeadDim);
+        std::vector<KvQ4Group> h(x.size() / kKvQ4GroupSize);
+        for (size_t i = 0; i < h.size(); ++i)
+            kv_q4_quantize_group(x.data() + i * kKvQ4GroupSize, h[i]);
+        return h;
+    };
+    auto keys = make_q4(), vals = make_q4();
+    auto qa = rand_vec(size_t(m) * kNumQHeads * kHeadDim);
+    auto qb = qa;
+    auto tail = rand_vec(size_t(m - split) * kNumQHeads * kHeadDim);
+    std::copy(tail.begin(), tail.end(), qb.begin() + size_t(split) * kNumQHeads * kHeadDim);
+    Buffer d_k, d_v, d_g, d_pm, d_pl, d_po, d_out;
+    upload(d_k, keys, stream);
+    upload(d_v, vals, stream);
+    std::vector<float> gate(size_t(m) * kQkvgCols, 0.0f);
+    upload(d_g, gate, stream);
+    SparseScratch sp(topk, kv_end, m, rows);
+    const int splits = kSparseSplits;
+    const size_t states = size_t(m) * kNumQHeads * splits;
+    d_pm.allocate(states * 4);
+    d_pl.allocate(states * 4);
+    d_po.allocate(states * kHeadDim * 4);
+    d_out.allocate(size_t(m) * kNumQHeads * kHeadDim * 4);
+    auto run = [&](const std::vector<float> &q) {
+        Buffer d_q;
+        upload(d_q, q, stream);
+        sp.select(stream, d_k.as<KvQ4Group>(), d_q.as<float>(), pos, m);
+        sp.attend(stream, d_k.as<KvQ4Group>(), d_v.as<KvQ4Group>(), d_q.as<float>(),
+                  d_g.as<float>(), d_out.as<float>(), d_pm.as<float>(), d_pl.as<float>(),
+                  d_po.as<float>(), pos, kv_end, m, false);
+        hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, m), kHeadDim, 0, stream,
+                           d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(), d_g.as<float>(),
+                           d_out.as<float>(), m, splits);
+        HIP(hipStreamSynchronize(stream));
+        std::vector<float> h(size_t(m) * kNumQHeads * kHeadDim);
+        HIP(hipMemcpy(h.data(), d_out.ptr, h.size() * 4, hipMemcpyDeviceToHost));
+        return h;
+    };
+    auto oa = run(qa), ob = run(qb);
+    int differing = 0;
+    const size_t row_elems = size_t(kNumQHeads) * kHeadDim;
+    for (int r = 0; r < split; ++r)
+        if (std::memcmp(oa.data() + r * row_elems, ob.data() + r * row_elems, row_elems * 4))
+            ++differing;
+    std::cout << "{\"check\":\"sparse_causal\",\"pos\":" << pos << ",\"m\":" << m
+              << ",\"rows\":" << rows << ",\"split\":" << split << ",\"early_rows_changed\":" << differing << "}\n";
+    if (expect_causal && differing)
+        throw std::runtime_error("sparse selection is not causal: " + std::to_string(differing) +
+                                 " early rows changed");
+    return differing;
+}
+
+// M=1 Global Q4 decode. Time the pair and each stage independently.
+template <int TK, int PU = 1>
+std::vector<float> bench_inv_variant(const char *label, int pos, hipStream_t stream,
+                                         const float *q, const KvQ4Group *k, const KvQ4Group *v,
+                                         float *pm, float *pl, float *po, const float *gate,
+                                         float *out, const int32_t *d_pos, int splits, int seg,
+                                         const std::vector<float> &ref, double ref_p50) {
+    auto partial = [&]() {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(prefill_attention_fa2_s<KvQ4Group, TK, 128, PU, true>),
+                           dim3(kNumKVHeads, 1, splits), 128, 0, stream, q, k, v,
+                           static_cast<const float *>(nullptr), static_cast<float *>(nullptr), pm,
+                           pl, po, 0, pos + 1, false, splits, 1, d_pos, seg);
+    };
+    auto reduce = [&]() {
+        auto kernel = splits >= 256 ? attention_splitk_reduce_long : attention_splitk_reduce;
+        hipLaunchKernelGGL(kernel, kNumQHeads, kHeadDim, 0, stream, pm, pl, po, gate, out, 1, splits);
+    };
+    auto run = [&]() {
+        partial();
+        reduce();
+    };
+    run();
+    HIP(hipGetLastError());
+    std::vector<float> got(size_t(kNumQHeads) * kHeadDim);
+    HIP(hipStreamSynchronize(stream));
+    HIP(hipMemcpy(got.data(), out, got.size() * 4, hipMemcpyDeviceToHost));
+    double p95 = 0;
+    double p50 = measure_us(run, stream, p95);
+    double unused = 0;
+    double partial_us = measure_us(partial, stream, unused);
+    double reduce_us = measure_us(reduce, stream, unused);
+    hipFuncAttributes attr{};
+    HIP(hipFuncGetAttributes(
+        &attr, reinterpret_cast<const void *>(prefill_attention_fa2_s<KvQ4Group, TK, 128, PU, true>)));
+    std::cout << std::fixed << std::setprecision(2) << "{\"bench\":\"decode_inv\",\"label\":\""
+              << label << "\",\"pos\":" << pos << ",\"tile_k\":" << TK
+              << ",\"pair_unroll\":" << PU << ",\"splits\":" << splits
+              << ",\"partial_us\":" << partial_us << ",\"reduce_us\":" << reduce_us
+              << ",\"active_splits\":" << pos / seg + 1
+              << ",\"empty_workgroups\":" << (splits - pos / seg - 1) * kNumKVHeads
+              << ",\"seg_keys\":" << seg << ",\"p50_us\":" << p50 << ",\"p95_us\":" << p95
+              << ",\"speedup\":" << ref_p50 / p50 << ",\"rel_l2\":" << std::scientific
+              << error(got, ref).rel_l2 << std::fixed << ",\"vgpr\":" << attr.numRegs
+              << ",\"lds\":" << attr.sharedSizeBytes << ",\"spill\":" << attr.localSizeBytes
+              << "}\n";
+    return got;
+}
+
+void bench_decode(int pos, bool sweep = false) {
+    Stream st;
+    auto stream = st.handle;
+    const int slots = pos + 2;
+    uint32_t seed = 777u + uint32_t(pos);
+    auto rand_vec = [&](size_t n) {
+        std::vector<float> v(n);
+        for (float &x : v)
+            x = rand_f32(seed);
+        return v;
+    };
+    auto make_q4 = [&]() {
+        auto x = rand_vec(size_t(slots) * kNumKVHeads * kHeadDim);
+        std::vector<KvQ4Group> h(x.size() / kKvQ4GroupSize);
+        for (size_t i = 0; i < h.size(); ++i)
+            kv_q4_quantize_group(x.data() + i * kKvQ4GroupSize, h[i]);
+        return h;
+    };
+    auto q = rand_vec(size_t(kNumQHeads) * kHeadDim);
+    auto keys = make_q4(), vals = make_q4();
+    std::vector<float> gate(kQkvgCols, 0.0f);
+    Buffer d_q, d_k, d_v, d_g, d_pos, d_pm, d_pl, d_po, d_out;
+    upload(d_q, q, stream);
+    upload(d_k, keys, stream);
+    upload(d_v, vals, stream);
+    upload(d_g, gate, stream);
+    int32_t p = pos;
+    d_pos.allocate(4);
+    HIP(hipMemcpy(d_pos.ptr, &p, 4, hipMemcpyHostToDevice));
+    const size_t states = size_t(kNumQHeads) * 512;
+    d_pm.allocate(states * 4);
+    d_pl.allocate(states * 4);
+    d_po.allocate(states * kHeadDim * 4);
+    d_out.allocate(size_t(kNumQHeads) * kHeadDim * 4);
+
+    // Reference: legacy shipped schedule.
+    const int ref_splits = pos < 131072 ? 128 : (pos < 262144 ? 256 : 512);
+    auto ref_run = [&]() {
+        launch_wave_attention<KvQ4Group>(stream, d_q.as<float>(), d_k.as<KvQ4Group>(),
+                                         d_v.as<KvQ4Group>(), d_pm.as<float>(), d_pl.as<float>(),
+                                         d_po.as<float>(), pos, d_pos.as<int32_t>(), slots, false,
+                                         ref_splits);
+        auto kernel = ref_splits >= 256 && ref_splits % 64 == 0 ? attention_splitk_reduce_long
+                                                               : attention_splitk_reduce;
+        hipLaunchKernelGGL(kernel, kNumQHeads, kHeadDim, 0, stream, d_pm.as<float>(),
+                           d_pl.as<float>(), d_po.as<float>(), d_g.as<float>(), d_out.as<float>(), 1,
+                           ref_splits);
+    };
+    ref_run();
+    HIP(hipStreamSynchronize(stream));
+    std::vector<float> ref(size_t(kNumQHeads) * kHeadDim);
+    HIP(hipMemcpy(ref.data(), d_out.ptr, ref.size() * 4, hipMemcpyDeviceToHost));
+    double p95 = 0;
+    double ref_p50 = measure_us(ref_run, stream, p95);
+    std::cout << std::fixed << std::setprecision(2) << "{\"bench\":\"decode_inv\",\"label\":\"wave_h2\""
+              << ",\"pos\":" << pos << ",\"splits\":" << ref_splits << ",\"p50_us\":" << ref_p50
+              << ",\"p95_us\":" << p95 << "}\n";
+
+    if (sweep) {
+        for (int shift : {7, 8, 9}) {
+            auto full = adaptive_splits(pos, true, shift);
+            auto compact = compact_inv_splits(pos, full);
+            auto run = [&](const char *name, AttentionSplits grid) {
+                return bench_inv_variant<kInvDecodeTileK, 8>(
+                    name, pos, stream, d_q.as<float>(), d_k.as<KvQ4Group>(), d_v.as<KvQ4Group>(),
+                    d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(), d_g.as<float>(),
+                    d_out.as<float>(), d_pos.as<int32_t>(), grid.global, grid.global_seg, ref, ref_p50);
+            };
+            auto a = run("fa2_inv", full);
+            if (compact != full) {
+                auto b = run("fa2_compact", compact);
+                if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)))
+                    throw std::runtime_error("compact reduction differs from full grid");
+            }
+        }
+        return;
+    }
+    const int splits = 1 << kBenchShift, seg = inv_segment_keys(pos, kBenchShift);
+    auto go = [&]<int TK, int PU = 1>() {
+        bench_inv_variant<TK, PU>("fa2_inv", pos, stream, d_q.as<float>(), d_k.as<KvQ4Group>(),
+                              d_v.as<KvQ4Group>(), d_pm.as<float>(), d_pl.as<float>(),
+                              d_po.as<float>(), d_g.as<float>(), d_out.as<float>(),
+                              d_pos.as<int32_t>(), splits, seg, ref, ref_p50);
+    };
+    go.template operator()<16>();
+    go.template operator()<16, 2>();
+    go.template operator()<16, 4>();
+    go.template operator()<16, 8>();
+    go.template operator()<32>();
+}
+
+// DFlash verify (M rows): legacy wave_attention_verify against the fixed-segment kernel
+// (TileQ=4) for several TileK. Times include the Split-K reduction.
+template <int TK> void bench_verify_variant(int pos, int m, hipStream_t stream, const float *q,
+                                            const KvQ4Group *k, const KvQ4Group *v, float *pm,
+                                            float *pl, float *po, const float *gate, float *out,
+                                            int splits, int seg, double ref_p50) {
+    auto run = [&]() {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(prefill_attention_fa2_s<KvQ4Group, TK, 512, 1, true>),
+                           dim3(kNumKVHeads, (m + 3) / 4, splits), 512, 0, stream, q, k, v,
+                           static_cast<const float *>(nullptr), static_cast<float *>(nullptr), pm,
+                           pl, po, pos, pos + m, false, splits, m, static_cast<const int32_t *>(nullptr),
+                           seg);
+        hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, m), kHeadDim, 0, stream, pm,
+                           pl, po, gate, out, m, splits);
+    };
+    run();
+    HIP(hipGetLastError());
+    HIP(hipStreamSynchronize(stream));
+    double p95 = 0;
+    double p50 = measure_us(run, stream, p95);
+    std::cout << std::fixed << std::setprecision(2) << "{\"bench\":\"verify_inv\",\"pos\":" << pos
+              << ",\"m\":" << m << ",\"tile_k\":" << TK << ",\"splits\":" << splits
+              << ",\"p50_us\":" << p50 << ",\"speedup\":" << ref_p50 / p50 << "}\n";
+}
+
+void bench_verify_schedule(int pos, int m) {
+    Stream st;
+    auto stream = st.handle;
+    const int slots = pos + m;
+    uint32_t seed = 991u + uint32_t(pos + m);
+    auto rand_vec = [&](size_t n) {
+        std::vector<float> v(n);
+        for (float &x : v)
+            x = rand_f32(seed);
+        return v;
+    };
+    auto make_q4 = [&]() {
+        auto x = rand_vec(size_t(slots) * kNumKVHeads * kHeadDim);
+        std::vector<KvQ4Group> h(x.size() / kKvQ4GroupSize);
+        for (size_t i = 0; i < h.size(); ++i)
+            kv_q4_quantize_group(x.data() + i * kKvQ4GroupSize, h[i]);
+        return h;
+    };
+    auto q = rand_vec(size_t(m) * kNumQHeads * kHeadDim);
+    auto keys = make_q4(), vals = make_q4();
+    std::vector<float> gate(size_t(m) * kQkvgCols, 0.0f);
+    Buffer d_q, d_k, d_v, d_g, d_pm, d_pl, d_po, d_out;
+    upload(d_q, q, stream);
+    upload(d_k, keys, stream);
+    upload(d_v, vals, stream);
+    upload(d_g, gate, stream);
+    const size_t states = size_t(m) * kNumQHeads * 512;
+    d_pm.allocate(states * 4);
+    d_pl.allocate(states * 4);
+    d_po.allocate(states * kHeadDim * 4);
+    d_out.allocate(size_t(m) * kNumQHeads * kHeadDim * 4);
+    const int ref_splits = pos < 131072 ? 128 : (pos < 262144 ? 256 : 512);
+    auto ref_run = [&]() {
+        launch_wave_attention_verify<KvQ4Group>(stream, d_q.as<float>(), d_k.as<KvQ4Group>(),
+                                                d_v.as<KvQ4Group>(), d_pm.as<float>(),
+                                                d_pl.as<float>(), d_po.as<float>(), pos, m, slots,
+                                                false, ref_splits);
+        hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, m), kHeadDim, 0, stream,
+                           d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(), d_g.as<float>(),
+                           d_out.as<float>(), m, ref_splits);
+    };
+    ref_run();
+    HIP(hipStreamSynchronize(stream));
+    double p95 = 0;
+    double ref_p50 = measure_us(ref_run, stream, p95);
+    std::cout << std::fixed << std::setprecision(2) << "{\"bench\":\"verify_inv\",\"label\":\"wave_verify\",\"pos\":"
+              << pos << ",\"m\":" << m << ",\"splits\":" << ref_splits << ",\"p50_us\":" << ref_p50
+              << "}\n";
+    const int splits = 1 << kBenchShift, seg = inv_segment_keys(pos, kBenchShift);
+    auto go = [&]<int TK>() {
+        bench_verify_variant<TK>(pos, m, stream, d_q.as<float>(), d_k.as<KvQ4Group>(),
+                                 d_v.as<KvQ4Group>(), d_pm.as<float>(), d_pl.as<float>(),
+                                 d_po.as<float>(), d_g.as<float>(), d_out.as<float>(), splits, seg,
+                                 ref_p50);
+    };
+    go.template operator()<16>();
+    go.template operator()<32>();
+    go.template operator()<64>();
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -719,6 +1457,57 @@ int main(int argc, char **argv) {
         require_mi50();
         if (argc == 2 && std::string(argv[1]) == "--check-long-reduce") {
             check_long_reduce();
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--check-sparse") {
+            for (int pos : {16384, 32768, 65536, 65601, 131072, 131136, 261632})
+                check_sparse_select(pos, 4, false);
+            check_sparse(4096, 512, 64, true);  // every block selected: sparse FA2 equals dense
+            check_sparse(4096, 192, 64, true);
+            check_sparse(60000, 512, 48, false);
+            check_sparse(20000, 256, 24, false);
+            for (int rows : {1, 2, 4}) {
+                check_sparse(4096, 129, 64, true, rows);
+                check_sparse(20001, 129, 256, false, rows);
+                check_sparse_causal(20001, 129, 67, 96, true, rows);
+            }
+            for (int split : {256, 384})
+                check_sparse_causal(60000, 512, split, 48, true);
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--bench-sparse-select") {
+            for (int pos : {32256, 65024, 130560, 261632})
+                for (int rows : {1, 2, 4})
+                    check_sparse_select(pos, rows, true);
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--bench-schedules") {
+            for (int pos : {32766, 32767, 32768, 40959, 40960, 65536, 131072, 262144, 524288, max_context - 2})
+                bench_decode(pos, true);
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--bench-decode") {
+            for (int pos : {16384, 32768, 65536, 131072, 262144})
+                bench_decode(pos);
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--bench-verify-schedule") {
+            for (int pos : {32768, 131072})
+                for (int m : {4, 8, 16})
+                    bench_verify_schedule(pos, m);
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--check-invariant") {
+            for (int shift : {7, 8, 9})
+                for (int m : {1, 2, 3, 4, 5, 8, 16})
+                    for (int pos : {16384, 20001, 32768, 40953, 49145, 131075, 262128 - 16})
+                        check_invariant(pos, m, shift);
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--bench-lds") {
+            bench_fa2_q4_verify_and_prefill("boundary", 32768, 129, 17, false, true);
+            bench_fa2_q4_verify_and_prefill("32k", 32256, 512, 16, false, true);
+            bench_fa2_q4_verify_and_prefill("128k", 130560, 512, 64, false, true);
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--bench-verify") {

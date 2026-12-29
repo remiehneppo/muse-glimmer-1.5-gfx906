@@ -15,6 +15,9 @@ template <int Lanes> __device__ __forceinline__ float prefill_score(float x) {
 }
 
 constexpr int kHeadsPerKV = kNumQHeads / kNumKVHeads;
+// Sparse prefill block lists: [count, block ids...] per (KV head, causal query group).
+constexpr int kSparseListStride = 289;
+constexpr int kSparseMaxGroups = 512;
 
 template <typename KV>
 __device__ inline float read_attention_kv(const KV *p, int row, int d) {
@@ -314,108 +317,202 @@ __device__ __forceinline__ float2 q4_scale_bias(const KvQ4Group &g) {
     return make_float2(so.x, so.x * so.y);
 }
 
-// Zero-spill, 16-wave/CU FlashAttention-2 prefill kernel (opt-in under --adaptive-split-k).
-// TileQ=4 (512 threads, <=64 VGPR on gfx906), SubK=2 matching WaveHalf2,
+// Zero-spill, 16-wave/CU FlashAttention-2 kernel (opt-in under --adaptive-split-k).
+// TileQ = BlockThreads / 128 query rows per block (1, 2 or 4), SubK=2 matching WaveHalf2,
 // hardware v_exp_f32, zero-LDS DPP reductions, unmasked fast-path, and low-VGPR loaders.
 // Default `prefill_attention` stays untouched for bit-exact fixed-schedule traces.
+//
+// Fixed = false: legacy proportional key_span schedule (prefill).
+// Fixed = true: Global Q4 decode and verify. Segment `seg` covers keys
+// [seg * seg_keys, (seg + 1) * seg_keys) and every row masks it to its own length, so each row
+// runs the same pair-ordered FP32 chain whatever TileQ and block offset it lands in.
+// M=1 decode (TileQ=1) and M=16 verify (TileQ=4) are therefore bit-identical per row.
 template <typename KV, int TileK = 32, int BlockThreads = 512,
-          int PairUnroll = (std::is_same_v<KV, KvQ4Group> && TileK == 64 ? 8 : 1)>
+          int PairUnroll = (std::is_same_v<KV, KvQ4Group> && TileK == 64 ? 8 : 1),
+          bool Fixed = false, bool QkInt8 = false, bool Sparse = false, int Swizzle = 0>
 __global__ __launch_bounds__(BlockThreads, 1024 / BlockThreads) void prefill_attention_fa2_s(
     const float *__restrict__ q, const KV *__restrict__ k_cache, const KV *__restrict__ v_cache,
     const float *__restrict__ gate, float *__restrict__ out, float *__restrict__ pm,
-    float *__restrict__ pl, float *__restrict__ po, int pos, int slots, bool local, int splits,
-    int m) {
+    float *__restrict__ pl, float *__restrict__ po, int pos_arg, int slots, bool local,
+    int splits, int m, const int32_t *device_pos, int seg_keys) {
+    const int pos = (device_pos && !Sparse) ? *device_pos : pos_arg;
     constexpr int Lanes = 8;
     constexpr int TileQ = BlockThreads / (kHeadsPerKV * Lanes);
     constexpr int width = kHeadDim / Lanes; // 16
     constexpr float log2e = 1.44269504089f;
     constexpr float ln2 = 0.69314718056f;
-    static_assert(TileQ == 2 || TileQ == 4);
+    static_assert(TileQ == 1 || TileQ == 2 || TileQ == 4);
     static_assert(BlockThreads == kHeadsPerKV * Lanes * TileQ);
     static_assert(TileK == 8 || TileK == 16 || TileK == 32 || TileK == 64);
+    static_assert(Swizzle >= 0 && Swizzle <= 3);
+    static_assert(!Swizzle || (std::is_same_v<KV, KvQ4Group> && !Fixed && !Sparse && !QkInt8));
+    static_assert(!QkInt8 || (std::is_same_v<KV, KvQ4Group> && !Fixed));
+    // Sparse (P15-06): `device_pos` holds the block lists (one per KV head and row group,
+    // see kSparseListStride) and `seg_keys` the blocks per split. Global Q4 prefill only.
+    static_assert(!Sparse || (std::is_same_v<KV, KvQ4Group> && !Fixed && TileK == 64));
 
-    auto slot_pair = [](int p, int l) { return (p / 2) * 16 + l * 2 + (p % 2); };
-    auto slot_v = [](int d) { return (d / 16) * 16 + (d % 8) * 2 + (d / 8) % 2; };
+    // Spread adjacent key rows across LDS banks while keeping each pair adjacent.
+    auto slot_pair = [](int t, int p, int l) {
+        if constexpr (Swizzle & 1)
+            l ^= t & 7;
+        return (p / 2) * 16 + l * 2 + (p % 2);
+    };
+    auto slot_v = [](int kp, int d) {
+        if constexpr (Swizzle & 2)
+            d ^= kp & 7;
+        return (d / 16) * 16 + (d % 8) * 2 + (d / 8) % 2;
+    };
 
     int first = blockIdx.y * TileQ;
     int seg = blockIdx.z;
     int kv_head = blockIdx.x;
     int lane = threadIdx.x & (Lanes - 1);
     int last = min(first + TileQ - 1, m - 1);
-    int begin = key_span(pos + first, local, seg, splits).first;
-    int length = 0;
-    {
+    int begin = 0, length = 0;
+    int sel_first = 0;
+    if constexpr (Sparse) {
+        const int n_sel = device_pos[(kv_head * kSparseMaxGroups + blockIdx.y) * kSparseListStride];
+        sel_first = seg * seg_keys;
+        length = 64 * min(max(n_sel - sel_first, 0), seg_keys);
+    } else if constexpr (Fixed) {
+        begin = seg * seg_keys;
+        length = min(seg_keys, max(0, pos + last + 1 - begin));
+    } else {
+        begin = key_span(pos + first, local, seg, splits).first;
         auto tail = key_span(pos + last, local, seg, splits);
         length = tail.first + tail.length - begin;
     }
     int vis_lo = 0, vis_hi = 0;
-    WaveHalf2 qh[width / 2];
+    WaveHalf2 qh[QkInt8 ? 1 : width / 2];
+    // QkInt8: Q is rounded to int8 per (row, head). QK uses sdot4 on raw 4-bit codes, so tile
+    // staging skips the FP16 dequantization. Opt-in: it changes the score rounding.
+    uint32_t qd[4] = {};
+    float qscale = 0.0f, qsumf = 0.0f;
     {
         int tok = first + __builtin_amdgcn_readfirstlane(threadIdx.x / (Lanes * kHeadsPerKV));
         int head = kv_head * kHeadsPerKV + (threadIdx.x / Lanes) % kHeadsPerKV;
         int tok_clamped = min(tok, last);
         int idx = tok_clamped * kNumQHeads + head;
-        auto visible = key_span(pos + tok_clamped, local, seg, splits);
-        vis_lo = visible.first - begin;
-        vis_hi = vis_lo + visible.length;
+        if constexpr (Sparse) {
+            vis_lo = 0;
+            vis_hi = pos + tok_clamped + 1; // absolute key bound
+        } else if constexpr (Fixed) {
+            vis_lo = 0;
+            vis_hi = min(seg_keys, max(0, pos + tok_clamped + 1 - begin));
+        } else {
+            auto visible = key_span(pos + tok_clamped, local, seg, splits);
+            vis_lo = visible.first - begin;
+            vis_hi = vis_lo + visible.length;
+        }
         const float *qp = q + idx * kHeadDim;
+        if constexpr (QkInt8) {
+            // Lane owns dims [16 lane, 16 lane + 16): codes words 2h and 2h + 1 of group lane / 2.
+            // Even and odd nibbles of a word are separate dwords, so Q bytes follow that order.
+            float xs[16];
+            float amax = 0.0f;
 #pragma unroll
-        for (int p = 0; p < width / 2; ++p) {
-            float q0 = qp[16 * p + lane] * (kInvSqrtHeadDim * log2e);
-            float q1 = qp[16 * p + lane + 8] * (kInvSqrtHeadDim * log2e);
-            qh[p] = WaveHalf2{_Float16(q0), _Float16(q1)};
+            for (int i = 0; i < 16; ++i) {
+                xs[i] = qp[16 * lane + i] * (kInvSqrtHeadDim * log2e);
+                amax = fmaxf(amax, fabsf(xs[i]));
+            }
+#pragma unroll
+            for (int d = 4; d > 0; d >>= 1)
+                amax = fmaxf(amax, __shfl_xor(amax, d, Lanes));
+            float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+            qscale = amax * (1.0f / 127.0f);
+            int qsum = 0;
+#pragma unroll
+            for (int w = 0; w < 2; ++w) {
+#pragma unroll
+                for (int odd = 0; odd < 2; ++odd) {
+                    uint32_t packed = 0;
+#pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        int v = __float2int_rn(xs[8 * w + 2 * b + odd] * inv);
+                        qsum += v;
+                        packed |= (uint32_t(v) & 0xffu) << (8 * b);
+                    }
+                    qd[2 * w + odd] = packed;
+                }
+            }
+            qsumf = float(qsum);
+        } else {
+#pragma unroll
+            for (int p = 0; p < width / 2; ++p) {
+                float q0 = qp[16 * p + lane] * (kInvSqrtHeadDim * log2e);
+                float q1 = qp[16 * p + lane + 8] * (kInvSqrtHeadDim * log2e);
+                qh[p] = WaveHalf2{_Float16(q0), _Float16(q1)};
+            }
         }
     }
-    int base = local ? begin % slots : begin;
+    // Global Q4 is linear. Only the FP16 SWA cache wraps in a ring.
+    constexpr bool Q4 = std::is_same_v<KV, KvQ4Group>;
+    int base = !Q4 && local ? begin % slots : begin;
 
     float acc[width] = {};
     float peak = -INFINITY;
     float sum = 0.0f;
 
-    __shared__ WaveHalf2 k_lds[TileK][64];
+    __shared__ WaveHalf2 k_lds[QkInt8 ? 1 : TileK][64];
+    __shared__ uint4 k8_lds[QkInt8 ? TileK : 1][8];
+    __shared__ float2 km_lds[QkInt8 ? TileK : 1][8];
     __shared__ WaveHalf2 v_lds[TileK / 2][128];
 
+    int cur_key0 = 0; // Sparse: first key of the current tile
     auto load_tile = [&](int off, int count) {
         int tid = threadIdx.x;
         if constexpr (std::is_same_v<KV, KvQ4Group>)
             asm volatile("" : "+v"(tid));
         auto kv_row = [&](int t) {
-            int key = base + off + t;
-            return (key >= slots ? key - slots : key) * kNumKVHeads + kv_head;
+            int key = Sparse ? cur_key0 + t : base + off + t;
+            if constexpr (!Q4)
+                if (key >= slots)
+                    key -= slots;
+            return key * kNumKVHeads + kv_head;
         };
         if constexpr (std::is_same_v<KV, KvQ4Group>) {
-            // Fast 32-bit WaveHalf2 LDS writes (ds_write_b32), low live VGPRs -> 0 spill.
-            constexpr int k_items = TileK * 16;
-            for (int idx = tid; idx < k_items; idx += BlockThreads) {
-                int t = idx >> 4;
-                if (t < count) {
-                    int rem = idx & 15;
-                    int g = rem >> 2;
-                    int h = (rem >> 1) & 1;
-                    int sub = rem & 1;
-                    int p = g * 2 + h;
-                    const auto &grp = k_cache[kv_row(t) * kKvQ4GroupsPerHead + g];
-                    float2 sb = q4_scale_bias(grp);
-                    uint32_t w0 = grp.codes[2 * h];
-                    uint32_t w1 = grp.codes[2 * h + 1];
-                    int l_base = sub * 4;
-#pragma unroll 1
-                    for (int j = 0; j < 4; ++j) {
-                        int sh = (l_base + j) * 4;
-                        float k0 = fmaf(float((w0 >> sh) & 15u), sb.x, sb.y);
-                        float k1 = fmaf(float((w1 >> sh) & 15u), sb.x, sb.y);
-                        k_lds[t][slot_pair(p, l_base + j)] = WaveHalf2{_Float16(k0), _Float16(k1)};
+            if constexpr (QkInt8) {
+                // Raw codes: even and odd nibbles of each word land in separate byte lanes.
+                constexpr int k_items8 = TileK * 8;
+                for (int idx = tid; idx < k_items8; idx += BlockThreads) {
+                    int t = idx >> 3;
+                    if (t < count) {
+                        int l = idx & 7, g = l >> 1, h = l & 1;
+                        const auto &grp = k_cache[kv_row(t) * kKvQ4GroupsPerHead + g];
+                        uint32_t w0 = grp.codes[2 * h], w1 = grp.codes[2 * h + 1];
+                        k8_lds[t][l] = make_uint4(w0 & 0x0f0f0f0fu, (w0 >> 4) & 0x0f0f0f0fu,
+                                                  w1 & 0x0f0f0f0fu, (w1 >> 4) & 0x0f0f0f0fu);
+                        km_lds[t][l] = q4_scale_bias(grp);
+                    }
+                }
+            } else {
+                // One lane unpacks both words of a K pair. Reuse metadata for all
+                // eight nibbles and keep the original dot2 pairing and FP16 rounding.
+                for (int idx = tid; idx < TileK * 8; idx += BlockThreads) {
+                    int t = idx >> 3;
+                    if (t < count) {
+                        int p = idx & 7;
+                        const auto &grp = k_cache[kv_row(t) * kKvQ4GroupsPerHead + (p >> 1)];
+                        float2 sb = q4_scale_bias(grp);
+                        uint32_t w0 = grp.codes[2 * (p & 1)];
+                        uint32_t w1 = grp.codes[2 * (p & 1) + 1];
+#pragma unroll 4
+                        for (int j = 0; j < 8; ++j) {
+                            int sh = j * 4;
+                            float k0 = fmaf(float((w0 >> sh) & 15u), sb.x, sb.y);
+                            float k1 = fmaf(float((w1 >> sh) & 15u), sb.x, sb.y);
+                            k_lds[t][slot_pair(t, p, j)] = WaveHalf2{_Float16(k0), _Float16(k1)};
+                        }
                     }
                 }
             }
-            constexpr int v_items = TileK * 16;
+            constexpr int v_items = TileK * 8;
             for (int vi = tid; vi < v_items; vi += BlockThreads) {
-                int kp = vi >> 5;
-                int g = (vi >> 3) & 3;
-                int w = (vi >> 1) & 3;
-                int sub = vi & 1;
+                int kp = vi >> 4;
+                int g = (vi >> 2) & 3;
+                int w = vi & 3;
                 int t0 = kp * 2;
-                int d_base = g * 32 + w * 8 + sub * 4;
+                int d_base = g * 32 + w * 8;
                 if (t0 < count) {
                     const auto &grp0 = v_cache[kv_row(t0) * kKvQ4GroupsPerHead + g];
                     float2 sb0 = q4_scale_bias(grp0);
@@ -427,17 +524,17 @@ __global__ __launch_bounds__(BlockThreads, 1024 / BlockThreads) void prefill_att
                         sb1 = q4_scale_bias(grp1);
                         w1 = grp1.codes[w];
                     }
-#pragma unroll 1
-                    for (int j = 0; j < 4; ++j) {
-                        int sh = (sub * 4 + j) * 4;
+#pragma unroll 4
+                    for (int j = 0; j < 8; ++j) {
+                        int sh = j * 4;
                         float v0 = fmaf(float((w0 >> sh) & 15u), sb0.x, sb0.y);
                         float v1 = fmaf(float((w1 >> sh) & 15u), sb1.x, sb1.y);
-                        v_lds[kp][slot_v(d_base + j)] = WaveHalf2{_Float16(v0), _Float16(v1)};
+                        v_lds[kp][slot_v(kp, d_base + j)] = WaveHalf2{_Float16(v0), _Float16(v1)};
                     }
                 } else {
 #pragma unroll
-                    for (int j = 0; j < 4; ++j)
-                        v_lds[kp][slot_v(d_base + j)] = WaveHalf2{_Float16(0), _Float16(0)};
+                    for (int j = 0; j < 8; ++j)
+                        v_lds[kp][slot_v(kp, d_base + j)] = WaveHalf2{_Float16(0), _Float16(0)};
                 }
             }
         } else {
@@ -452,7 +549,7 @@ __global__ __launch_bounds__(BlockThreads, 1024 / BlockThreads) void prefill_att
                     int l = rem & 7;
                     int d0 = 16 * p + l;
                     int row = kv_row(t) * kHeadDim;
-                    k_lds[t][slot_pair(p, l)] = WaveHalf2{kf[row + d0], kf[row + d0 + 8]};
+                    k_lds[t][slot_pair(t, p, l)] = WaveHalf2{kf[row + d0], kf[row + d0 + 8]};
                 }
             }
             constexpr int v_pairs = (TileK / 2) * 128;
@@ -462,25 +559,45 @@ __global__ __launch_bounds__(BlockThreads, 1024 / BlockThreads) void prefill_att
                 int t0 = kp * 2;
                 _Float16 v0 = (t0 < count) ? vf[kv_row(t0) * kHeadDim + d] : _Float16(0);
                 _Float16 v1 = (t0 + 1 < count) ? vf[kv_row(t0 + 1) * kHeadDim + d] : _Float16(0);
-                v_lds[kp][slot_v(d)] = WaveHalf2{v0, v1};
+                v_lds[kp][slot_v(kp, d)] = WaveHalf2{v0, v1};
             }
         }
     };
 
+
     auto dot_key = [&](int t) {
+        if constexpr (QkInt8) {
+            uint4 kc = k8_lds[t][lane];
+            float2 meta = km_lds[t][lane];
+            int a = __builtin_amdgcn_sdot4(int(qd[0]), int(kc.x), 0, false);
+            a = __builtin_amdgcn_sdot4(int(qd[1]), int(kc.y), a, false);
+            a = __builtin_amdgcn_sdot4(int(qd[2]), int(kc.z), a, false);
+            a = __builtin_amdgcn_sdot4(int(qd[3]), int(kc.w), a, false);
+            return dpp_sum_8(fmaf(meta.x, float(a), meta.y * qsumf)) * qscale;
+        }
         float d = 0.0f;
 #pragma unroll
         for (int p = 0; p < width / 2; ++p)
-            d = __builtin_amdgcn_fdot2(qh[p], k_lds[t][slot_pair(p, lane)], d, false);
+            d = __builtin_amdgcn_fdot2(qh[p], k_lds[t][slot_pair(t, p, lane)], d, false);
         return dpp_sum_8(d);
     };
 
     for (int off = 0; off < length; off += TileK) {
         int count = min(TileK, length - off);
-        load_tile(off, count);
+        if constexpr (Sparse) {
+            cur_key0 = device_pos[(kv_head * kSparseMaxGroups + blockIdx.y) * kSparseListStride + 1 +
+                                  sel_first + off / 64] * 64;
+            count = max(0, min(TileK, pos + last + 1 - cur_key0));
+        }
+        // Expose the constant count on interior tiles so the compiler can
+        // eliminate the tail predicates and the second V bounds check.
+        if (Q4 && count == TileK)
+            load_tile(off, TileK);
+        else
+            load_tile(off, count);
         __syncthreads();
-        int lo = vis_lo - off;
-        int hi = min(count, vis_hi - off);
+        int lo = Sparse ? 0 : vis_lo - off;
+        int hi = min(count, vis_hi - (Sparse ? cur_key0 : off));
         if (lo <= 0 && hi >= TileK) {
             // Amortize LDS address updates and loop control over eight pairs.
             // Keep the original two-key peak/rescale order and the short verify loop.
@@ -503,7 +620,7 @@ __global__ __launch_bounds__(BlockThreads, 1024 / BlockThreads) void prefill_att
                 WaveHalf2 pp{_Float16(p0), _Float16(p1)};
 #pragma unroll
                 for (int i = 0; i < width; ++i)
-                    acc[i] = __builtin_amdgcn_fdot2(pp, v_lds[sb >> 1][slot_v(i * Lanes + lane)],
+                    acc[i] = __builtin_amdgcn_fdot2(pp, v_lds[sb >> 1][slot_v(sb >> 1, i * Lanes + lane)],
                                                     acc[i], false);
             }
         } else {
@@ -532,7 +649,7 @@ __global__ __launch_bounds__(BlockThreads, 1024 / BlockThreads) void prefill_att
 #pragma unroll
                     for (int i = 0; i < width; ++i)
                         acc[i] = __builtin_amdgcn_fdot2(
-                            pp, v_lds[sb >> 1][slot_v(i * Lanes + lane)], acc[i], false);
+                            pp, v_lds[sb >> 1][slot_v(sb >> 1, i * Lanes + lane)], acc[i], false);
                 }
             }
         }
@@ -567,21 +684,40 @@ __global__ __launch_bounds__(BlockThreads, 1024 / BlockThreads) void prefill_att
     }
 }
 
+constexpr int kInvDecodeTileK = 16;
+// The eight-nibble loader fills all 512 verify threads at TileK=64.
+constexpr int kInvVerifyTileK = 64;
+
 template <typename KV>
 inline void launch_prefill_attention(hipStream_t stream, const float *q, const KV *k, const KV *v,
                                      const float *gate, float *out, float *pm, float *pl, float *po,
                                      int pos, int m, int slots, bool local, int splits,
-                                     bool fast_fa2 = false) {
+                                     bool fast_fa2 = false, bool qk_int8 = false) {
     constexpr int kMinFa2M = std::is_same_v<KV, KvQ4Group> ? 4 : 16;
     if (fast_fa2 && m >= kMinFa2M) {
+        if constexpr (std::is_same_v<KV, KvQ4Group>) {
+            if (qk_int8 && m >= 128 && !local) {
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(prefill_attention_fa2_s<KV, 64, 512, 8, false, true>),
+                                   dim3(kNumKVHeads, (m + 3) / 4, splits), 512, 0, stream,
+                                   q, k, v, gate, out, pm, pl, po, pos, slots, local, splits, m, nullptr, 0);
+                return;
+            }
+        }
         if (m >= 128) {
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(prefill_attention_fa2_s<KV, 64, 512>),
+            constexpr int unroll = std::is_same_v<KV, KvQ4Group> ? 8 : 1;
+#ifdef MUSE_BENCH_LDS
+            constexpr int layout = std::is_same_v<KV, KvQ4Group> ? MUSE_BENCH_LDS : 0;
+#else
+            constexpr int layout = 0;
+#endif
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(prefill_attention_fa2_s<KV, 64, 512, unroll,
+                                                                       false, false, false, layout>),
                                dim3(kNumKVHeads, (m + 3) / 4, splits), 512, 0, stream,
-                               q, k, v, gate, out, pm, pl, po, pos, slots, local, splits, m);
+                               q, k, v, gate, out, pm, pl, po, pos, slots, local, splits, m, nullptr, 0);
         } else {
             hipLaunchKernelGGL(HIP_KERNEL_NAME(prefill_attention_fa2_s<KV, 32, 512>),
                                dim3(kNumKVHeads, (m + 3) / 4, splits), 512, 0, stream,
-                               q, k, v, gate, out, pm, pl, po, pos, slots, local, splits, m);
+                               q, k, v, gate, out, pm, pl, po, pos, slots, local, splits, m, nullptr, 0);
         }
         return;
     }
@@ -596,6 +732,24 @@ inline void launch_prefill_attention(hipStream_t stream, const float *q, const K
     hipLaunchKernelGGL(kernel, dim3(kNumKVHeads, (m + tile - 1) / tile, splits),
                        kHeadsPerKV * (small ? 16 : 8) * tile, 0, stream,
                        q, k, v, gate, out, pm, pl, po, pos, slots, local, splits, m);
+}
+
+// Global Q4 adaptive decode (m == 1, `device_pos` set) and DFlash verify (m <= 16). Rows are
+// batch-invariant: M=1 and M=16 give bit-identical per-row partials for the same `seg_keys`.
+inline void launch_fa2_inv(hipStream_t stream, const float *q, const KvQ4Group *k,
+                           const KvQ4Group *v, float *pm, float *pl, float *po, int pos,
+                           const int32_t *device_pos, int m, int slots, int splits, int seg_keys) {
+    if (m == 1) {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(prefill_attention_fa2_s<KvQ4Group, kInvDecodeTileK, 128, 8, true>),
+                           dim3(kNumKVHeads, 1, splits), 128, 0, stream, q, k, v,
+                           static_cast<const float *>(nullptr), static_cast<float *>(nullptr), pm,
+                           pl, po, pos, slots, false, splits, 1, device_pos, seg_keys);
+        return;
+    }
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(prefill_attention_fa2_s<KvQ4Group, kInvVerifyTileK, 512, 1, true>),
+                       dim3(kNumKVHeads, (m + 3) / 4, splits), 512, 0, stream, q, k, v,
+                       static_cast<const float *>(nullptr), static_cast<float *>(nullptr), pm, pl,
+                       po, pos, slots, false, splits, m, device_pos, seg_keys);
 }
 } // namespace muse
 #endif

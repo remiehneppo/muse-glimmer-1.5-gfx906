@@ -79,9 +79,12 @@ class DraftCosts {
         int slow = 0, bypass = 0;
         double &cost(DraftChoice c) { return ema[int(c.source)][std::countr_zero(unsigned(c.block))]; }
     };
-    Bucket bins[4]{};
+    // Attention cost changes at each long-context segment boundary. Do
+    // not carry a short-context bypass or draft estimate into the next bin.
+    Bucket bins[6]{};
     Bucket &bin(int pos) {
-        return bins[(pos >= 32768) + (pos >= 65536) + (pos >= 131072)];
+        return bins[(pos >= 32768) + (pos >= 65536) + (pos >= 131072) +
+                    (pos >= 262144) + (pos >= 524288)];
     }
 
   public:
@@ -104,15 +107,17 @@ class DraftCosts {
             }
         }
         auto current = b.active;
-        if (current.block > max_block || (current.source == DraftSource::Lookup &&
-                                         available < current.block - 1))
+        if (current.block > max_block || (current.source == DraftSource::Assistant && !assistant) ||
+            (current.source == DraftSource::Lookup && available < current.block - 1))
             current = {};
         return b.cost(best) <= .95 * b.cost(current) ? best : current;
     }
 
-    void observe(int pos, DraftChoice c, double ms) {
+    // Return whether this measurement calibrated a previously unseen arm.
+    bool observe(int pos, DraftChoice c, double ms) {
         auto &b = bin(pos);
         auto &cost = b.cost(c);
+        const bool calibration = !cost;
         cost = cost ? .75 * cost + .25 * ms : ms;
         b.active = c;
         if (c.source == DraftSource::Target) {
@@ -128,6 +133,7 @@ class DraftCosts {
         } else {
             b.slow = 0;
         }
+        return calibration;
     }
 };
 } // namespace muse

@@ -1,6 +1,6 @@
 # Tiến độ triển khai
 
-Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối để tới thẳng việc có thể làm. Các ô trong file giai đoạn là nguồn tiến độ. Bảng đếm số bước đã kiểm, không ước lượng phần trăm công sức. `P5`–`P7` là phần mở rộng tùy chọn đã kiểm; `P8`–`P14` là 7 trụ cột tối ưu phần cứng MI50 ([lộ trình chi tiết](../MI50_OPTIMIZATION_ROADMAP.md)).
+Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối để tới thẳng việc có thể làm. Các ô trong file giai đoạn là nguồn tiến độ. Bảng đếm số bước đã kiểm, không ước lượng phần trăm công sức. `P5`–`P7` là phần mở rộng tùy chọn đã kiểm; `P8`–`P19` là các giai đoạn tối ưu phần cứng MI50 ([lộ trình chi tiết](../MI50_OPTIMIZATION_ROADMAP.md)).
 
 <!-- progress -->
 
@@ -25,9 +25,13 @@ Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối đ
 | [P12 · Occupancy GEMM và container v2](P12-gemm-occupancy-and-container-v2.md) | 2/4 | 6/12 | [P12-02](P12-gemm-occupancy-and-container-v2.md#p12-02) |
 | [P13 · Quản lý điện năng 178W và xung nhịp MI50](P13-mi50-power-and-clocks.md) | 1/3 | 3/9 | [P13-02](P13-mi50-power-and-clocks.md#p13-02) |
 | [P14 · Tối ưu một coding agent trên MI50](P14-single-agent-optimization.md) | 0/8 | 5/24 | [P14-01](P14-single-agent-optimization.md#p14-01) |
+| [P16 · Prefill và decode ở context dài](P16-long-context.md) | 2/8 | 9/15 | [P16-01](P16-long-context.md#p16-01), [P16-03](P16-long-context.md#p16-03), [P16-04](P16-long-context.md#p16-04), [P16-05](P16-long-context.md#p16-05), [P16-06](P16-long-context.md#p16-06), [P16-07](P16-long-context.md#p16-07) |
+| [P17 · Tối ưu prefill và decode context dài trên MI50](P17-long-context.md) | 8/8 | 21/21 | — |
+| [P18 · Tối ưu độ trễ cho coding agent](P18-agent.md) | 8/8 | 16/16 | — |
+| [P19 · Giảm thời gian chờ khi sửa prompt](P19-agent.md) | 2/6 | 4/12 | [P19-02](P19-agent.md#p19-02), [P19-03](P19-agent.md#p19-03) |
 | **Target P0–P4** | **55/55** | **166/166** | |
 | **Tùy chọn P5–P7** | **14/15** | **42/45** | |
-| **Tối ưu MI50 P8–P14** | **16/39** | **62/120** | |
+| **Tối ưu MI50 P8–P19** | **36/69** | **112/184** | |
 
 - [P6-02](P6-persistent.md#p6-02) · Dừng theo kết quả P6-01 (chi phí điều phối < 9% / ~2,8 ms; ưu tiên P5 DFlash-2).
 

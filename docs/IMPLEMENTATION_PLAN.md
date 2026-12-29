@@ -36,6 +36,12 @@ Bảng mô tả mục tiêu nghiệm thu. Các bước độc lập có thể tr
 | P12 · Occupancy GEMM và container v2 | Vượt ngưỡng `<= 64 VGPR` (16 wave/CU) cho prefill GEMM, chốt `ADR-0003` container `.mi50` v2 pre-repacked và nạp `pread` đa luồng |
 | P13 · Quản lý điện năng 178W và xung nhịp MI50 | Thu thập telemetry `tok/J` và ECC, đo A/B `FCLK` DPM7 `1278 MHz` và quy trình kiểm định undervolt an toàn dưới trần `178 W` |
 | P14 · Tối ưu một coding agent trên MI50 | [Benchmark, prompt lookup, checkpoint và kernel](MI50_SINGLE_AGENT_OPTIMIZATION_PLAN.md) |
+| P16 · Prefill và decode ở context dài | [Kernel Global Q4, GEMM, verify và benchmark](tickets/P16-long-context.md) · [Kết quả](results/mi50-p16.md) |
+| P17 · Tối ưu prefill và decode context dài | [Kế hoạch và KPI](MI50_P17_OPTIMIZATION_PLAN.md) · [Checklist](tickets/P17-long-context.md) · [Nghiệm thu](results/mi50-p17.md#nghiệm-thu-p17-07) |
+| P18 · Độ trễ coding agent | [Kế hoạch](MI50_P18_OPTIMIZATION_PLAN.md) · [Checklist](tickets/P18-agent.md) · [Số đo](results/mi50-p18.md) |
+| P19 · Sửa cuối prompt | [Kế hoạch](MI50_P19_OPTIMIZATION_PLAN.md) · [Checklist](tickets/P19-agent.md) · [Số đo](results/mi50-p19.md) |
+
+P16 kế thừa [các thử nghiệm P15](MI50_LONG_CONTEXT_PLAN.md) và [số liệu nền](results/mi50-p15.md).
 
 Sau khi chốt [ADR-0001](adr/ADR-0001-grouped-only-architecture.md) (loại bỏ `meta`, `bf16_lut`, `grouped_row`, `row_split_meta`) và hoàn tất HTTP gateway + `SessionCache` RAM ở Đợt 1–7 ([MI50_DECODE_PLAN.md](MI50_DECODE_PLAN.md), [SESSION_CACHE.md](SESSION_CACHE.md)), lộ trình tối ưu phần cứng MI50 tiếp theo (`P8`–`P13`) được đặc tả chi tiết tại [MI50_OPTIMIZATION_ROADMAP.md](MI50_OPTIMIZATION_ROADMAP.md) cùng hai dự thảo [ADR-0002](adr/ADR-0002-tiered-kv-and-batched-decode.md) và [ADR-0003](adr/ADR-0003-prerepacked-container-v2.md). Bộ công cụ kiểm chứng trước triển khai (`eval_attention_quality.py`, `mi50_telemetry.py`, `bench_load.py --breakdown`, `bench_baselines.py`, `verify_optimization_gates.py`) được mô tả tại [BUILD.md](BUILD.md#bộ-công-cụ-kiểm-chứng-tối-ưu-trước-triển-khai). Các phạm vi vẫn giữ ngoài kế hoạch gồm tự lượng tử hoặc huấn luyện lại trọng số, W4A4/W3A8/W2A8, multi-GPU, CPU offload, vision và GGUF tổng quát. Chỉ xem xét assembly thủ công nếu có bằng chứng hạn chế từ compiler HIP.
 

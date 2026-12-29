@@ -1,6 +1,7 @@
 #include "bench_stats.hpp"
 #include "dispatch_gemm.hpp"
 #include "hip_bench.hpp"
+#include "swiglu_a8.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -361,10 +362,18 @@ void check_interleaved(unsigned n, unsigned k) {
         check(m, x - 1);
 }
 
-void bench_smallm_repacked(unsigned n, unsigned k, unsigned m) {
+void bench_repacked(unsigned n, unsigned k, unsigned m, bool metadata = false,
+                    bool fusion = false, bool pipeline = false) {
     Stream st;
     auto stream = st.handle;
     auto data = make_synthetic(m, n, k, 0, 0, 0);
+    if (fusion) {
+        // Keep the synthetic post-SwiGLU scale representable in FP16.
+        if (n != 39936 || k != 6656 || m == 0 || m % 64)
+            throw std::invalid_argument("Gate/Up fusion requires full target tiles");
+        for (unsigned t = 0; t < m; ++t)
+            data.sx[t] = float(_Float16(std::max(0x1p-24f, data.sx[t] * 0x1p-12f)));
+    }
     Buffer codes, params, a, sums, sx, out, temp;
     upload(codes, data.codes, stream);
     upload(params, data.params, stream);
@@ -384,6 +393,73 @@ void bench_smallm_repacked(unsigned n, unsigned k, unsigned m) {
     HIP(hipMemcpyAsync(ref.data(), out.ptr, count * sizeof(float), hipMemcpyDeviceToHost, stream));
     repack_projection(stream, codes.ptr, params.ptr, n, k, temp.ptr);
     HIP(hipStreamSynchronize(stream));
+
+    if (fusion) {
+        // Compare both pipelines with gemm_ref (before repack) + baseline SwiGLU.
+        constexpr unsigned hidden = 19968;
+        const size_t elements = size_t(m) * hidden;
+        Buffer z, scale, quant, totals;
+        z.allocate(elements * sizeof(float));
+        scale.allocate(m * sizeof(float));
+        quant.allocate(elements);
+        totals.allocate(elements / 256 * sizeof(int32_t));
+        auto finish = [&]<bool Fused>() {
+            hipLaunchKernelGGL(batched_swiglu_a8<Fused>, dim3(m), 256, 0, stream,
+                               Fused ? nullptr : out.as<float>(), m, hidden, z.as<float>(),
+                               scale.as<float>(), quant.as<int8_t>(), totals.as<int32_t>());
+        };
+        auto snapshot = [&]() {
+            std::vector<uint8_t> bytes((elements + m) * sizeof(float) + elements +
+                                       elements / 256 * sizeof(int32_t));
+            size_t offset = 0;
+            auto copy = [&](Buffer &buffer, size_t len) {
+                HIP(hipMemcpyAsync(bytes.data() + offset, buffer.ptr, len, hipMemcpyDeviceToHost,
+                                   stream));
+                offset += len;
+            };
+            copy(z, elements * sizeof(float));
+            copy(scale, m * sizeof(float));
+            copy(quant, elements);
+            copy(totals, elements / 256 * sizeof(int32_t));
+            HIP(hipStreamSynchronize(stream));
+            return bytes;
+        };
+        finish.template operator()<false>();
+        const auto expected = snapshot();
+        auto bench = [&]<bool Fused>() {
+            auto launch = [&] {
+                if constexpr (Fused)
+                    launch_gate_swiglu(stream, codes.as<uint32_t>(), params.as<Params>(),
+                                       a.as<uint32_t>(), sums.as<int32_t>(), sx.as<float>(), m,
+                                       z.as<float>());
+                else
+                    launch_projection<kProjectionRows>(
+                        stream, codes.as<uint32_t>(), params.as<Params>(), a.as<uint32_t>(),
+                        stride_a_words, sums.as<int32_t>(), data.stride_sums, sx.as<float>(),
+                        m, n, k, out.as<float>(), n);
+                finish.template operator()<Fused>();
+            };
+            HIP(hipMemsetAsync(out.ptr, 0xff, count * sizeof(float), stream));
+            HIP(hipMemsetAsync(z.ptr, 0xff, elements * sizeof(float), stream));
+            HIP(hipMemsetAsync(scale.ptr, 0xff, m * sizeof(float), stream));
+            HIP(hipMemsetAsync(quant.ptr, 0x80, elements, stream));
+            HIP(hipMemsetAsync(totals.ptr, 0x80, elements / 256 * sizeof(int32_t), stream));
+            launch();
+            HIP(hipGetLastError());
+            if (snapshot() != expected)
+                throw std::runtime_error("Gate/Up epilogue mismatch vs gemm_ref");
+            double p95 = 0;
+            double p50 = measure_us(launch, stream, p95);
+            auto meta = inspect_kernel("gate", gemm_prefill<64, 64, 4, 4, kProjectionRows,
+                                       true, true, true, false, false, Fused>);
+            std::cout << "{\"m\":" << m << ",\"fused\":" << (Fused ? "true" : "false")
+                      << ",\"exact\":true,\"p50_us\":" << p50 << ",\"p95_us\":" << p95
+                      << ",\"vgpr\":" << meta.regs << "}\n";
+        };
+        bench.template operator()<false>();
+        bench.template operator()<true>();
+        return;
+    }
 
     double base_p50 = 0.0;
     auto test = [&](const char *label, auto &&launch, const void *fn) {
@@ -408,6 +484,50 @@ void bench_smallm_repacked(unsigned n, unsigned k, unsigned m) {
                   << ",\"vgpr\":" << attr.numRegs << ",\"lds\":" << attr.sharedSizeBytes
                   << ",\"local\":" << attr.localSizeBytes << "}\n";
     };
+
+    if (m >= 64) {
+        // Benchmark the same aligned, repacked path and grid as the engine.
+        test("engine_64x64", [&]() {
+            launch_projection<kProjectionRows>(stream, codes.as<uint32_t>(), params.as<Params>(),
+                                               a.as<uint32_t>(), stride_a_words, sums.as<int32_t>(),
+                                               data.stride_sums, sx.as<float>(), m, n, k,
+                                               out.as<float>(), n);
+        }, reinterpret_cast<const void *>(
+               gemm_prefill<64, 64, 4, 4, kProjectionRows, true, true, true>));
+        auto register_tile = [&]<unsigned RM, unsigned RN, bool Early = false, bool Share = false,
+                                 bool Next = false, unsigned Blocks = 3>(
+                                 const char *name) {
+            auto kernel = gemm_prefill<64, 64, RM, RN, kProjectionRows, true, true, true, Early, Share,
+                                       false, Next, Blocks>;
+            test(name, [&]() {
+                hipLaunchKernelGGL(kernel, dim3(m / 64, n / 64), (64 / RM) * (64 / RN), 0, stream,
+                                   codes.as<uint32_t>(), params.as<Params>(), a.as<uint32_t>(),
+                                   stride_a_words, sums.as<int32_t>(), data.stride_sums,
+                                   sx.as<float>(), m, n, groups, out.as<float>(), n);
+            }, reinterpret_cast<const void *>(kernel));
+        };
+        if (pipeline) {
+            register_tile.template operator()<4, 4, false, false, true, 2>("next_group");
+            register_tile.template operator()<4, 4, false, false, false, 2>("two_blocks");
+            return;
+        }
+        if (metadata) {
+            register_tile.template operator()<4, 4, true>("early_params");
+            register_tile.template operator()<4, 4, false, true>("share_sums");
+            return;
+        }
+        register_tile.template operator()<4, 8>("aligned_64x64_r4x8");
+        register_tile.template operator()<8, 4>("aligned_64x64_r8x4");
+        test("aligned_32x64", [&]() {
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(gemm_prefill<32, 64, 4, 4, kProjectionRows, true, true, false>),
+                dim3(n / 64, m / 32), 128, 0, stream, codes.as<uint32_t>(), params.as<Params>(),
+                a.as<uint32_t>(), stride_a_words, sums.as<int32_t>(), data.stride_sums,
+                sx.as<float>(), m, n, groups, out.as<float>(), n);
+        }, reinterpret_cast<const void *>(
+               gemm_prefill<32, 64, 4, 4, kProjectionRows, true, true, false>));
+        return;
+    }
 
     if (m == 16) {
         test(
@@ -586,11 +706,37 @@ int main(int argc, char **argv) {
             std::cout << "{\"interleaved_exact\":true}\n";
             return 0;
         }
+        if (argc == 2 && std::string(argv[1]) == "--bench-gate-fusion") {
+            for (unsigned m : {64u, 128u, 512u})
+                bench_repacked(39936, 6656, m, false, true);
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--bench-pipeline") {
+            for (unsigned m : {64u, 128u, 256u, 512u})
+                for (auto shape : kShapes)
+                    if (shape.n == 39936 || shape.k == 19968)
+                        bench_repacked(shape.n, shape.k, m, false, false, true);
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--bench-metadata") {
+            for (unsigned m : {128u, 512u})
+                for (auto shape : kShapes)
+                    if (shape.n == 39936 || shape.k == 19968)
+                        bench_repacked(shape.n, shape.k, m, true);
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--bench-interleaved") {
+            for (unsigned m : {128u, 256u, 512u, 1024u})
+                for (auto shape : kShapes)
+                    if (shape.n != vocab)
+                        bench_repacked(shape.n, shape.k, m);
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "--bench-smallm") {
             for (unsigned m : {4u, 8u, 16u})
                 for (auto shape : kShapes)
                     if (shape.n != 202048)
-                        bench_smallm_repacked(shape.n, shape.k, m);
+                        bench_repacked(shape.n, shape.k, m);
             return 0;
         }
         bool full = (argc > 1 && std::string(argv[1]) == "--full");

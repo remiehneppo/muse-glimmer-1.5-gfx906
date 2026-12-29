@@ -70,7 +70,24 @@ void check_adaptive_splits() {
             auto splits = attention_splits(pos, 1, true);
             auto q4 = attention_splits(pos, 1, true, true);
             assert(q4.local == local);
-            assert(q4.global == (pos >= 65536 && pos < 131072 ? 128 : global));
+            if (pos >= kInvMinPos) {
+                // Fixed-segment Global Q4: 2^(shift-1)..2^shift active segments of 2^k keys.
+                for (int shift : {7, kInvShiftDefault, kInvShiftMax}) {
+                    auto inv = attention_splits(pos, 1, true, true, shift);
+                    int active = (pos + 1 + inv.global_seg - 1) / inv.global_seg;
+                    assert(inv.global == (1 << shift) && inv.local == local);
+                    assert(active > (1 << (shift - 1)) - 1 && active <= inv.global);
+                    auto trimmed = compact_inv_splits(pos, inv);
+                    assert(trimmed.global >= active && trimmed.global < active + 64);
+                    assert(trimmed.global <= inv.global && trimmed.global % 64 == 0);
+                    assert(trimmed.global_seg == inv.global_seg && trimmed.local == local);
+                    assert((inv.global_seg & (inv.global_seg - 1)) == 0);
+                }
+                assert(q4.global == (1 << kInvShiftDefault) && q4.global_seg == inv_segment_keys(pos));
+            } else {
+                assert(q4.global == (pos >= 65536 && pos < 131072 ? 128 : global));
+                assert(q4.global_seg == 0);
+            }
             assert(attention_splits(pos, 1, false, true) == attention_splits(pos, 1, false));
             auto original = attention_splits(pos, 1, false);
             assert(original.local == 1 && original.global == prefill_splits(pos));
@@ -80,6 +97,7 @@ void check_adaptive_splits() {
                 assert(chunk == attention_splits(pos, 128, false));
                 assert(chunk.local == 1 && chunk.global == prefill_splits(pos + 127));
             }
+            assert(compact_inv_splits(pos, splits) == splits);
             assert(splits.local == local && splits.global == global);
             assert(splits.local <= std::min(pos + 1, window));
             assert(splits.global <= pos + 1 && splits.global >= prefill_splits(pos));
@@ -88,8 +106,15 @@ void check_adaptive_splits() {
             check_ranges(pos, max_context, false, global);
     }
 
-    // Local 1M wrap with chunk=1 (ring = window + 1) and chunk=512 (ring = window + 512).
-    for (int u : {1, 512}) {
+    // A graph must be recaptured on either a grid or a segment-size change.
+    auto grid = [](int pos) { return compact_inv_splits(pos, adaptive_splits(pos, true, 9)); };
+    assert(grid(32766).global == 512 && grid(32767).global == 256);
+    assert(grid(32768).global == 320 && grid(32768) == grid(40959));
+    assert(grid(40960).global == 384 && grid(40960) != grid(40959));
+    assert(grid(32767) != grid(65535));
+
+    // Local 1M wrap with minimal and large chunks.
+    for (int u : {1, 512, 1024}) {
         Plan p(max_context, u);
         std::vector<int> ring(p.ring, -1);
         for (int t = max_context - window; t < max_context; ++t)
@@ -131,7 +156,7 @@ void check_generation() {
 int main() {
     check_generation();
     check_adaptive_splits();
-    for (int u : {1, 5, 64, 511, 512})
+    for (int u : {1, 5, 64, 511, 512, 1024})
         check_ring(8193, u);
     check_ring(2049, 1);
     check_ring(7, 7);
@@ -145,7 +170,7 @@ int main() {
     reject([] { Plan(max_context + 1, 1); });
     reject([] { Plan(3, 4); });
     reject([] { Plan(512, 0); });
-    reject([] { Plan(1024, 513); });
+    reject([] { Plan(2048, 1025); });
     int invalid[] = {vocab};
     reject([&] { Plan(32, 4).validate(0, invalid); });
 }

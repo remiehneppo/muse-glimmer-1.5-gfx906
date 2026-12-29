@@ -30,10 +30,22 @@ MODES = {
 }
 
 
-def prompts(tokenizer, size, tasks):
+def prompts(tokenizer, size, tasks, *, pinned=False):
+    def source(name):
+        path = f"src/{name}.hpp"
+        if pinned:
+            # Replay the original benchmark independently of engine changes.
+            revision = "4e859620eb42c77edbc133e1d082f59803dc4871"
+            try:
+                return subprocess.check_output(["git", "show", f"{revision}:{path}"],
+                                               text=True, stderr=subprocess.DEVNULL)
+            except (FileNotFoundError, subprocess.CalledProcessError):
+                pass  # Source archive or shallow clone. The ID manifest still applies.
+        return Path(path).read_text()
+
     encode = lambda text: tokenizer.encode(text, add_special_tokens=False).ids
-    plan = Path("src/plan.hpp").read_text()
-    context = encode("".join(Path(f"src/{name}.hpp").read_text() for name in
+    plan = source("plan")
+    context = encode("".join(source(name) for name in
                              ("workspace", "generation", "gemv", "gemm", "session_cache")))
     for task in tasks:
         suffix = TASKS[task]
@@ -51,7 +63,7 @@ def prompts(tokenizer, size, tasks):
 
 def benchmark_cases(tokenizer, size, tasks):
     manifest = json.loads(Path(__file__).with_name("p14_prompts.json").read_text())
-    cases = list(prompts(tokenizer, size, tasks))
+    cases = list(prompts(tokenizer, size, tasks, pinned=True))
     for task, _, digest in cases:
         if digest != manifest[str(size)][task]:
             raise ValueError(

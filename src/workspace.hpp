@@ -172,7 +172,7 @@ struct WorkspacePlan {
         w.off_q = alloc_attn(checked_mul(m, kQCols * sizeof(float)));
         w.off_attn_out = alloc_attn(checked_mul(m, kQCols * sizeof(float)));
         // Prefill and M=1 reuse the same partial buffers on one stream.
-        const auto decode = adaptive_splits(plan.capacity - 1, kv_mode == KvMode::GlobalQ4);
+        const auto decode = adaptive_splits(plan.capacity - 1, kv_mode == KvMode::GlobalQ4, kInvShiftMax);
         size_t prefill = checked_mul(m, size_t(prefill_splits(plan.capacity - 1)));
         size_t single = size_t(std::max(decode.local, decode.global));
         size_t verify = checked_mul(std::min<size_t>(m, size_t(16)), single);

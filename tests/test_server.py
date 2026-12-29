@@ -289,6 +289,16 @@ class ServerUnitTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--chunk") + 1], "512")
         self.assertEqual(cmd[cmd.index("--draft-block") + 1], "adaptive")
 
+    def test_tail_checkpoint(self):
+        flag = "--kv-cache-tail-checkpoint"
+        self.assertNotIn(flag, server.EngineConfig().build_command())
+        args = server.make_arg_parser().parse_args([flag])
+        cfg = server.EngineConfig(kv_cache_tail_checkpoint=args.kv_cache_tail_checkpoint)
+        self.assertIn(flag, cfg.build_command())
+        self.assertEqual(cfg.kv_cache_checkpoint_tokens, 4096)
+        with self.assertRaisesRegex(ValueError, "cache budget"):
+            server.EngineConfig(kv_cache_tail_checkpoint=True, kv_cache_ram_mib=0, kv_cache_vram_mib=0)
+
     def test_validate_safe_id(self) -> None:
         self.assertEqual(
             server.validate_safe_id("req_abc-123", "request_id"), "req_abc-123"
@@ -868,6 +878,7 @@ class ServerIntegrationTests(unittest.TestCase):
                         seed=1,
                         request_id=rid,
                         session_id="sess_ser",
+                        tokenizer_ms=1.25 if rid == "req_ser_1" else 8.5,
                         workspace_id="ws_alpha",
                     ):
                         if kind == "final":
@@ -880,6 +891,9 @@ class ServerIntegrationTests(unittest.TestCase):
 
         results = asyncio.run(_run_two())
         self.assertEqual(set(results), {"req_ser_1", "req_ser_2"})
+        timings = {r["request_id"]: r["tokenizer_ms"] for r in self.backend.recent_requests}
+        self.assertEqual(timings, {"req_ser_1": 1.25, "req_ser_2": 8.5})
+        self.assertEqual(self.backend.tokenizer_ms, timings[results[-1]])
 
     def test_assistant_flags_streaming_and_tool_calls(self) -> None:
         assistant_path = self.root / "fake-assistant.mi50"

@@ -126,6 +126,15 @@ inline void repack_projection(hipStream_t stream, void *codes, void *params, uns
     }
 }
 
+// Keep grid sizing and row ownership in sync for the short O projection.
+template <unsigned M>
+inline constexpr unsigned kOutGroupStep =
+#ifdef MUSE_BENCH_OUT_SINGLE
+    M == 1 ? 1 : 2;
+#else
+    2;
+#endif
+
 // Eight lanes consume one group. DPP row shifts stay within each
 // 16-lane row. Reuse the weights and metadata across up to four
 // tokens while keeping independent FP32 accumulators in group order.
@@ -137,13 +146,18 @@ __global__ void interleaved_gemv(const uint32_t *__restrict__ codes, const Param
     static_assert(M >= 1 && M <= 4);
     // The short O projection needs more waves in flight. Pair two
     // groups per row, but accumulate their FP32 results in original order.
-    constexpr unsigned step = Groups == 16 ? 2 : 1;
+    constexpr unsigned step = Groups == 16 ? kOutGroupStep<M> : 1;
     constexpr unsigned block = Groups == 16 ? 64 : 128;
     unsigned lane = threadIdx.x % 8;
     unsigned part = threadIdx.x / 8 % step;
     unsigned row = (blockIdx.x * block + threadIdx.x) / (8 * step);
     float total[M] = {};
+// Benchmark paired group loads without changing the FP32 accumulation order.
+#ifdef MUSE_BENCH_DECODE_PAIR
+#pragma clang loop unroll_count(M == 1 && Groups != 16 ? 2 : 1)
+#else
 #pragma clang loop unroll(disable)
+#endif
     for (unsigned g = part; g < Groups; g += step) {
         unsigned i = weight_group<kProjectionRows>(row, Groups, g);
         auto p = params[i];
@@ -168,6 +182,17 @@ __global__ void interleaved_gemv(const uint32_t *__restrict__ codes, const Param
         for (unsigned t = 0; t < M; ++t)
             out[t * stride_out + row] = total[t] * sx[t];
     }
+}
+
+// Only full 64-row tiles of the target's aligned interleaved FFN projection.
+// A8 must still see the peak over the whole row, across all 624 column tiles.
+inline void launch_gate_swiglu(hipStream_t stream, const uint32_t *codes, const Params *params,
+                               const uint32_t *a, const int32_t *sums, const float *sx,
+                               unsigned m, float *z) {
+    constexpr unsigned n = 39936, k = 6656;
+    auto kernel = gemm_prefill<64, 64, 4, 4, kProjectionRows, true, true, true, false, false, true>;
+    hipLaunchKernelGGL(kernel, dim3(m / 64, n / 64), 256, 0, stream, codes, params, a, k / 4,
+                       sums, k / 256, sx, m, n, k / 256, z, n / 2);
 }
 
 template <unsigned Rows = 1>
@@ -206,7 +231,17 @@ inline void launch_projection(hipStream_t stream, const uint32_t *codes, const P
             // tails share the launch with all preceding full tiles.
             if (m >= 64 && m % 64 <= 32) {
                 unsigned prefix = m - m % 64;
-                tile.template operator()<64, 64, 4, 4, true>(prefix);
+#ifdef MUSE_BENCH_NEXT_GROUP
+                // P18 screening build only. Cover aligned FFN projections.
+                if ((n == 39936 && k == 6656) || (n == 6656 && k == 19968)) {
+                    auto kernel = gemm_prefill<64, 64, 4, 4, Rows, true, true, true,
+                                               false, false, false, true, 2>;
+                    hipLaunchKernelGGL(kernel, dim3(prefix / 64, n / 64), 256, 0, stream,
+                                       codes, params, a, stride_a_words, sums, stride_sums, sx,
+                                       prefix, n, groups, out, stride_out);
+                } else
+#endif
+                    tile.template operator()<64, 64, 4, 4, true>(prefix);
                 if (prefix == m)
                     return;
                 advance(prefix);
@@ -221,7 +256,7 @@ inline void launch_projection(hipStream_t stream, const uint32_t *codes, const P
                 auto kernel = groups == 16   ? interleaved_gemv<16, M>
                               : groups == 26 ? interleaved_gemv<26, M>
                                              : interleaved_gemv<78, M>;
-                hipLaunchKernelGGL(kernel, dim3(n / (groups == 16 ? 4 : 16)),
+                hipLaunchKernelGGL(kernel, dim3(n / (groups == 16 ? 8 / kOutGroupStep<M> : 16)),
                                    dim3(groups == 16 ? 64 : 128), 0, stream, codes, params, a, sums, sx,
                                    out, stride_a_words, stride_sums, stride_out);
             };

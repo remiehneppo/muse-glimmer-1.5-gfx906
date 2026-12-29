@@ -1282,12 +1282,16 @@ class EngineConfig:
     draft_policy: str | None = None
     agent_checkpoints: bool = False
     cancel_timeout_s: float = 10.0
+    kv_cache_tail_checkpoint: bool = False
 
     def __post_init__(self):
         if self.agent_checkpoints:
             self.chunk = self.kv_cache_checkpoint_tokens = 512
             if not self.kv_cache_vram_mib and not self.kv_cache_ram_mib:
                 self.kv_cache_vram_mib = 512
+
+        if self.kv_cache_tail_checkpoint and not (self.kv_cache_vram_mib or self.kv_cache_ram_mib):
+            raise ValueError("--kv-cache-tail-checkpoint requires a cache budget")
 
     def build_command(self) -> list[str]:
         cmd = [
@@ -1336,6 +1340,8 @@ class EngineConfig:
             cmd.append("--prompt-lookup")
         if self.agent_checkpoints:
             cmd.append("--agent-checkpoints")
+        if self.kv_cache_tail_checkpoint:
+            cmd.append("--kv-cache-tail-checkpoint")
         if self.draft_policy:
             cmd.extend(["--draft-policy", self.draft_policy])
         if self.assistant is not None or self.prompt_lookup:
@@ -1620,6 +1626,7 @@ class MuseServeBackend:
         status: str,
         prompt_tokens: int,
         queue_ms: float = 0.0,
+        tokenizer_ms: float = 0.0,
         stats: dict[str, Any] | None = None,
         error_message: str | None = None,
     ) -> None:
@@ -1653,7 +1660,7 @@ class MuseServeBackend:
                 "restore_ms": round(float(st.get("restore_ms", 0.0)), 2),
                 "suffix_ms": round(float(st.get("suffix_ms", 0.0)), 2),
                 "queue_ms": round(float(queue_ms), 2),
-                "tokenizer_ms": round(float(self.tokenizer_ms), 2),
+                "tokenizer_ms": round(float(tokenizer_ms), 2),
                 "dflash": bool(st.get("dflash", False)),
                 "dflash_cycles": int(st.get("dflash_cycles", 0)),
                 "dflash_accept_rate": round(float(st.get("dflash_accept_rate", 0.0)), 4),
@@ -1696,6 +1703,7 @@ class MuseServeBackend:
         session_id: str,
         workspace_id: str,
         is_disconnected: Callable[[], asyncio.Future[bool]] | None = None,
+        tokenizer_ms: float = 0.0,
         endpoint: str = "internal",
         model_name: str = "",
     ) -> AsyncIterator[tuple[str, Any]]:
@@ -1755,6 +1763,7 @@ class MuseServeBackend:
                         status="cancelled",
                         prompt_tokens=len(ids),
                         queue_ms=queue_ms,
+                        tokenizer_ms=tokenizer_ms,
                     )
                     recorded = True
                     return
@@ -1781,14 +1790,17 @@ class MuseServeBackend:
                     "first_token_at": None,
                 }
 
-                line_bytes = json.dumps(payload, separators=(",", ":")) + "\n"
                 try:
-
                     def write_request():
-                        proc.stdin.write(line_bytes)
+                        # Encode long token arrays on the same worker that owns the pipe write.
+                        start = time.perf_counter()
+                        line = json.dumps(payload, separators=(",", ":")) + "\n"
+                        encoded = time.perf_counter()
+                        proc.stdin.write(line)
                         proc.stdin.flush()
+                        return (encoded - start) * 1000, (time.perf_counter() - encoded) * 1000
 
-                    await asyncio.to_thread(write_request)
+                    encode_ms, write_ms = await asyncio.to_thread(write_request)
                 except OSError as exc:
                     self._force_kill_unlocked()
                     raise BackendError(
@@ -1898,6 +1910,7 @@ class MuseServeBackend:
                                 status="cancelled",
                                 prompt_tokens=len(ids),
                                 queue_ms=queue_ms,
+                                tokenizer_ms=tokenizer_ms,
                                 stats=obj,
                             )
                             recorded = True
@@ -1920,7 +1933,11 @@ class MuseServeBackend:
                             raise BackendError(
                                 f"mismatched final request_id: expected {request_id}, got {obj_req_id}"
                             )
+                        # Publish both timings with the same completed request.
+                        self.tokenizer_ms = tokenizer_ms
                         self.queue_ms = queue_ms
+                        obj["json_encode_ms"] = encode_ms
+                        obj["pipe_write_ms"] = write_ms
                         self.suffix_ms = obj.get("suffix_ms", 0.0)
                         self._record_final_stats(obj, prompt_fallback=len(ids))
                         was_cancelled = (
@@ -1940,6 +1957,7 @@ class MuseServeBackend:
                             status="cancelled" if was_cancelled else "completed",
                             prompt_tokens=len(ids),
                             queue_ms=queue_ms,
+                            tokenizer_ms=tokenizer_ms,
                             stats=obj,
                         )
                         recorded = True
@@ -1981,6 +1999,7 @@ class MuseServeBackend:
                         status="error",
                         prompt_tokens=len(ids),
                         queue_ms=queue_ms,
+                        tokenizer_ms=tokenizer_ms,
                         error_message=str(exc),
                     )
                     recorded = True
@@ -1997,6 +2016,7 @@ class MuseServeBackend:
                         status="error",
                         prompt_tokens=len(ids),
                         queue_ms=queue_ms,
+                        tokenizer_ms=tokenizer_ms,
                         error_message=str(exc),
                     )
                     recorded = True
@@ -2077,6 +2097,7 @@ class MuseServeBackend:
                 "prompt_lookup": self.config.prompt_lookup,
                 "draft_policy": self.config.draft_policy,
                 "agent_checkpoints": self.config.agent_checkpoints,
+                "kv_cache_tail_checkpoint": self.config.kv_cache_tail_checkpoint,
                 "draft_block": self.config.draft_block
                 if self.config.assistant or self.config.prompt_lookup else None,
                 "adapter": self.config.adapter,
@@ -2843,7 +2864,7 @@ def create_app(
         )
         started = time.perf_counter()
         prompt_ids = await asyncio.to_thread(_encode_prompt, rendered)
-        backend.tokenizer_ms = (time.perf_counter() - started) * 1000
+        tokenizer_ms = (time.perf_counter() - started) * 1000
         tool_schemas = extract_tool_schemas(effective_tools)
 
         max_tokens = (
@@ -2882,6 +2903,7 @@ def create_app(
                 session_id=session_id,
                 workspace_id=workspace_id,
                 is_disconnected=request.is_disconnected,
+                tokenizer_ms=tokenizer_ms,
                 endpoint="/v1/chat/completions",
                 model_name=resp_model,
             ):
@@ -3149,7 +3171,7 @@ def create_app(
         )
         started = time.perf_counter()
         prompt_ids = await asyncio.to_thread(_encode_prompt, rendered)
-        backend.tokenizer_ms = (time.perf_counter() - started) * 1000
+        tokenizer_ms = (time.perf_counter() - started) * 1000
         tool_schemas = extract_tool_schemas(effective_tools)
 
         max_tokens = (
@@ -3375,6 +3397,7 @@ def create_app(
                     session_id=session_id,
                     workspace_id=workspace_id,
                     is_disconnected=request.is_disconnected,
+                    tokenizer_ms=tokenizer_ms,
                     endpoint="/v1/responses",
                     model_name=resp_model,
                 ):
@@ -3531,6 +3554,10 @@ def make_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--prompt-lookup", action="store_true")
     parser.add_argument("--draft-policy", choices=["cost"])
     parser.add_argument("--agent-checkpoints", action="store_true")
+    parser.add_argument(
+        "--kv-cache-tail-checkpoint", action="store_true",
+        help="Also save the prefix immediately before the last prefill chunk",
+    )
     parser.add_argument("--assistant", type=Path, default=None)
     parser.add_argument(
         "--draft-block",
@@ -3604,6 +3631,7 @@ def main(argv: list[str] | None = None) -> None:
         prompt_lookup=args.prompt_lookup,
         draft_policy=args.draft_policy,
         agent_checkpoints=args.agent_checkpoints,
+        kv_cache_tail_checkpoint=args.kv_cache_tail_checkpoint,
         cancel_timeout_s=args.cancel_timeout,
     )
     app = create_app(

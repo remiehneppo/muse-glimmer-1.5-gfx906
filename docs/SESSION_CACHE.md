@@ -75,6 +75,10 @@ build-native-hip/muse-run --model .local/glimmer-target.mi50 --serve \
 
 (Tùy chọn `--assistant` và `--draft-block {adaptive,16,8,4}` mặc định tắt; chỉ bật cho request greedy có hoặc không có LoRA khi `chunk >= needed_chunk`. Khi `assistant` hoạt động, `SessionCache::State` lưu thêm snapshot vòng đệm SWA-2048 BF16 `40 MiB` của drafter qua `KvTransfer::copy_assistant` và tính đầy đủ vào `cp.metadata` của ngân sách cache. Các trường JSONL bổ sung khi chạy DFlash-2: `dflash`, `dflash_cycles`, `dflash_accept_rate`, `dflash_mean_tokens_per_cycle`, `dflash_block_transitions`, `dflash_bypass_steps`.)
 
+Cả `muse-run --serve` và `tools.server` nhận `--kv-cache-tail-checkpoint` (mặc định tắt). Cần cấp cache RAM hoặc VRAM. Khi prefill có ít nhất hai chunk, engine có thể lưu thêm một checkpoint ngay trước chunk cuối, theo ngưỡng token tối thiểu hiện có. Mốc trùng checkpoint định kỳ chỉ lưu một lần. Cờ hữu ích khi sửa trong chunk cuối nhưng tốn thêm cache và có thể tăng độ trễ khi chỉ nối. Xem [phép đo P19](results/mi50-p19.md).
+
+Khi DFlash hoạt động, JSONL trả thêm `dflash_skipped_prefill_tokens`. Đây là số token cũ mà assistant không cần chiếu lại KV trước draft đầu tiên. Với chunk 512, prompt mới 8.192 token và checkpoint mỗi 4.096 token, assistant bỏ qua tổng cộng 4.096 token. Khi lưu mỗi 512 token, giá trị này bằng 0. Xem [cách tính theo từng checkpoint](ARCHITECTURE.md#prefill-dflash-và-checkpoint). Không trừ số này khỏi `prefill_tokens_run` của target.
+
 Đây là giao thức riêng trên stdin tin cậy. Mặc định CLI dùng 0 MiB cache RAM. Gateway mặc định dùng cấu hình cache trên. Ví dụ các dòng độc lập
 
 ```jsonl

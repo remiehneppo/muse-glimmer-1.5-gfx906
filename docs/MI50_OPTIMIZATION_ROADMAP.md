@@ -1,4 +1,24 @@
-# Lộ trình Tối ưu Phần cứng AMD Instinct MI50 (`P8`–`P14`)
+# Lộ trình Tối ưu Phần cứng AMD Instinct MI50 (`P8`–`P19`)
+
+## P19 · Sửa cuối prompt
+
+[Kế hoạch](MI50_P19_OPTIMIZATION_PLAN.md) · [Checklist](tickets/P19-agent.md) · [Kết quả](results/mi50-p19.md). Đo chi phí lưu thêm một checkpoint trước chunk cuối cho coding agent.
+
+## P18 · Độ trễ coding agent
+
+[Kế hoạch](MI50_P18_OPTIMIZATION_PLAN.md) · [Checklist](tickets/P18-agent.md) · [Số đo MI50](results/mi50-p18.md). Hoàn thành 8/8 thử nghiệm. Khi bật DFlash và cache, TTFT 4K giảm 3,38%. Tổng thời gian hai yêu cầu giảm 2,63%, dưới mục tiêu 5%. Giữ mặc định.
+
+## P17 · Tối ưu prefill và decode context dài
+
+[Kế hoạch và KPI](MI50_P17_OPTIMIZATION_PLAN.md) · [Checklist](tickets/P17-long-context.md) · [Nghiệm thu](results/mi50-p17.md#nghiệm-thu-p17-07). Giữ shift 8 trên adaptive, fusion Gate/Up tùy chọn và DFlash tắt mặc định. Với DFlash đã bật trong `--serve` và không lưu checkpoint, chỉ cập nhật các chunk có thể đi vào cửa sổ assistant 2.048 token. Chưa phát hành Turbo vì độ trễ token đầu tăng trên tác vụ ngắn.
+
+## P16 · Global Q4 và prefill ở context dài
+
+[Tiến độ](tickets/P16-long-context.md) · [Kết quả](results/mi50-p16.md). Tái sử dụng metadata khi giải mã Q4, đo riêng chi phí chia đoạn và reduction, kiểm tra GEMM interleave trên đúng đường chạy của engine.
+
+## Trụ cột P15 · Ngữ cảnh dài: lịch segment bất biến và verify FA2 (T1–T2)
+
+[Kế hoạch](MI50_LONG_CONTEXT_PLAN.md) · [Kết quả MI50](results/mi50-p15.md). Global Q4 decode và verify dùng segment cố định theo octave, nên M=1 và M=16 cho partial giống từng bit và verify dùng được kernel FA2.
 
 ## Trụ cột P14 · Một coding agent trên MI50 (T1–T2)
 
