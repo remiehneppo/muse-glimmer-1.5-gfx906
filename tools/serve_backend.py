@@ -1,0 +1,1214 @@
+"""Backend protocol, engine configuration, declarative metrics schema, and `muse-run --serve` adapter."""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import contextlib
+import dataclasses
+import json
+import logging
+import os
+import signal
+import subprocess
+import threading
+import time
+from collections.abc import AsyncIterator, Callable
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+
+from .atem import BackendError, ValidationError, validate_safe_id
+
+logger = logging.getLogger("muse.server")
+
+DEFAULT_MODEL_NAME = "muse-glimmer-1.5-30b"
+DEFAULT_KV_CACHE_RAM_MIB = 16384
+DEFAULT_KV_CACHE_VRAM_MIB = 0
+DEFAULT_KV_CACHE_MAX_SESSIONS = 32
+
+
+@dataclasses.dataclass
+class EngineConfig:
+    binary: Path = Path("build-native-hip/muse-run")
+    model: Path = Path(".local/glimmer-target.mi50")
+    mode: str = "grouped"
+    kv_mode: str = "q4"
+    capacity: int = 8192
+    chunk: int = 512
+    max_tokens: int = 512
+    temp: float = 0.0
+    top_k: int = 0
+    top_p: float = 1.0
+    seed: int = 906
+    kv_cache_ram_mib: int = DEFAULT_KV_CACHE_RAM_MIB
+    kv_cache_vram_mib: int = DEFAULT_KV_CACHE_VRAM_MIB
+    kv_cache_max_sessions: int = DEFAULT_KV_CACHE_MAX_SESSIONS
+    kv_cache_min_tokens: int = 512
+    kv_cache_block_tokens: int = 512
+    kv_cache_checkpoint_tokens: int = 4096
+    kv_cache_compression: str = "native"
+    warmup: bool = False
+    no_graph: bool = False
+    adaptive_split_k: bool = False
+    adapter: str | None = None
+    adapter_strength: float | None = None
+    assistant: Path | None = None
+    draft_block: str = "adaptive"
+    prompt_lookup: bool = False
+    draft_policy: str | None = None
+    agent_checkpoints: bool = False
+    cancel_timeout_s: float = 10.0
+    kv_cache_tail_checkpoint: bool = False
+
+    def __post_init__(self) -> None:
+        if self.agent_checkpoints:
+            self.chunk = self.kv_cache_checkpoint_tokens = 512
+            if not self.kv_cache_vram_mib and not self.kv_cache_ram_mib:
+                self.kv_cache_vram_mib = 512
+
+        if self.kv_cache_tail_checkpoint and not (
+            self.kv_cache_vram_mib or self.kv_cache_ram_mib
+        ):
+            raise ValueError("--kv-cache-tail-checkpoint requires a cache budget")
+
+    def build_command(self) -> list[str]:
+        cmd = [
+            str(self.binary),
+            "--model",
+            str(self.model),
+            "--mode",
+            self.mode,
+            "--kv-mode",
+            self.kv_mode,
+            "--capacity",
+            str(self.capacity),
+            "--chunk",
+            str(self.chunk),
+            "--max-tokens",
+            str(self.max_tokens),
+            "--kv-cache-ram-mib",
+            str(self.kv_cache_ram_mib),
+            "--kv-cache-vram-mib",
+            str(self.kv_cache_vram_mib),
+            "--kv-cache-max-sessions",
+            str(self.kv_cache_max_sessions),
+            "--kv-cache-min-tokens",
+            str(self.kv_cache_min_tokens),
+            "--kv-cache-block-tokens",
+            str(self.kv_cache_block_tokens),
+            "--kv-cache-checkpoint-tokens",
+            str(self.kv_cache_checkpoint_tokens),
+            "--kv-cache-compression",
+            self.kv_cache_compression,
+            "--serve",
+        ]
+        if self.warmup:
+            cmd.append("--warmup")
+        if self.no_graph:
+            cmd.append("--no-graph")
+        if self.adaptive_split_k:
+            cmd.append("--adaptive-split-k")
+        if self.adapter is not None:
+            cmd.extend(["--adapter", self.adapter])
+        if self.adapter_strength is not None:
+            cmd.extend(["--adapter-strength", str(self.adapter_strength)])
+        if self.assistant is not None:
+            cmd.extend(["--assistant", str(self.assistant)])
+        if self.prompt_lookup:
+            cmd.append("--prompt-lookup")
+        if self.agent_checkpoints:
+            cmd.append("--agent-checkpoints")
+        if self.kv_cache_tail_checkpoint:
+            cmd.append("--kv-cache-tail-checkpoint")
+        if self.draft_policy:
+            cmd.extend(["--draft-policy", self.draft_policy])
+        if self.assistant is not None or self.prompt_lookup:
+            cmd.extend(["--draft-block", str(self.draft_block)])
+        return cmd
+
+
+@dataclasses.dataclass(frozen=True)
+class MetricSpec:
+    dict_key: str
+    prom_name: str
+    attr: str
+    stat_key: str
+    cast: type[int] | type[float]
+    recent_round: int | None = None
+    dflash_only: bool = False
+
+
+SPECULATION_STAT_KEYS: tuple[str, ...] = (
+    "lookup_hits",
+    "lookup_accepted",
+    "lookup_ms",
+    "verify_ms",
+    "draft_source",
+    "recomputed_tokens",
+    "checkpoint_restore_ms",
+    "ms_per_emitted_token",
+)
+
+COUNTER_METRICS: tuple[MetricSpec, ...] = (
+    MetricSpec("requests_total", "muse_requests_total", "requests_total", "", int),
+    MetricSpec(
+        "requests_succeeded",
+        "muse_requests_succeeded_total",
+        "requests_succeeded",
+        "",
+        int,
+    ),
+    MetricSpec(
+        "requests_failed", "muse_requests_failed_total", "requests_failed", "", int
+    ),
+    MetricSpec(
+        "requests_cancelled",
+        "muse_requests_cancelled_total",
+        "requests_cancelled",
+        "",
+        int,
+    ),
+    MetricSpec(
+        "prompt_tokens_total",
+        "muse_prompt_tokens_total",
+        "prompt_tokens_total",
+        "",
+        int,
+    ),
+    MetricSpec(
+        "prefill_tokens_run_total",
+        "muse_prefill_tokens_run_total",
+        "prefill_tokens_run_total",
+        "",
+        int,
+    ),
+    MetricSpec(
+        "prefill_cache_hit_tokens_total",
+        "muse_prefill_cache_hit_tokens_total",
+        "prefill_cache_hit_tokens_total",
+        "",
+        int,
+    ),
+    MetricSpec(
+        "generated_tokens_total",
+        "muse_generated_tokens_total",
+        "generated_tokens_total",
+        "",
+        int,
+    ),
+    MetricSpec(
+        "subprocess_restarts_total",
+        "muse_subprocess_restarts_total",
+        "subprocess_restarts_total",
+        "",
+        int,
+    ),
+)
+
+LAST_STAT_METRICS: tuple[MetricSpec, ...] = (
+    MetricSpec("ttft_ms", "muse_ttft_ms", "last_ttft_ms", "ttft_ms", float, 2),
+    MetricSpec(
+        "prefill_tok_s",
+        "muse_prefill_tok_s",
+        "last_prefill_tok_s",
+        "prefill_tok_s",
+        float,
+        2,
+    ),
+    MetricSpec(
+        "decode_tok_s",
+        "muse_decode_tok_s",
+        "last_decode_tok_s",
+        "decode_tok_s",
+        float,
+        2,
+    ),
+    MetricSpec(
+        "decode_p50_ms",
+        "muse_decode_p50_ms",
+        "last_decode_p50_ms",
+        "decode_p50_ms",
+        float,
+        2,
+    ),
+    MetricSpec(
+        "decode_p95_ms",
+        "muse_decode_p95_ms",
+        "last_decode_p95_ms",
+        "decode_p95_ms",
+        float,
+        2,
+    ),
+    MetricSpec(
+        "peak_vram_mib",
+        "muse_peak_vram_mib",
+        "last_peak_vram_mib",
+        "peak_vram_mib",
+        int,
+    ),
+    MetricSpec(
+        "total_vram_mib",
+        "muse_total_vram_mib",
+        "last_total_vram_mib",
+        "total_vram_mib",
+        int,
+    ),
+    MetricSpec(
+        "cache_bytes", "muse_kv_cache_bytes", "last_cache_bytes", "cache_bytes", int
+    ),
+    MetricSpec(
+        "vram_cache_bytes",
+        "muse_kv_cache_vram_bytes",
+        "last_vram_cache_bytes",
+        "vram_cache_bytes",
+        int,
+    ),
+    MetricSpec(
+        "vram_hits", "muse_kv_cache_vram_hits", "last_vram_hits", "vram_hits", int, -1
+    ),
+    MetricSpec(
+        "ram_hits", "muse_kv_cache_ram_hits", "last_ram_hits", "ram_hits", int, -1
+    ),
+    MetricSpec(
+        "vram_demotions",
+        "muse_kv_cache_vram_demotions",
+        "last_vram_demotions",
+        "vram_demotions",
+        int,
+        -1,
+    ),
+    MetricSpec(
+        "evictions", "muse_kv_cache_evictions", "last_evictions", "evictions", int
+    ),
+    MetricSpec("save_ms", "muse_kv_cache_save_ms", "last_save_ms", "save_ms", float, 2),
+    MetricSpec(
+        "restore_ms",
+        "muse_kv_cache_restore_ms",
+        "last_restore_ms",
+        "restore_ms",
+        float,
+        2,
+    ),
+    MetricSpec(
+        "dflash_cycles",
+        "muse_dflash_cycles",
+        "last_dflash_cycles",
+        "dflash_cycles",
+        int,
+        -1,
+        True,
+    ),
+    MetricSpec(
+        "dflash_accept_rate",
+        "muse_dflash_accept_rate",
+        "last_dflash_accept_rate",
+        "dflash_accept_rate",
+        float,
+        4,
+        True,
+    ),
+    MetricSpec(
+        "dflash_mean_tokens_per_cycle",
+        "muse_dflash_mean_tokens_per_cycle",
+        "last_dflash_mean_tokens_per_cycle",
+        "dflash_mean_tokens_per_cycle",
+        float,
+        2,
+        True,
+    ),
+    MetricSpec(
+        "dflash_block_transitions",
+        "muse_dflash_block_transitions",
+        "last_dflash_block_transitions",
+        "dflash_block_transitions",
+        int,
+        -1,
+        True,
+    ),
+    MetricSpec(
+        "dflash_bypass_steps",
+        "muse_dflash_bypass_steps",
+        "last_dflash_bypass_steps",
+        "dflash_bypass_steps",
+        int,
+        -1,
+        True,
+    ),
+)
+
+_PROM_ORDER: tuple[tuple[str, str], ...] = (
+    ("alive", "muse_engine_alive"),
+    ("active_requests", "muse_active_requests"),
+    ("queued_requests", "muse_queued_requests"),
+    *((s.dict_key, s.prom_name) for s in COUNTER_METRICS),
+    *((s.dict_key, s.prom_name) for s in LAST_STAT_METRICS[:7]),
+    ("queue_ms", "muse_queue_ms"),
+    ("tokenizer_ms", "muse_tokenizer_ms"),
+    ("suffix_ms", "muse_suffix_ms"),
+    *((s.dict_key, s.prom_name) for s in LAST_STAT_METRICS[7:15]),
+    ("kv_cache_ram_mib", "muse_kv_cache_ram_mib"),
+    ("kv_cache_vram_mib", "muse_kv_cache_vram_mib"),
+    ("kv_cache_max_sessions", "muse_kv_cache_max_sessions"),
+)
+
+_DFLASH_PROM_ORDER: tuple[tuple[str, str], ...] = (
+    ("dflash_active", "muse_dflash_active"),
+    *((s.dict_key, s.prom_name) for s in LAST_STAT_METRICS[15:]),
+    ("responses_in_ram", "muse_responses_in_ram"),
+)
+
+
+@dataclasses.dataclass
+class MetricsSnapshot:
+    started_at: float = dataclasses.field(default_factory=time.time)
+    requests_total: int = 0
+    requests_succeeded: int = 0
+    requests_failed: int = 0
+    requests_cancelled: int = 0
+    prompt_tokens_total: int = 0
+    prefill_tokens_run_total: int = 0
+    generated_tokens_total: int = 0
+    prefill_cache_hit_tokens_total: int = 0
+    subprocess_restarts_total: int = 0
+    last_ttft_ms: float = 0.0
+    last_prefill_tok_s: float = 0.0
+    last_decode_tok_s: float = 0.0
+    last_decode_p50_ms: float = 0.0
+    last_decode_p95_ms: float = 0.0
+    last_peak_vram_mib: int = 0
+    last_total_vram_mib: int = 0
+    last_cache_bytes: int = 0
+    last_vram_cache_bytes: int = 0
+    last_vram_hits: int = 0
+    last_ram_hits: int = 0
+    last_vram_demotions: int = 0
+    last_evictions: int = 0
+    last_save_ms: float = 0.0
+    last_restore_ms: float = 0.0
+    last_speculation: dict[str, Any] = dataclasses.field(default_factory=dict)
+    last_dflash_active: bool = False
+    last_dflash_cycles: int = 0
+    last_dflash_accept_rate: float = 0.0
+    last_dflash_mean_tokens_per_cycle: float = 0.0
+    last_dflash_block_transitions: int = 0
+    last_dflash_bypass_steps: int = 0
+
+
+def record_final_stats(
+    metrics: MetricsSnapshot, stats: dict[str, Any], prompt_fallback: int
+) -> None:
+    prompt_toks = int(stats.get("prompt_tokens", prompt_fallback))
+    prefill_run = int(stats.get("prefill_tokens_run", prompt_toks))
+    out_ids = stats.get("out_ids")
+    gen_toks = int(
+        stats.get(
+            "generated_tokens", len(out_ids) if isinstance(out_ids, list) else 0
+        )
+    )
+    metrics.prompt_tokens_total += prompt_toks
+    metrics.prefill_tokens_run_total += prefill_run
+    metrics.generated_tokens_total += gen_toks
+    metrics.prefill_cache_hit_tokens_total += max(0, prompt_toks - prefill_run)
+    dflash_active = bool(stats.get("dflash", False))
+    for spec in LAST_STAT_METRICS:
+        if spec.dflash_only:
+            if dflash_active:
+                setattr(metrics, spec.attr, spec.cast(stats.get(spec.stat_key, 0)))
+        elif spec.stat_key in stats:
+            setattr(metrics, spec.attr, spec.cast(stats[spec.stat_key]))
+    metrics.last_speculation = {
+        name: stats[name] for name in SPECULATION_STAT_KEYS if name in stats
+    }
+    metrics.last_dflash_active = dflash_active
+
+
+def build_request_entry(
+    *,
+    request_id: str,
+    endpoint: str,
+    session_id: str,
+    workspace_id: str,
+    model: str,
+    status: str,
+    prompt_tokens: int,
+    queue_ms: float = 0.0,
+    tokenizer_ms: float = 0.0,
+    stats: dict[str, Any] | None = None,
+    error_message: str | None = None,
+) -> dict[str, Any]:
+    st = stats or {}
+    prompt_toks = int(st.get("prompt_tokens", prompt_tokens))
+    prefill_run = int(st.get("prefill_tokens_run", prompt_toks))
+    cached = int(st.get("cached_tokens", max(0, prompt_toks - prefill_run)))
+    out_ids = st.get("out_ids")
+    gen_toks = int(
+        st.get("generated_tokens", len(out_ids) if isinstance(out_ids, list) else 0)
+    )
+    entry: dict[str, Any] = {
+        "request_id": request_id,
+        "endpoint": endpoint,
+        "session_id": session_id,
+        "workspace_id": workspace_id,
+        "model": model,
+        "status": status,
+        "timestamp": time.time(),
+        "prompt_tokens": prompt_toks,
+        "cached_tokens": cached,
+        "prefill_tokens_run": prefill_run,
+        "generated_tokens": gen_toks,
+        "suffix_ms": round(float(st.get("suffix_ms", 0.0)), 2),
+        "queue_ms": round(float(queue_ms), 2),
+        "tokenizer_ms": round(float(tokenizer_ms), 2),
+        "dflash": bool(st.get("dflash", False)),
+        "error_message": error_message,
+    }
+    for spec in LAST_STAT_METRICS:
+        if spec.recent_round is None:
+            continue
+        raw = spec.cast(st.get(spec.stat_key, 0))
+        entry[spec.dict_key] = (
+            raw if spec.recent_round < 0 else round(float(raw), spec.recent_round)
+        )
+    return entry
+
+
+def build_health(
+    *,
+    config: EngineConfig,
+    metrics: MetricsSnapshot,
+    alive: bool,
+    pid: int | None,
+    busy: bool,
+    queued: int,
+    responses_in_ram: int,
+) -> dict[str, Any]:
+    return {
+        "status": "ok" if alive else "degraded",
+        "engine": {
+            "alive": alive,
+            "pid": pid,
+            "busy": busy,
+            "queued_requests": queued,
+            "mode": config.mode,
+            "kv_mode": config.kv_mode,
+            "kv_cache_ram_mib": config.kv_cache_ram_mib,
+            "kv_cache_vram_mib": config.kv_cache_vram_mib,
+            "kv_cache_max_sessions": config.kv_cache_max_sessions,
+            "kv_cache_block_tokens": config.kv_cache_block_tokens,
+            "kv_cache_checkpoint_tokens": config.kv_cache_checkpoint_tokens,
+            "capacity": config.capacity,
+            "chunk": config.chunk,
+            "adaptive_split_k": config.adaptive_split_k,
+            "assistant": bool(config.assistant is not None),
+            "prompt_lookup": config.prompt_lookup,
+            "draft_policy": config.draft_policy,
+            "agent_checkpoints": config.agent_checkpoints,
+            "kv_cache_tail_checkpoint": config.kv_cache_tail_checkpoint,
+            "draft_block": config.draft_block
+            if config.assistant or config.prompt_lookup
+            else None,
+            "adapter": config.adapter,
+            "restarts": metrics.subprocess_restarts_total,
+        },
+        "responses_in_ram": responses_in_ram,
+        "uptime_s": round(time.time() - metrics.started_at, 3),
+    }
+
+
+def build_metrics_dict(
+    *,
+    config: EngineConfig,
+    metrics: MetricsSnapshot,
+    alive: bool,
+    active: bool,
+    queued: int,
+    tokenizer_ms: float,
+    queue_ms: float,
+    suffix_ms: float,
+    responses_in_ram: int,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "alive": 1 if alive else 0,
+        "active_requests": 1 if active else 0,
+        "queued_requests": queued,
+    }
+    for spec in COUNTER_METRICS:
+        out[spec.dict_key] = getattr(metrics, spec.attr)
+    for spec in LAST_STAT_METRICS[:7]:
+        out[spec.dict_key] = getattr(metrics, spec.attr)
+    for spec in LAST_STAT_METRICS[7:15]:
+        out[spec.dict_key] = getattr(metrics, spec.attr)
+    out["tokenizer_ms"] = tokenizer_ms
+    out["queue_ms"] = queue_ms
+    out["suffix_ms"] = suffix_ms
+    out.update(metrics.last_speculation)
+    out["dflash_active"] = 1 if metrics.last_dflash_active else 0
+    for spec in LAST_STAT_METRICS[15:]:
+        out[spec.dict_key] = getattr(metrics, spec.attr)
+    out["kv_cache_ram_mib"] = config.kv_cache_ram_mib
+    out["kv_cache_vram_mib"] = config.kv_cache_vram_mib
+    out["kv_cache_max_sessions"] = config.kv_cache_max_sessions
+    out["responses_in_ram"] = responses_in_ram
+    return out
+
+
+def format_metrics_prometheus(
+    metrics_dict_obj: dict[str, Any], metrics: MetricsSnapshot
+) -> str:
+    lines = [f"{prom} {metrics_dict_obj[key]}" for key, prom in _PROM_ORDER]
+    lines.extend(
+        f"muse_{k} {v}"
+        for k, v in metrics.last_speculation.items()
+        if isinstance(v, (int, float))
+    )
+    lines.extend(
+        f"{prom} {metrics_dict_obj[key]}" for key, prom in _DFLASH_PROM_ORDER
+    )
+    return "\n".join(lines) + "\n"
+
+
+@dataclasses.dataclass
+class GenerationResult:
+    request_id: str
+    out_ids: list[int]
+    stats: dict[str, Any]
+    cancelled: bool = False
+
+
+@runtime_checkable
+class GenerationBackend(Protocol):
+    """Port implemented by `MuseServeBackend` in production and `InMemoryBackend` in tests."""
+
+    config: EngineConfig
+    metrics: MetricsSnapshot
+    recent_requests: collections.deque[dict[str, Any]]
+    tokenizer_ms: float
+    queue_ms: float
+    suffix_ms: float
+
+    def start(self) -> None: ...
+    def stop(self) -> None: ...
+    def is_alive(self) -> bool: ...
+    def has_active_request(self) -> bool: ...
+    def active_request_snapshot(self) -> dict[str, Any] | None: ...
+    def cancel_request(
+        self, request_id: str, workspace_id: str | None = None
+    ) -> bool: ...
+    def stream_generate(
+        self,
+        *,
+        ids: list[int],
+        max_tokens: int,
+        temp: float,
+        top_k: int,
+        top_p: float,
+        seed: int,
+        request_id: str,
+        session_id: str,
+        workspace_id: str,
+        is_disconnected: Callable[[], asyncio.Future[bool]] | None = None,
+        tokenizer_ms: float = 0.0,
+        endpoint: str = "internal",
+        model_name: str = "",
+    ) -> AsyncIterator[tuple[str, Any]]: ...
+    def health(self, responses_in_ram: int) -> dict[str, Any]: ...
+    def metrics_dict(self, responses_in_ram: int) -> dict[str, Any]: ...
+    def metrics_prometheus(self, responses_in_ram: int) -> str: ...
+
+
+class MuseServeBackend:
+    """Manages a single serial `muse-run --serve` subprocess with JSONL streaming."""
+
+    def __init__(self, config: EngineConfig) -> None:
+        self.config = config
+        self.metrics = MetricsSnapshot()
+        self._proc: subprocess.Popen[str] | None = None
+        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=100)
+        self._stderr_thread: threading.Thread | None = None
+        self._lock = asyncio.Lock()
+        self._proc_lock = threading.Lock()
+        self._active_request_id: str | None = None
+        self._active_workspace_id: str | None = None
+        self._cancel_sent_for: str | None = None
+        self._queued_requests = 0
+        self.tokenizer_ms = 0.0
+        self.queue_ms = 0.0
+        self.suffix_ms = 0.0
+        self._active_runner: asyncio.Task[None] | None = None
+        self._active_request_meta: dict[str, Any] | None = None
+        self._started_once = False
+        self.recent_requests: collections.deque[dict[str, Any]] = collections.deque(
+            maxlen=200
+        )
+
+    def start(self) -> None:
+        with self._proc_lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return
+            is_restart = self._started_once
+            if self._proc is not None:
+                self._close_pipes(self._proc)
+            env = os.environ.copy()
+            env.pop("HSA_OVERRIDE_GFX_VERSION", None)
+            env.pop("MUSE_API_KEYS", None)
+            cmd = self.config.build_command()
+            self._stderr_tail.clear()
+            self._proc = subprocess.Popen(
+                cmd,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                bufsize=1,
+            )
+            self._started_once = True
+            if is_restart:
+                self.metrics.subprocess_restarts_total += 1
+            proc = self._proc
+            self._stderr_thread = threading.Thread(
+                target=self._drain_stderr,
+                args=(proc,),
+                daemon=True,
+                name="muse-run-stderr",
+            )
+            self._stderr_thread.start()
+
+    def _drain_stderr(self, proc: subprocess.Popen[str]) -> None:
+        if proc.stderr is None:
+            return
+        for line in proc.stderr:
+            self._stderr_tail.append(line.rstrip("\n"))
+
+    def is_alive(self) -> bool:
+        with self._proc_lock:
+            return self._proc is not None and self._proc.poll() is None
+
+    def has_active_request(self) -> bool:
+        return self._active_request_id is not None
+
+    def stop(self) -> None:
+        with self._proc_lock:
+            proc = self._proc
+            self._proc = None
+        if proc is None:
+            return
+        if proc.poll() is None:
+            if self._active_request_id is not None:
+                self._send_sigusr1(proc)
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+
+        self._close_pipes(proc)
+
+    def _close_pipes(self, proc: subprocess.Popen[str]) -> None:
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=1)
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                with contextlib.suppress(OSError):
+                    pipe.close()
+
+    def _send_sigusr1(self, proc: subprocess.Popen[str]) -> bool:
+        sig = getattr(signal, "SIGUSR1", None)
+        if sig is None or proc.poll() is not None:
+            return False
+        try:
+            proc.send_signal(sig)
+            return True
+        except (ProcessLookupError, OSError):
+            return False
+
+    def cancel_request(self, request_id: str, workspace_id: str | None = None) -> bool:
+        """Send SIGUSR1 to cancel the currently active request."""
+        if self._active_request_id != request_id:
+            return False
+        if workspace_id is not None and self._active_workspace_id != workspace_id:
+            return False
+        if self._cancel_sent_for == request_id:
+            return True
+        with self._proc_lock:
+            proc = self._proc
+        if proc is None:
+            return False
+        sent = self._send_sigusr1(proc)
+        if sent:
+            self._cancel_sent_for = request_id
+        return sent
+
+    def _record_final_stats(self, stats: dict[str, Any], prompt_fallback: int) -> None:
+        record_final_stats(self.metrics, stats, prompt_fallback)
+
+    def active_request_snapshot(self) -> dict[str, Any] | None:
+        meta = self._active_request_meta
+        if meta is None:
+            return None
+        now = time.perf_counter()
+        elapsed_ms = max(0.0, (now - meta["started_at"]) * 1000.0)
+        gen = int(meta["generated_tokens"])
+        first_tok_at = meta.get("first_token_at")
+        live_ttft_ms = (
+            (first_tok_at - meta["started_at"]) * 1000.0
+            if first_tok_at is not None
+            else None
+        )
+        live_tok_s = 0.0
+        if first_tok_at is not None and gen > 1:
+            decode_s = max(1e-6, now - first_tok_at)
+            live_tok_s = (gen - 1) / decode_s
+        return {
+            "request_id": meta["request_id"],
+            "endpoint": meta["endpoint"],
+            "session_id": meta["session_id"],
+            "workspace_id": meta["workspace_id"],
+            "model": meta["model"],
+            "phase": meta["phase"],
+            "prompt_tokens": int(meta["prompt_tokens"]),
+            "generated_tokens": gen,
+            "elapsed_ms": round(elapsed_ms, 2),
+            "live_ttft_ms": round(live_ttft_ms, 2) if live_ttft_ms is not None else None,
+            "live_tok_s": round(live_tok_s, 2),
+        }
+
+    def _record_request_entry(self, **kwargs: Any) -> None:
+        self.recent_requests.appendleft(build_request_entry(**kwargs))
+
+    def _force_kill_unlocked(self) -> None:
+        with self._proc_lock:
+            proc = self._proc
+            self._proc = None
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        if proc is not None and proc.poll() is not None:
+            self._close_pipes(proc)
+
+    async def stream_generate(
+        self,
+        *,
+        ids: list[int],
+        max_tokens: int,
+        temp: float,
+        top_k: int,
+        top_p: float,
+        seed: int,
+        request_id: str,
+        session_id: str,
+        workspace_id: str,
+        is_disconnected: Callable[[], asyncio.Future[bool]] | None = None,
+        tokenizer_ms: float = 0.0,
+        endpoint: str = "internal",
+        model_name: str = "",
+    ) -> AsyncIterator[tuple[str, Any]]:
+        """Yield `("token", int)` lines in real time, then `("final", GenerationResult)`."""
+        validate_safe_id(request_id, "request_id")
+        validate_safe_id(session_id, "session_id")
+        validate_safe_id(workspace_id, "workspace_id")
+        if not ids:
+            raise ValidationError("prompt ids cannot be empty")
+        if max_tokens < 1:
+            raise ValidationError("max_tokens must be >= 1")
+        if len(ids) >= self.config.capacity:
+            raise ValidationError(
+                f"prompt length ({len(ids)}) exceeds context capacity ({self.config.capacity})"
+            )
+        max_allowed = self.config.capacity - len(ids)
+        max_tokens = min(max_tokens, max_allowed)
+
+        payload = {
+            "ids": ids,
+            "max_tokens": max_tokens,
+            "temp": float(temp),
+            "top_k": int(top_k),
+            "top_p": float(top_p),
+            "seed": int(seed),
+            "request_id": request_id,
+            "session_id": session_id,
+            "workspace_id": workspace_id,
+            "stream": True,
+        }
+
+        loop = asyncio.get_running_loop()
+        out_q: asyncio.Queue[tuple[str, Any] | None] = asyncio.Queue()
+        client_cancelled = threading.Event()
+        queued_at = time.perf_counter()
+        self.metrics.requests_total += 1
+        self._queued_requests += 1
+
+        async def _runner() -> None:
+            acquired = False
+            recorded = False
+            queue_ms = 0.0
+            try:
+                await self._lock.acquire()
+                acquired = True
+                self._active_runner = asyncio.current_task()
+                queue_ms = (time.perf_counter() - queued_at) * 1000
+                self._queued_requests -= 1
+                if client_cancelled.is_set():
+                    self.metrics.requests_cancelled += 1
+                    self._record_request_entry(
+                        request_id=request_id,
+                        endpoint=endpoint,
+                        session_id=session_id,
+                        workspace_id=workspace_id,
+                        model=model_name,
+                        status="cancelled",
+                        prompt_tokens=len(ids),
+                        queue_ms=queue_ms,
+                        tokenizer_ms=tokenizer_ms,
+                    )
+                    recorded = True
+                    return
+
+                self.start()
+                with self._proc_lock:
+                    proc = self._proc
+                if proc is None or proc.stdin is None or proc.stdout is None:
+                    raise BackendError("muse-run --serve failed to start")
+
+                self._active_request_id = request_id
+                self._active_workspace_id = workspace_id
+                self._cancel_sent_for = None
+                self._active_request_meta = {
+                    "request_id": request_id,
+                    "endpoint": endpoint,
+                    "session_id": session_id,
+                    "workspace_id": workspace_id,
+                    "model": model_name,
+                    "phase": "prefilling",
+                    "prompt_tokens": len(ids),
+                    "generated_tokens": 0,
+                    "started_at": time.perf_counter(),
+                    "first_token_at": None,
+                }
+
+                try:
+                    def write_request() -> tuple[float, float]:
+                        # Encode long token arrays on the same worker that owns the pipe write.
+                        start = time.perf_counter()
+                        line = json.dumps(payload, separators=(",", ":")) + "\n"
+                        encoded = time.perf_counter()
+                        proc.stdin.write(line)
+                        proc.stdin.flush()
+                        return (encoded - start) * 1000, (time.perf_counter() - encoded) * 1000
+
+                    encode_ms, write_ms = await asyncio.to_thread(write_request)
+                except OSError as exc:
+                    self._force_kill_unlocked()
+                    raise BackendError(
+                        f"failed writing to muse-run --serve: {exc}"
+                    ) from exc
+
+                raw_q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+                def _reader() -> None:
+                    assert proc.stdout is not None
+                    try:
+                        while True:
+                            line = proc.stdout.readline()
+                            if not line:
+                                loop.call_soon_threadsafe(
+                                    raw_q.put_nowait, ("eof", None)
+                                )
+                                return
+                            stripped = line.strip()
+                            if not stripped.startswith("{"):
+                                if stripped:
+                                    logger.debug("muse-run stdout: %s", stripped)
+                                continue
+                            try:
+                                obj = json.loads(stripped)
+                            except json.JSONDecodeError as exc:
+                                loop.call_soon_threadsafe(
+                                    raw_q.put_nowait,
+                                    ("error", f"malformed JSON from muse-run: {exc}"),
+                                )
+                                return
+                            loop.call_soon_threadsafe(raw_q.put_nowait, ("json", obj))
+                            if "out_ids" in obj or "error" in obj:
+                                return
+                    except (OSError, ValueError, TypeError) as exc:
+                        loop.call_soon_threadsafe(raw_q.put_nowait, ("error", str(exc)))
+
+                reader = threading.Thread(
+                    target=_reader, daemon=True, name=f"muse-read-{request_id[:12]}"
+                )
+                reader.start()
+
+                cancel_deadline: float | None = None
+                while True:
+                    if (
+                        client_cancelled.is_set() or self._cancel_sent_for == request_id
+                    ) and cancel_deadline is None:
+                        self.cancel_request(request_id, workspace_id)
+                        cancel_deadline = (
+                            time.monotonic() + self.config.cancel_timeout_s
+                        )
+
+                    timeout: float | None = None
+                    if cancel_deadline is not None:
+                        timeout = max(0.0, cancel_deadline - time.monotonic())
+
+                    try:
+                        kind, val = raw_q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        try:
+                            if timeout is None:
+                                kind, val = await asyncio.wait_for(
+                                    raw_q.get(), timeout=0.25
+                                )
+                            else:
+                                kind, val = await asyncio.wait_for(
+                                    raw_q.get(), timeout=timeout
+                                )
+                        except TimeoutError:
+                            if timeout is None:
+                                continue
+                            self._force_kill_unlocked()
+                            self.metrics.requests_cancelled += 1
+                            out_q.put_nowait(
+                                (
+                                    "error",
+                                    BackendError("timed out cancelling muse-run --serve"),
+                                )
+                            )
+                            return
+
+                    if kind == "eof":
+                        err_tail = "\n".join(self._stderr_tail)
+                        self._force_kill_unlocked()
+                        msg = "muse-run --serve exited unexpectedly"
+                        if err_tail:
+                            logger.error("%s: %s", msg, err_tail)
+                        raise BackendError(msg)
+                    if kind == "error":
+                        self._force_kill_unlocked()
+                        raise BackendError(str(val))
+
+                    obj = val
+                    obj_req_id = obj.get("request_id")
+                    if "error" in obj:
+                        if (
+                            client_cancelled.is_set()
+                            or self._cancel_sent_for == request_id
+                        ):
+                            self.metrics.requests_cancelled += 1
+                            self._record_request_entry(
+                                request_id=request_id,
+                                endpoint=endpoint,
+                                session_id=session_id,
+                                workspace_id=workspace_id,
+                                model=model_name,
+                                status="cancelled",
+                                prompt_tokens=len(ids),
+                                queue_ms=queue_ms,
+                                tokenizer_ms=tokenizer_ms,
+                                stats=obj,
+                            )
+                            recorded = True
+                            out_q.put_nowait(
+                                (
+                                    "final",
+                                    GenerationResult(
+                                        request_id=request_id,
+                                        out_ids=[],
+                                        stats=obj,
+                                        cancelled=True,
+                                    ),
+                                )
+                            )
+                            return
+                        raise BackendError(str(obj["error"]))
+
+                    if "out_ids" in obj:
+                        if obj_req_id is not None and obj_req_id != request_id:
+                            raise BackendError(
+                                f"mismatched final request_id: expected {request_id}, got {obj_req_id}"
+                            )
+                        # Publish both timings with the same completed request.
+                        self.tokenizer_ms = tokenizer_ms
+                        self.queue_ms = queue_ms
+                        obj["json_encode_ms"] = encode_ms
+                        obj["pipe_write_ms"] = write_ms
+                        self.suffix_ms = obj.get("suffix_ms", 0.0)
+                        self._record_final_stats(obj, prompt_fallback=len(ids))
+                        was_cancelled = (
+                            client_cancelled.is_set()
+                            or self._cancel_sent_for == request_id
+                        )
+                        if was_cancelled:
+                            self.metrics.requests_cancelled += 1
+                        else:
+                            self.metrics.requests_succeeded += 1
+                        self._record_request_entry(
+                            request_id=request_id,
+                            endpoint=endpoint,
+                            session_id=session_id,
+                            workspace_id=workspace_id,
+                            model=model_name,
+                            status="cancelled" if was_cancelled else "completed",
+                            prompt_tokens=len(ids),
+                            queue_ms=queue_ms,
+                            tokenizer_ms=tokenizer_ms,
+                            stats=obj,
+                        )
+                        recorded = True
+                        out_q.put_nowait(
+                            (
+                                "final",
+                                GenerationResult(
+                                    request_id=request_id,
+                                    out_ids=[int(x) for x in obj["out_ids"]],
+                                    stats=obj,
+                                    cancelled=was_cancelled,
+                                ),
+                            )
+                        )
+                        return
+
+                    if "token" in obj:
+                        if obj_req_id is not None and obj_req_id != request_id:
+                            raise BackendError(
+                                f"mismatched token request_id: expected {request_id}, got {obj_req_id}"
+                            )
+                        if self._active_request_meta is not None:
+                            meta = self._active_request_meta
+                            if meta["first_token_at"] is None:
+                                meta["first_token_at"] = time.perf_counter()
+                                meta["phase"] = "decoding"
+                            meta["generated_tokens"] += 1
+                        if not client_cancelled.is_set():
+                            out_q.put_nowait(("token", int(obj["token"])))
+            except BackendError as exc:
+                self.metrics.requests_failed += 1
+                if not recorded:
+                    self._record_request_entry(
+                        request_id=request_id,
+                        endpoint=endpoint,
+                        session_id=session_id,
+                        workspace_id=workspace_id,
+                        model=model_name,
+                        status="error",
+                        prompt_tokens=len(ids),
+                        queue_ms=queue_ms,
+                        tokenizer_ms=tokenizer_ms,
+                        error_message=str(exc),
+                    )
+                    recorded = True
+                out_q.put_nowait(("error", exc))
+            except (OSError, ValueError, TypeError, RuntimeError, KeyError) as exc:
+                self.metrics.requests_failed += 1
+                if not recorded:
+                    self._record_request_entry(
+                        request_id=request_id,
+                        endpoint=endpoint,
+                        session_id=session_id,
+                        workspace_id=workspace_id,
+                        model=model_name,
+                        status="error",
+                        prompt_tokens=len(ids),
+                        queue_ms=queue_ms,
+                        tokenizer_ms=tokenizer_ms,
+                        error_message=str(exc),
+                    )
+                    recorded = True
+                out_q.put_nowait(("error", BackendError(str(exc))))
+            finally:
+                if not acquired:
+                    self._queued_requests = max(0, self._queued_requests - 1)
+                else:
+                    self._active_request_id = None
+                    self._active_workspace_id = None
+                    self._active_request_meta = None
+                    self._cancel_sent_for = None
+                    self._active_runner = None
+                    self._lock.release()
+                out_q.put_nowait(None)
+
+        runner_task = asyncio.create_task(_runner())
+        try:
+            while True:
+                try:
+                    item = out_q.get_nowait()
+                except asyncio.QueueEmpty:
+                    try:
+                        item = await asyncio.wait_for(out_q.get(), timeout=0.2)
+                    except TimeoutError:
+                        if is_disconnected and await is_disconnected():
+                            client_cancelled.set()
+                            if self._active_runner is runner_task:
+                                self.cancel_request(request_id, workspace_id)
+                            return
+                        continue
+                if item is None:
+                    break
+                kind, val = item
+                if kind == "error":
+                    raise val
+                yield kind, val
+        except (asyncio.CancelledError, GeneratorExit):
+            client_cancelled.set()
+            if self._active_runner is runner_task:
+                self.cancel_request(request_id, workspace_id)
+            raise
+        finally:
+            if not runner_task.done() and client_cancelled.is_set():
+                # Keep draining safely inside runner_task so the lock is held until EOF/final JSON.
+                pass
+            elif not runner_task.done():
+                client_cancelled.set()
+                if self._active_runner is runner_task:
+                    self.cancel_request(request_id, workspace_id)
+
+    def health(self, responses_in_ram: int) -> dict[str, Any]:
+        alive = self.is_alive()
+        with self._proc_lock:
+            pid = (
+                self._proc.pid
+                if (self._proc is not None and self._proc.poll() is None)
+                else None
+            )
+        return build_health(
+            config=self.config,
+            metrics=self.metrics,
+            alive=alive,
+            pid=pid,
+            busy=self._active_request_id is not None,
+            queued=self._queued_requests,
+            responses_in_ram=responses_in_ram,
+        )
+
+    def metrics_dict(self, responses_in_ram: int) -> dict[str, Any]:
+        return build_metrics_dict(
+            config=self.config,
+            metrics=self.metrics,
+            alive=self.is_alive(),
+            active=self._active_request_id is not None,
+            queued=self._queued_requests,
+            tokenizer_ms=self.tokenizer_ms,
+            queue_ms=self.queue_ms,
+            suffix_ms=self.suffix_ms,
+            responses_in_ram=responses_in_ram,
+        )
+
+    def metrics_prometheus(self, responses_in_ram: int) -> str:
+        return format_metrics_prometheus(
+            self.metrics_dict(responses_in_ram), self.metrics
+        )

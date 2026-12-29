@@ -1,0 +1,164 @@
+"""Cached MI50 sysfs telemetry sampler and rolling time-series for the gateway dashboard."""
+
+from __future__ import annotations
+
+import collections
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from .serve_backend import GenerationBackend
+
+DEFAULT_DASHBOARD_HTML_PATH = Path(__file__).with_name("dashboard.html")
+
+
+def read_dashboard_html(path: Path = DEFAULT_DASHBOARD_HTML_PATH) -> str | None:
+    if not path.is_file():
+        return None
+    return path.read_text(encoding="utf-8")
+
+
+class DashboardTelemetry:
+    """Cached MI50 sysfs telemetry sampler and rolling time-series for the dashboard."""
+
+    def __init__(
+        self,
+        *,
+        sysfs_cache_s: float = 0.4,
+        sample_interval_s: float = 0.8,
+        max_points: int = 180,
+    ) -> None:
+        self._sysfs_cache_s = sysfs_cache_s
+        self._sample_interval_s = sample_interval_s
+        self._gpu_dev: Path | None = None
+        self._gpu_probe_done = False
+        self._gpu_cached: dict[str, Any] = {"available": False}
+        self._gpu_cached_at = 0.0
+        self._timeseries: collections.deque[dict[str, Any]] = collections.deque(
+            maxlen=max_points
+        )
+        self._last_point_at = 0.0
+        self._lock = threading.Lock()
+
+    def _sample_gpu(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            if (
+                self._gpu_probe_done
+                and (now - self._gpu_cached_at) < self._sysfs_cache_s
+            ):
+                return self._gpu_cached
+            try:
+                from . import mi50_telemetry
+
+                if not self._gpu_probe_done:
+                    self._gpu_probe_done = True
+                    try:
+                        self._gpu_dev = mi50_telemetry.find_mi50_card()
+                    except FileNotFoundError:
+                        self._gpu_dev = None
+                if self._gpu_dev is None:
+                    self._gpu_cached = {"available": False}
+                else:
+                    dev = self._gpu_dev
+                    snap = mi50_telemetry.sample_device(dev)
+                    sclk_tbl, sclk_act = mi50_telemetry.parse_dpm_table(
+                        mi50_telemetry._read_text(dev / "pp_dpm_sclk")
+                    )
+                    mclk_tbl, mclk_act = mi50_telemetry.parse_dpm_table(
+                        mi50_telemetry._read_text(dev / "pp_dpm_mclk")
+                    )
+                    fclk_tbl, fclk_act = mi50_telemetry.parse_dpm_table(
+                        mi50_telemetry._read_text(dev / "pp_dpm_fclk")
+                    )
+                    ecc = mi50_telemetry.read_ras_snapshot(dev)
+                    ecc_clean = all(
+                        val == 0 for counts in ecc.values() for val in counts.values()
+                    )
+                    self._gpu_cached = {
+                        "available": True,
+                        "device_path": str(dev),
+                        "vbios_version": mi50_telemetry._read_text(
+                            dev / "vbios_version"
+                        ),
+                        "sclk_mhz": snap.get("sclk_mhz")
+                        if snap.get("sclk_mhz") is not None
+                        else sclk_act,
+                        "mclk_mhz": snap.get("mclk_mhz")
+                        if snap.get("mclk_mhz") is not None
+                        else mclk_act,
+                        "fclk_mhz": snap.get("fclk_mhz")
+                        if snap.get("fclk_mhz") is not None
+                        else fclk_act,
+                        "power_w": snap.get("power_w"),
+                        "power_cap_w": snap.get("power_cap_w") or 178.0,
+                        "power_source": snap.get("power_source"),
+                        "vddgfx_mv": snap.get("vddgfx_mv"),
+                        "temps_c": snap.get("temps_c") or {},
+                        "gpu_busy_pct": snap.get("gpu_busy_pct"),
+                        "mem_busy_pct": snap.get("mem_busy_pct"),
+                        "dpm_tables": {
+                            "sclk": sclk_tbl,
+                            "mclk": mclk_tbl,
+                            "fclk": fclk_tbl,
+                        },
+                        "ecc": ecc,
+                        "ecc_clean": ecc_clean,
+                    }
+            except Exception as exc:  # pragma: no cover - defensive sysfs guard
+                self._gpu_cached = {"available": False, "error": str(exc)}
+            self._gpu_cached_at = now
+            return self._gpu_cached
+
+    def snapshot(
+        self,
+        backend: GenerationBackend,
+        responses_in_ram: int,
+        model_name: str,
+    ) -> dict[str, Any]:
+        gpu = self._sample_gpu()
+        metrics = backend.metrics_dict(responses_in_ram)
+        prompt_total = int(metrics.get("prompt_tokens_total", 0))
+        hit_total = int(metrics.get("prefill_cache_hit_tokens_total", 0))
+        metrics["cache_hit_ratio"] = (
+            round(hit_total / prompt_total, 4) if prompt_total > 0 else 0.0
+        )
+        now_mono = time.monotonic()
+        now_epoch = time.time()
+        with self._lock:
+            if (now_mono - self._last_point_at) >= self._sample_interval_s:
+                temps = gpu.get("temps_c") or {}
+                self._timeseries.append(
+                    {
+                        "ts": now_epoch,
+                        "decode_tok_s": float(metrics.get("decode_tok_s", 0.0)),
+                        "prefill_tok_s": float(metrics.get("prefill_tok_s", 0.0)),
+                        "ttft_ms": float(metrics.get("ttft_ms", 0.0)),
+                        "gpu_busy_pct": gpu.get("gpu_busy_pct"),
+                        "mem_busy_pct": gpu.get("mem_busy_pct"),
+                        "power_w": gpu.get("power_w"),
+                        "sclk_mhz": gpu.get("sclk_mhz"),
+                        "junction_c": temps.get("junction"),
+                        "peak_vram_mib": int(metrics.get("peak_vram_mib", 0)),
+                        "l1_cache_mib": round(
+                            int(metrics.get("vram_cache_bytes", 0)) / (1024 * 1024), 2
+                        ),
+                        "l2_cache_mib": round(
+                            int(metrics.get("cache_bytes", 0)) / (1024 * 1024), 2
+                        ),
+                        "active_requests": int(metrics.get("active_requests", 0)),
+                    }
+                )
+                self._last_point_at = now_mono
+            series = list(self._timeseries)
+        return {
+            "ts": now_epoch,
+            "model_name": model_name,
+            "health": backend.health(responses_in_ram),
+            "metrics": metrics,
+            "active_request": backend.active_request_snapshot(),
+            "recent_requests": list(backend.recent_requests)[:50],
+            "gpu": gpu,
+            "timeseries": series,
+        }

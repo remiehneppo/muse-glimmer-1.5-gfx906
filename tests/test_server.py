@@ -172,6 +172,8 @@ FAKE_MUSE_RUN_SCRIPT = textwrap.dedent(
                 f.write(json.dumps(req) + "\\n")
 
         prompt = dec(req["ids"])
+        if "TRIGGER_CRASH" in prompt:
+            sys.exit(1)
         if "TRIGGER_ERROR" in prompt:
             sys.stdout.write(json.dumps({"error": "simulated failure", "request_id": rid}) + "\\n")
             sys.stdout.flush()
@@ -254,6 +256,291 @@ FAKE_MUSE_RUN_SCRIPT = textwrap.dedent(
 )
 
 
+def _mock_reply_for_prompt(prompt: str) -> tuple[str, float]:
+    if "SLOW_CANCEL" in prompt:
+        return "to=user<|message|>" + ("word " * 120) + "<|eot|>", 0.03
+    if "TOOL_TEST" in prompt and "TOOL_RESULT_TURN" not in prompt:
+        return (
+            "to=self<|message|>Need weather for Hanoi.<|eom|>"
+            "<|start|>assistant to=get_weather<|message|>"
+            "<atem:function_calls>\n"
+            '<atem:invoke name="get_weather">\n'
+            '<atem:parameter name="city">Hanoi</atem:parameter>\n'
+            '<atem:parameter name="days">3</atem:parameter>\n'
+            '<atem:parameter name="detailed">true</atem:parameter>\n'
+            "</atem:invoke>\n"
+            "</atem:function_calls><|eot|>",
+            0.0,
+        )
+    if "FOLLOWUP_TURN" in prompt:
+        if "ALPHA_SECRET" in prompt:
+            return (
+                "to=self<|message|>secret thought<|eom|>"
+                "<|start|>assistant to=user<|message|>remembered ALPHA_SECRET<|eot|>",
+                0.0,
+            )
+        return "to=user<|message|>missing history<|eot|>", 0.0
+    if "TOOL_RESULT_TURN" in prompt:
+        if "sunny 28C" in prompt:
+            return "to=user<|message|>It is sunny 28C in Hanoi.<|eot|>", 0.0
+        return "to=user<|message|>no tool output<|eot|>", 0.0
+    return (
+        "to=self<|message|>private reasoning must stay hidden<|eom|>"
+        "<|start|>assistant to=user<|message|>Hello from Muse!<|eot|>",
+        0.0,
+    )
+
+
+class InMemoryBackend:
+    """In-memory `GenerationBackend` test double sharing `serve_backend` telemetry helpers."""
+
+    def __init__(self, config: Any, tokenizer: Any | None = None) -> None:
+        import collections as _collections
+
+        self.config = config
+        self.tokenizer = tokenizer or FakeTokenizer()
+        self.metrics = server.MetricsSnapshot()
+        self.recent_requests: Any = _collections.deque(maxlen=200)
+        self.recorded_requests: list[dict[str, Any]] = []
+        self.tokenizer_ms = 0.0
+        self.queue_ms = 0.0
+        self.suffix_ms = 0.0
+        self._alive = False
+        self._evictions = 0
+        self._lock = asyncio.Lock()
+        self._active_request_id: str | None = None
+        self._active_workspace_id: str | None = None
+        self._cancel_requested: set[str] = set()
+        self._queued_requests = 0
+        self._active_meta: dict[str, Any] | None = None
+
+    def start(self) -> None:
+        self._alive = True
+
+    def stop(self) -> None:
+        self._alive = False
+
+    def is_alive(self) -> bool:
+        return self._alive
+
+    def has_active_request(self) -> bool:
+        return self._active_request_id is not None
+
+    def active_request_snapshot(self) -> dict[str, Any] | None:
+        meta = self._active_meta
+        if meta is None:
+            return None
+        return {
+            "request_id": meta["request_id"],
+            "endpoint": meta["endpoint"],
+            "session_id": meta["session_id"],
+            "workspace_id": meta["workspace_id"],
+            "model": meta["model"],
+            "phase": meta["phase"],
+            "prompt_tokens": int(meta["prompt_tokens"]),
+            "generated_tokens": int(meta["generated_tokens"]),
+            "elapsed_ms": 1.0,
+            "live_ttft_ms": 1.0 if meta["generated_tokens"] > 0 else None,
+            "live_tok_s": 29.5 if meta["generated_tokens"] > 1 else 0.0,
+        }
+
+    def cancel_request(self, request_id: str, workspace_id: str | None = None) -> bool:
+        if self._active_request_id != request_id:
+            return False
+        if workspace_id is not None and self._active_workspace_id != workspace_id:
+            return False
+        self._cancel_requested.add(request_id)
+        return True
+
+    async def stream_generate(
+        self,
+        *,
+        ids: list[int],
+        max_tokens: int,
+        temp: float,
+        top_k: int,
+        top_p: float,
+        seed: int,
+        request_id: str,
+        session_id: str,
+        workspace_id: str,
+        is_disconnected: Any = None,
+        tokenizer_ms: float = 0.0,
+        endpoint: str = "internal",
+        model_name: str = "",
+    ) -> Any:
+        del is_disconnected
+        server.validate_safe_id(request_id, "request_id")
+        server.validate_safe_id(session_id, "session_id")
+        server.validate_safe_id(workspace_id, "workspace_id")
+        if not ids:
+            raise server.ValidationError("prompt ids cannot be empty")
+        if max_tokens < 1:
+            raise server.ValidationError("max_tokens must be >= 1")
+        if len(ids) >= self.config.capacity:
+            raise server.ValidationError("context overflow")
+        max_tokens = min(max_tokens, self.config.capacity - len(ids))
+
+        req = {
+            "ids": list(ids),
+            "max_tokens": max_tokens,
+            "temp": float(temp),
+            "top_k": int(top_k),
+            "top_p": float(top_p),
+            "seed": int(seed),
+            "request_id": request_id,
+            "session_id": session_id,
+            "workspace_id": workspace_id,
+            "stream": True,
+        }
+        queued_at = time.perf_counter()
+        self.metrics.requests_total += 1
+        self._queued_requests += 1
+        async with self._lock:
+            queue_ms = (time.perf_counter() - queued_at) * 1000
+            self._queued_requests -= 1
+            self.start()
+            self._active_request_id = request_id
+            self._active_workspace_id = workspace_id
+            self._active_meta = {
+                "request_id": request_id,
+                "endpoint": endpoint,
+                "session_id": session_id,
+                "workspace_id": workspace_id,
+                "model": model_name,
+                "phase": "prefilling",
+                "prompt_tokens": len(ids),
+                "generated_tokens": 0,
+            }
+            try:
+                self.recorded_requests.append(req)
+                prompt = self.tokenizer.decode(ids, skip_special_tokens=False)
+                if "TRIGGER_ERROR" in prompt:
+                    self.metrics.requests_failed += 1
+                    self.recent_requests.appendleft(
+                        server.build_request_entry(
+                            request_id=request_id,
+                            endpoint=endpoint,
+                            session_id=session_id,
+                            workspace_id=workspace_id,
+                            model=model_name,
+                            status="error",
+                            prompt_tokens=len(ids),
+                            queue_ms=queue_ms,
+                            tokenizer_ms=tokenizer_ms,
+                            error_message="simulated failure",
+                        )
+                    )
+                    raise server.BackendError("simulated failure")
+
+                reply, delay = _mock_reply_for_prompt(prompt)
+                toks = self.tokenizer.encode(reply, add_special_tokens=False).ids
+                out_ids: list[int] = []
+                for tok in toks:
+                    if request_id in self._cancel_requested:
+                        break
+                    self._active_meta["phase"] = "decoding"
+                    self._active_meta["generated_tokens"] += 1
+                    out_ids.append(tok)
+                    yield "token", tok
+                    if delay:
+                        await asyncio.sleep(delay)
+
+                self._evictions += 1
+                final = {
+                    "mode": "grouped",
+                    "capacity": 8192,
+                    "chunk": 512,
+                    "prompt_tokens": len(ids),
+                    "prefill_tokens_run": len(ids),
+                    "generated_tokens": len(out_ids),
+                    "cold_start_ms": 10.0,
+                    "ttft_ms": 12.5,
+                    "prefill_tok_s": 350.0,
+                    "decode_ms": 50.0,
+                    "decode_tok_s": 29.5,
+                    "decode_p50_ms": 33.8,
+                    "decode_p95_ms": 34.5,
+                    "graph_captures": 1,
+                    "graph_replays": len(out_ids),
+                    "launches_per_decode_step": 1,
+                    "peak_vram_mib": 14100,
+                    "total_vram_mib": 32768,
+                    "out_ids": out_ids,
+                    "cache_bytes": 4096,
+                    "evictions": self._evictions,
+                    "save_ms": 1.25,
+                    "restore_ms": 0.75,
+                    "request_id": request_id,
+                }
+                self.tokenizer_ms = tokenizer_ms
+                self.queue_ms = queue_ms
+                self.suffix_ms = 0.0
+                server.record_final_stats(self.metrics, final, prompt_fallback=len(ids))
+                cancelled = request_id in self._cancel_requested
+                if cancelled:
+                    self.metrics.requests_cancelled += 1
+                else:
+                    self.metrics.requests_succeeded += 1
+                self.recent_requests.appendleft(
+                    server.build_request_entry(
+                        request_id=request_id,
+                        endpoint=endpoint,
+                        session_id=session_id,
+                        workspace_id=workspace_id,
+                        model=model_name,
+                        status="cancelled" if cancelled else "completed",
+                        prompt_tokens=len(ids),
+                        queue_ms=queue_ms,
+                        tokenizer_ms=tokenizer_ms,
+                        stats=final,
+                    )
+                )
+                yield (
+                    "final",
+                    server.GenerationResult(
+                        request_id=request_id,
+                        out_ids=out_ids,
+                        stats=final,
+                        cancelled=cancelled,
+                    ),
+                )
+            finally:
+                self._cancel_requested.discard(request_id)
+                self._active_request_id = None
+                self._active_workspace_id = None
+                self._active_meta = None
+
+    def health(self, responses_in_ram: int) -> dict[str, Any]:
+        return server.build_health(
+            config=self.config,
+            metrics=self.metrics,
+            alive=self._alive,
+            pid=99999 if self._alive else None,
+            busy=self._active_request_id is not None,
+            queued=self._queued_requests,
+            responses_in_ram=responses_in_ram,
+        )
+
+    def metrics_dict(self, responses_in_ram: int) -> dict[str, Any]:
+        return server.build_metrics_dict(
+            config=self.config,
+            metrics=self.metrics,
+            alive=self._alive,
+            active=self._active_request_id is not None,
+            queued=self._queued_requests,
+            tokenizer_ms=self.tokenizer_ms,
+            queue_ms=self.queue_ms,
+            suffix_ms=self.suffix_ms,
+            responses_in_ram=responses_in_ram,
+        )
+
+    def metrics_prometheus(self, responses_in_ram: int) -> str:
+        return server.format_metrics_prometheus(
+            self.metrics_dict(responses_in_ram), self.metrics
+        )
+
+
 def _parse_sse_lines(raw_text: str) -> list[tuple[str | None, str]]:
     events: list[tuple[str | None, str]] = []
     cur_event: str | None = None
@@ -278,7 +565,12 @@ def _parse_sse_lines(raw_text: str) -> list[tuple[str | None, str]]:
 )
 class ServerUnitTests(unittest.TestCase):
     def test_p14_flags(self):
-        default = server.EngineConfig().build_command()
+        default_cfg = server.EngineConfig()
+        self.assertEqual(default_cfg.chunk, 512)
+        self.assertEqual(default_cfg.chunk, server.make_arg_parser().parse_args([]).chunk)
+        self.assertIsInstance(InMemoryBackend(default_cfg), server.GenerationBackend)
+        self.assertIsInstance(server.MuseServeBackend(default_cfg), server.GenerationBackend)
+        default = default_cfg.build_command()
         cfg = server.EngineConfig(prompt_lookup=True, agent_checkpoints=True, draft_policy="cost")
         cmd = cfg.build_command()
         for flag in ("--prompt-lookup", "--agent-checkpoints", "--draft-policy"):
@@ -502,11 +794,6 @@ class ServerIntegrationTests(unittest.TestCase):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmpdir.cleanup)
         self.root = Path(self.tmpdir.name)
-        self.fake_bin = self.root / "fake_muse_run.py"
-        self.fake_bin.write_text(FAKE_MUSE_RUN_SCRIPT, encoding="utf-8")
-        self.fake_bin.chmod(0o755)
-        self.model_marker = self.root / "model.mi50"
-        self.model_marker.write_bytes(b"mock")
 
         official = (
             Path(__file__).resolve().parents[1]
@@ -515,21 +802,11 @@ class ServerIntegrationTests(unittest.TestCase):
             / "chat_template.jinja"
         )
         self.cfg = server.EngineConfig(
-            binary=Path(sys.executable),
-            model=self.model_marker,
             kv_cache_ram_mib=16384,
             kv_cache_max_sessions=32,
             cancel_timeout_s=5.0,
         )
-        # Wrap sys.executable so Popen runs our fake muse-run script cleanly.
-        orig_build = self.cfg.build_command
-
-        def _build_with_script() -> list[str]:
-            cmd = orig_build()
-            return [cmd[0], str(self.fake_bin), *cmd[1:]]
-
-        self.cfg.build_command = _build_with_script  # type: ignore[method-assign]
-        self.backend = server.MuseServeBackend(self.cfg)
+        self.backend = InMemoryBackend(self.cfg, tokenizer=FakeTokenizer())
         self.auth = server.ApiKeyAuth({"key-alpha": "ws_alpha", "key-beta": "ws_beta"})
         if not official.is_file():
             official = self.root / "fake.jinja"
@@ -546,14 +823,7 @@ class ServerIntegrationTests(unittest.TestCase):
         self.headers_b = {"x-api-key": "key-beta"}
 
     def _read_logged_requests(self) -> list[dict[str, Any]]:
-        path = Path(f"{self.model_marker}.requests.jsonl")
-        if not path.is_file():
-            return []
-        return [
-            json.loads(line)
-            for line in path.read_text(encoding="utf-8").splitlines()
-            if line
-        ]
+        return list(self.backend.recorded_requests)
 
     def test_auth_chat_completions_sse_and_metrics(self) -> None:
         with TestClient(self.app) as client:
@@ -611,16 +881,7 @@ class ServerIntegrationTests(unittest.TestCase):
             self.assertNotIn("private reasoning", content)
             self.assertEqual(chunks[-1]["usage"]["completion_tokens"] > 0, True)
 
-            # Verify CLI cache flags and JSONL request payload.
-            argv = json.loads(
-                Path(f"{self.model_marker}.argv.json").read_text(encoding="utf-8")
-            )
-            self.assertIn("--kv-cache-ram-mib", argv)
-            self.assertIn("16384", argv)
-            self.assertIn("--kv-cache-max-sessions", argv)
-            self.assertIn("32", argv)
-            self.assertIn("--serve", argv)
-
+            # Verify recorded request payload forwarded to the backend port.
             reqs = self._read_logged_requests()
             self.assertEqual(len(reqs), 1)
             self.assertEqual(reqs[0]["request_id"], "req_chat_1")
@@ -898,11 +1159,7 @@ class ServerIntegrationTests(unittest.TestCase):
     def test_assistant_flags_streaming_and_tool_calls(self) -> None:
         assistant_path = self.root / "fake-assistant.mi50"
         assistant_path.write_bytes(b"placeholder")
-        df_marker = self.root / "df-model.mi50"
-        df_marker.write_bytes(b"placeholder")
         df_cfg = server.EngineConfig(
-            binary=Path(sys.executable),
-            model=df_marker,
             assistant=assistant_path,
             adapter="meepen",
             draft_block="adaptive",
@@ -910,14 +1167,7 @@ class ServerIntegrationTests(unittest.TestCase):
             kv_cache_max_sessions=8,
             cancel_timeout_s=5.0,
         )
-        orig_build = df_cfg.build_command
-
-        def _build_df() -> list[str]:
-            cmd = orig_build()
-            return [cmd[0], str(self.fake_bin), *cmd[1:]]
-
-        df_cfg.build_command = _build_df  # type: ignore[method-assign]
-        df_backend = server.MuseServeBackend(df_cfg)
+        df_backend = InMemoryBackend(df_cfg, tokenizer=FakeTokenizer())
         official = Path(".local/target/chat_template.jinja")
         if not official.is_file():
             official = self.root / "fake.jinja"
@@ -990,13 +1240,6 @@ class ServerIntegrationTests(unittest.TestCase):
                 json.loads(tc["function"]["arguments"]),
                 {"city": "Hanoi", "days": 3, "detailed": True},
             )
-
-        argv = json.loads(Path(f"{df_marker}.argv.json").read_text(encoding="utf-8"))
-        self.assertEqual(argv[argv.index("--adapter") + 1], "meepen")
-        self.assertIn("--assistant", argv)
-        self.assertIn(str(assistant_path), argv)
-        self.assertIn("--draft-block", argv)
-        self.assertIn("adaptive", argv)
 
     def test_vram_cache_flag_forwarded(self) -> None:
         cfg = server.EngineConfig(kv_cache_vram_mib=4096)
@@ -1583,6 +1826,204 @@ class ServerIntegrationTests(unittest.TestCase):
             self.assertEqual(events[0][0], "snapshot")
             snap = json.loads(events[0][1])
             self.assertEqual(snap["metrics"]["requests_total"], 1)
+
+
+@unittest.skipUnless(
+    SERVER_DEPS_AVAILABLE, "server deps (fastapi, httpx, jinja2) not installed"
+)
+class MuseServeSubprocessTests(unittest.TestCase):
+    """Focused real-subprocess tests for pipe I/O, SIGUSR1 cancel, and crash recovery."""
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.root = Path(self.tmpdir.name)
+        self.fake_bin = self.root / "fake_muse_run.py"
+        self.fake_bin.write_text(
+            f"#!{sys.executable}\n{FAKE_MUSE_RUN_SCRIPT}", encoding="utf-8"
+        )
+        self.fake_bin.chmod(0o755)
+        self.model_marker = self.root / "model.mi50"
+        self.model_marker.write_bytes(b"mock")
+        self.tok = FakeTokenizer()
+
+    def test_subprocess_argv_forwarding_and_streaming(self) -> None:
+        assistant_path = self.root / "assistant.mi50"
+        assistant_path.write_bytes(b"mock")
+        cfg = server.EngineConfig(
+            binary=self.fake_bin,
+            model=self.model_marker,
+            assistant=assistant_path,
+            adapter="meepen",
+            draft_block="adaptive",
+            kv_cache_ram_mib=16384,
+            kv_cache_max_sessions=32,
+            cancel_timeout_s=5.0,
+        )
+        backend = server.MuseServeBackend(cfg)
+
+        async def _run() -> list[int]:
+            backend.start()
+            try:
+                out_ids: list[int] = []
+                async for kind, val in backend.stream_generate(
+                    ids=self.tok.encode("say hello").ids,
+                    max_tokens=64,
+                    temp=0.0,
+                    top_k=0,
+                    top_p=1.0,
+                    seed=7,
+                    request_id="req_sub_1",
+                    session_id="sess_sub_1",
+                    workspace_id="ws_alpha",
+                ):
+                    if kind == "final":
+                        out_ids = val.out_ids
+                return out_ids
+            finally:
+                backend.stop()
+
+        out_ids = asyncio.run(_run())
+        self.assertIn("Hello from Muse!", self.tok.decode(out_ids))
+        argv = json.loads(
+            Path(f"{self.model_marker}.argv.json").read_text(encoding="utf-8")
+        )
+        self.assertIn("--serve", argv)
+        self.assertEqual(argv[argv.index("--kv-cache-ram-mib") + 1], "16384")
+        self.assertEqual(argv[argv.index("--kv-cache-max-sessions") + 1], "32")
+        self.assertEqual(argv[argv.index("--chunk") + 1], "512")
+        self.assertEqual(argv[argv.index("--adapter") + 1], "meepen")
+        self.assertEqual(argv[argv.index("--assistant") + 1], str(assistant_path))
+        self.assertEqual(argv[argv.index("--draft-block") + 1], "adaptive")
+
+    def test_subprocess_error_sigusr1_cancel_and_serial_order(self) -> None:
+        cfg = server.EngineConfig(
+            binary=self.fake_bin,
+            model=self.model_marker,
+            kv_cache_ram_mib=1024,
+            kv_cache_max_sessions=8,
+            cancel_timeout_s=5.0,
+        )
+        backend = server.MuseServeBackend(cfg)
+
+        async def _run() -> tuple[list[int], bool, list[int], list[str]]:
+            backend.start()
+            try:
+                # 1. Error JSONL line surfaces as BackendError and process recovers.
+                with self.assertRaisesRegex(server.BackendError, "simulated failure"):
+                    async for _kind, _val in backend.stream_generate(
+                        ids=self.tok.encode("TRIGGER_ERROR").ids,
+                        max_tokens=32,
+                        temp=0.0,
+                        top_k=0,
+                        top_p=1.0,
+                        seed=1,
+                        request_id="req_err_1",
+                        session_id="sess_e",
+                        workspace_id="ws_alpha",
+                    ):
+                        pass
+
+                # 2. SIGUSR1 cancels active generation mid-stream.
+                seen: list[int] = []
+                cancelled = False
+
+                async def _trigger_cancel() -> None:
+                    for _ in range(50):
+                        if seen and backend.has_active_request():
+                            backend.cancel_request("req_slow_1", workspace_id="ws_alpha")
+                            return
+                        await asyncio.sleep(0.01)
+
+                cancel_task = asyncio.create_task(_trigger_cancel())
+                async for kind, val in backend.stream_generate(
+                    ids=self.tok.encode("SLOW_CANCEL").ids,
+                    max_tokens=200,
+                    temp=0.0,
+                    top_k=0,
+                    top_p=1.0,
+                    seed=1,
+                    request_id="req_slow_1",
+                    session_id="sess_c",
+                    workspace_id="ws_alpha",
+                ):
+                    if kind == "token":
+                        seen.append(val)
+                    elif kind == "final":
+                        cancelled = val.cancelled
+                await cancel_task
+
+                # 3. Serial execution without overlap preserves per-request tokenizer_ms.
+                results: list[str] = []
+
+                async def one(rid: str, tok_ms: float) -> None:
+                    async for kind, val in backend.stream_generate(
+                        ids=self.tok.encode("next").ids,
+                        max_tokens=64,
+                        temp=0.0,
+                        top_k=0,
+                        top_p=1.0,
+                        seed=1,
+                        request_id=rid,
+                        session_id="sess_s",
+                        workspace_id="ws_alpha",
+                        tokenizer_ms=tok_ms,
+                    ):
+                        if kind == "final":
+                            results.append(val.request_id)
+
+                await asyncio.gather(one("req_ser_1", 1.25), one("req_ser_2", 8.5))
+                return seen, cancelled, [len(results)], results
+            finally:
+                backend.stop()
+
+        seen, cancelled, _, results = asyncio.run(_run())
+        self.assertTrue(cancelled)
+        self.assertLess(len(seen), 500)
+        self.assertEqual(set(results), {"req_ser_1", "req_ser_2"})
+        timings = {r["request_id"]: r["tokenizer_ms"] for r in backend.recent_requests}
+        self.assertEqual(timings["req_ser_1"], 1.25)
+        self.assertEqual(timings["req_ser_2"], 8.5)
+        self.assertEqual(backend.tokenizer_ms, timings[results[-1]])
+
+    def test_subprocess_crash_restart_recovery(self) -> None:
+        cfg = server.EngineConfig(
+            binary=self.fake_bin,
+            model=self.model_marker,
+            kv_cache_ram_mib=1024,
+            kv_cache_max_sessions=8,
+            cancel_timeout_s=5.0,
+        )
+        backend = server.MuseServeBackend(cfg)
+        official = self.root / "fake.jinja"
+        official.write_text("{{ messages|tojson }}<|start|>assistant")
+        app = server.create_app(
+            backend=backend,
+            tokenizer=self.tok,
+            chat_template=server.MetaAtemTemplate(official),
+            auth=server.ApiKeyAuth({"key-alpha": "ws_alpha"}),
+            model_name="muse-sub",
+        )
+        headers = {"Authorization": "Bearer key-alpha"}
+        with TestClient(app) as client:
+            crash = client.post(
+                "/v1/chat/completions",
+                headers=headers,
+                json={"messages": [{"role": "user", "content": "TRIGGER_CRASH"}]},
+            )
+            self.assertEqual(crash.status_code, 502)
+
+            recovered = client.post(
+                "/v1/chat/completions",
+                headers=headers,
+                json={"messages": [{"role": "user", "content": "hello after crash"}]},
+            )
+            self.assertEqual(recovered.status_code, 200)
+            self.assertEqual(
+                recovered.json()["choices"][0]["message"]["content"],
+                "Hello from Muse!",
+            )
+            self.assertEqual(backend.metrics.subprocess_restarts_total, 1)
 
 
 if __name__ == "__main__":
