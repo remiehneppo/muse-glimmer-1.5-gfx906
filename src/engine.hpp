@@ -1,5 +1,6 @@
 #pragma once
 #include "container.hpp"
+#include "vision.hpp"
 #include "device.hpp"
 #include "dflash.hpp"
 #include "dispatch_gemm.hpp"
@@ -119,6 +120,7 @@ class MuseEngine {
     bool fuse_gate_up_ = false;
     bool inv_compact_ = false;
     Stream stream_;
+    std::unique_ptr<vision::Encoder> vision_;
     // Graph replay writes one ID before the host observes stream completion.
     // Keep the mapping stable for the engine lifetime, including graph recapture.
     std::unique_ptr<int32_t, decltype(&hipHostFree)> host_token_{nullptr, hipHostFree};
@@ -391,6 +393,15 @@ class MuseEngine {
     }
 
 public:
+    void load_vision(const std::string &path, bool a8) {
+        vision_ = std::make_unique<vision::Encoder>(path, stream_.handle, a8, adaptive_split_k_);
+    }
+    void prepare_vision(std::span<const int> ids, const std::vector<uint8_t> &rgb) {
+        if (!vision_) throw std::invalid_argument("missing --vision");
+        vision_->prepare(ids, rgb);
+    }
+    void clear_vision() { if (vision_) vision_->clear(); }
+
     void set_attention_inv_shift(int shift, bool compact = false) {
         if (compact && (!adaptive_split_k_ || kv_mode_ != KvMode::GlobalQ4))
             throw std::invalid_argument("--inv-compact requires --adaptive-split-k and Q4 KV");
@@ -790,6 +801,8 @@ public:
                                embed_codes_, embed_meta_, d_ids, m, int(WorkspacePlan::kHidden),
                                d_x);
         }
+
+        if (vision_) vision_->apply(pos, m, d_x);
 
         auto should_trace = [&](int layer) {
             if (!trace)

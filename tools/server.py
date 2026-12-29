@@ -90,6 +90,7 @@ from .dashboard import (  # noqa: F401
     DashboardTelemetry,
     read_dashboard_html,
 )
+from .model_dir import model_dir
 from .serve_backend import (  # noqa: F401
     COUNTER_METRICS,
     DEFAULT_KV_CACHE_MAX_SESSIONS,
@@ -110,6 +111,7 @@ from .serve_backend import (  # noqa: F401
     format_metrics_prometheus,
     record_final_stats,
 )
+from .vision import expand_patches, image_payload
 
 logger = logging.getLogger("muse.server")
 DEFAULT_MAX_RESPONSES = 1024
@@ -391,6 +393,7 @@ class ResponsesRequest(BaseModel):
 @dataclasses.dataclass(frozen=True)
 class _PreparedGeneration:
     prompt_ids: list[int]
+    rgb: bytes
     tokenizer_ms: float
     tool_schemas: dict[str, dict[str, Any]]
     max_tokens: int
@@ -640,6 +643,11 @@ def create_app(
         request_id: str,
         req_started: float,
     ) -> _PreparedGeneration:
+        rgb = (
+            await asyncio.to_thread(image_payload, messages, True, backend.config.vision_max_tokens)
+            if backend.config.vision
+            else image_payload(messages, False)
+        )
         render_messages = list(messages)
         if tool_instruction is not None:
             render_messages.append({"role": "developer", "content": tool_instruction})
@@ -653,6 +661,10 @@ def create_app(
         )
         started = time.perf_counter()
         prompt_ids = await asyncio.to_thread(_encode_prompt, rendered)
+        if rgb:
+            prompt_ids = expand_patches(prompt_ids, rgb)
+            if len(prompt_ids) >= backend.config.capacity:
+                raise ValidationError("image prompt exceeds context capacity")
         tokenizer_ms = (time.perf_counter() - started) * 1000
         tool_schemas = extract_tool_schemas(effective_tools)
         max_tokens = min(
@@ -661,6 +673,7 @@ def create_app(
         )
         return _PreparedGeneration(
             prompt_ids=prompt_ids,
+            rgb=rgb,
             tokenizer_ms=tokenizer_ms,
             tool_schemas=tool_schemas,
             max_tokens=max_tokens,
@@ -1016,6 +1029,7 @@ def create_app(
             calls = 0
             async for kind, val in backend.stream_generate(
                 ids=prep.prompt_ids,
+                rgb=prep.rgb,
                 max_tokens=prep.max_tokens,
                 temp=prep.temp,
                 top_k=prep.top_k,
@@ -1494,6 +1508,7 @@ def create_app(
                 }
                 async for kind, val in backend.stream_generate(
                     ids=prep.prompt_ids,
+                    rgb=prep.rgb,
                     max_tokens=prep.max_tokens,
                     temp=prep.temp,
                     top_k=prep.top_k,
@@ -1598,20 +1613,23 @@ def create_app(
 
 def make_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--vision-max-tokens", type=int, default=1024, help="Per-image token budget (1..4096)")
+    parser.add_argument("--vision-a8", action="store_true", help="Experimental W4A8/W8A8 vision GEMM (requires --vision and --adaptive-split-k)")
+    parser.add_argument("--vision", type=Path, help="Native vision .mi50 container")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument(
         "--binary", type=Path, default=Path("build-native-hip/muse-run")
     )
     parser.add_argument(
-        "--model", type=Path, default=Path(".local/glimmer-target.mi50")
+        "--model", type=Path, default=model_dir() / "glimmer-target.mi50"
     )
     parser.add_argument("--model-name", default=DEFAULT_MODEL_NAME)
     parser.add_argument(
-        "--tokenizer", type=Path, default=Path(".local/target/tokenizer.json")
+        "--tokenizer", type=Path, default=model_dir() / "target/tokenizer.json"
     )
     parser.add_argument(
-        "--chat-template", type=Path, default=Path(".local/target/chat_template.jinja")
+        "--chat-template", type=Path, default=model_dir() / "target/chat_template.jinja"
     )
     parser.add_argument("--mode", choices=("grouped",), default="grouped")
     parser.add_argument("--kv-mode", choices=("fp16", "q4"), default="q4")
@@ -1716,6 +1734,9 @@ def main(argv: list[str] | None = None) -> None:
     config = EngineConfig(
         binary=args.binary,
         model=args.model,
+        vision=args.vision,
+        vision_a8=args.vision_a8,
+        vision_max_tokens=args.vision_max_tokens,
         mode=args.mode,
         kv_mode=args.kv_mode,
         capacity=args.capacity,

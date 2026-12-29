@@ -63,3 +63,39 @@ Phụ thuộc: P3b-04
 - [x] So cùng ID với đối chứng theo kế hoạch. Lưu TTFT, prefill, decode, peak VRAM, token/J nếu có và p50/p95.
 
 Bằng chứng: 26/12/2026 · MI50 32 GiB · [p3b-generation-mi50.json](../results/p3b-generation-mi50.json) đo tiếng Việt, tiếng Anh và Python code (64 token) cùng trên MI50: `grouped` đạt **24,44–25,08 tok/s decode** (sau tối ưu P3c đạt **29,33–29,88 tok/s**, `p50=33,50–34,00 ms`, `p95=33,88–34,87 ms`), prefill M=128 đạt **380,91 tok/s**, VRAM 14.122/32.752 MiB; `bf16_lut` đạt 14,23–14,31 tok/s decode. Chấm fixture thật `vi`/`code`/`tool`: top-1 1,0/1,0/0,956, cosine >0,995. Theo chỉ đạo của người dùng ngày 26/12/2026 giữ nguyên bản Meta QAT chính thức làm chuẩn duy nhất và bỏ qua đối chứng Unsloth Q4_K.
+
+## P3b-06
+
+**Tích hợp encoder Vision của Meta vào prefill HIP (T3)**
+
+Phụ thuộc: P3b-04
+
+- [x] Nhận ảnh PNG/JPEG trong Chat Completions và Responses và chuyển RGB vào muse-run.
+- [x] Kiểm tra lịch sử nhiều lượt, giới hạn đầu vào và từ chối URL mạng.
+- [x] Kiểm SHA-256 shard 4 và so ngược 1.309 tensor, chạy encoder 50 lớp và chèn embedding qua biên chunk.
+- [x] Kiểm tra ISA và chạy cả hai API với encoder Meta trên MI50.
+
+Bằng chứng: `tests/session_coordinator.cpp`, `tests.test_server.ServerIntegrationTests.test_vision_gateway` và [hướng dẫn chạy](../VISION.md).
+
+## P3b-07
+
+**Tăng tốc encoder Vision bằng W4A8 và W8A8 (T2)**
+
+Phụ thuộc: P3b-06
+
+- [x] Thêm đường GEMM nhóm 32 dùng dot4 trên gfx906, giữ trọng số gốc và đặt sau cờ thử nghiệm.
+- [x] So sánh ABBA với FP32 trên hai ảnh, kiểm tra OCR, embedding và ISA.
+
+Bằng chứng: [Kết quả Vision A8](../VISION.md#đo-trên-mi50-với-hai-ảnh-png), `tools/bench_vision.py` và `tests.test_server.ServerUnitTests.test_vision_a8_opt_in`.
+
+## P3b-08
+
+**Độ phân giải động cho Vision trên MI50 (T3)**
+
+Phụ thuộc: P3b-07
+
+- [x] Tính lưới theo tỷ lệ và ngân sách từng ảnh, mặc định 1.024 token. Kiểm tra JSONL nhiều ảnh và tương thích đầu vào cũ.
+- [x] Nội suy vị trí, xử lý biên tile A8, chạy window attention và giới hạn vùng nhớ global attention.
+- [x] Đo ABBA, kiểm tra ISA và so sánh OCR trên hai ảnh PNG qua gateway native.
+
+Bằng chứng: [Đo độ phân giải động](../VISION.md#độ-phân-giải-động-trên-mi50), `tests/test_vision.py`, `tests/session_coordinator.cpp`.

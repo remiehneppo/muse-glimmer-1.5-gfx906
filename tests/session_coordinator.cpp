@@ -91,6 +91,15 @@ struct FakeServeEngine {
     int snapshots = 0;
     int restores = 0;
     int turns = 0;
+    bool image_active = false;
+    int image_turns = 0;
+    void prepare_vision(std::span<const int>, const std::vector<uint8_t> &rgb) {
+        assert(!image_active && prefix.position() == 0);
+        assert(rgb.size() == 448 * 448 * 3 + 4 && rgb[4] == image_turns);
+        ++image_turns;
+        image_active = true;
+    }
+    void clear_vision() { image_active = false; }
     bool allow_rewind = false;
 
     explicit FakeServeEngine(int cap = 4096, int chunk = 64) : plan(cap, chunk), prefix(plan) {}
@@ -196,6 +205,16 @@ void test_jsonl_codec_and_cadence() {
         assert(threw);
     };
     reject(R"({"workspace_id":"bad/id","ids":[1]})");
+    reject(R"({"ids":[1],"rgb":"ff"})");
+    reject(R"({"ids":[1],"rgb_frames":"01000100"})");
+    reject(R"({"ids":[1],"rgb_frames":"00000100"})");
+    reject(R"({"ids":[1],"rgb_frames":"ffffffff"})");
+    std::string mixed = "02000100" + std::string(2*2*vision::token_bytes,'0') +
+                        "01000300" + std::string(2*3*vision::token_bytes,'f');
+    auto decoded = parse_serve_request(R"({"ids":[1],"rgb_frames":")" + mixed + R"("})",16,def);
+    auto frames = vision::frames(decoded.rgb);
+    assert(frames.size()==2 && frames[0].cols==2 && frames[1].rows==3);
+    assert(frames[0].data[0]==0 && frames[1].data[0]==255);
     reject(R"({"ids":[1],"temp":nan})");
     reject(R"({"ids":[1],"top_p":inf})");
 
@@ -236,6 +255,16 @@ void test_coordinator_lifecycle_cache_and_cancel() {
     assert(coord.handle_line(p1, out, err));
     assert(engine.snapshots == 1 && coord.saved_position() == 128);
     assert(out.str().find("\"request_id\":\"r.1\",\"token\":100") != std::string::npos);
+
+    // Identical placeholder sequences with distinct pixels must bypass all KV hits.
+    for (char c : {'0', '1'}) {
+        std::string image = p1.substr(0, p1.size() - 1) + R"(,"rgb":"0)" + c +
+                            std::string(448 * 448 * 6 - 2, '0') + R"("})";
+        assert(coord.handle_line(image, out, err));
+        assert(engine.prefix_position() == 0 && !engine.image_active);
+        assert(engine.snapshots == 1 && engine.restores == 0);
+    }
+    assert(engine.image_turns == 2 && coord.saved_position() == 0);
 
     // 3. Switch to s2 -> saves/resets; switch back to s1 -> restores from L1 cache!
     out.str("");

@@ -16,6 +16,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from .model_dir import model_dir
+
 DEFAULT_BOS_TOKEN = "<|begin_of_text|>"
 DEFAULT_BOS_ID = 200000
 DEFAULT_EOS_ID = 200001
@@ -469,6 +471,9 @@ def _normalize_messages_for_template(
                 if not isinstance(part, dict):
                     raise ValidationError("only text content is supported")
                 ptype = part.get("type")
+                if role == "user" and ptype in ("input_image", "image_url"):
+                    kept_parts.append({"type": ptype})
+                    continue
                 if ptype == "refusal" and role == "assistant":
                     continue
                 if ptype not in ("text", "input_text", "output_text") or not isinstance(
@@ -650,7 +655,7 @@ class MetaAtemTemplate:
 
     def __init__(
         self,
-        template_path: Path = Path(".local/target/chat_template.jinja"),
+        template_path: Path = model_dir() / "target/chat_template.jinja",
         *,
         bos_token: str = DEFAULT_BOS_TOKEN,
     ) -> None:

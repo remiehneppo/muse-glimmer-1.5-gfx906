@@ -9,6 +9,11 @@ from pathlib import Path
 
 from tokenizers import Tokenizer
 
+if __package__:
+    from .model_dir import model_dir
+else:
+    from model_dir import model_dir
+
 
 def run_interactive(args, tok: Tokenizer, env: dict):
     cmd = [
@@ -127,10 +132,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prompt", nargs="?", help="Input prompt text")
     parser.add_argument(
-        "--model", type=Path, default=Path(".local/glimmer-target.mi50")
+        "--model", type=Path, default=model_dir() / "glimmer-target.mi50"
     )
     parser.add_argument(
-        "--tokenizer", type=Path, default=Path(".local/target/tokenizer.json")
+        "--tokenizer", type=Path, default=model_dir() / "target/tokenizer.json"
     )
     parser.add_argument(
         "--binary", type=Path, default=Path("build-native-hip/muse-run")

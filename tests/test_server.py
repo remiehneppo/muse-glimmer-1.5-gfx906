@@ -46,6 +46,7 @@ class FakeTokenizer:
         "<|message|>": 200003,
         "<|eom|>": 200004,
         "<|eot|>": 200008,
+        "<|patch|>": 200092,
     }
     INV_SPECIALS: ClassVar = {v: k for k, v in SPECIALS.items()}
 
@@ -124,6 +125,7 @@ FAKE_MUSE_RUN_SCRIPT = textwrap.dedent(
         "<|message|>": 200003,
         "<|eom|>": 200004,
         "<|eot|>": 200008,
+        "<|patch|>": 200092,
     }
     INV = {v: k for k, v in SPECIALS.items()}
 
@@ -364,6 +366,7 @@ class InMemoryBackend:
         request_id: str,
         session_id: str,
         workspace_id: str,
+        rgb: bytes = b"",
         is_disconnected: Any = None,
         tokenizer_ms: float = 0.0,
         endpoint: str = "internal",
@@ -383,6 +386,7 @@ class InMemoryBackend:
 
         req = {
             "ids": list(ids),
+            "rgb": rgb,
             "max_tokens": max_tokens,
             "temp": float(temp),
             "top_k": int(top_k),
@@ -564,6 +568,19 @@ def _parse_sse_lines(raw_text: str) -> list[tuple[str | None, str]]:
     SERVER_DEPS_AVAILABLE, "server deps (fastapi, httpx, jinja2) not installed"
 )
 class ServerUnitTests(unittest.TestCase):
+    def test_vision_a8_opt_in(self):
+        model = Path("vision.mi50")
+        self.assertNotIn("--vision-a8", server.EngineConfig(vision=model).build_command())
+        with self.assertRaisesRegex(ValueError, "adaptive-split-k"):
+            server.EngineConfig(vision=model, vision_a8=True)
+        with self.assertRaisesRegex(ValueError, "vision"):
+            server.EngineConfig(vision_a8=True, adaptive_split_k=True)
+        cmd = server.EngineConfig(
+            vision=model, vision_a8=True, adaptive_split_k=True
+        ).build_command()
+        self.assertIn("--vision-a8", cmd)
+        self.assertEqual(cmd[cmd.index("--vision") + 1], str(model))
+
     def test_p14_flags(self):
         default_cfg = server.EngineConfig()
         self.assertEqual(default_cfg.chunk, 512)
@@ -669,12 +686,7 @@ class ServerUnitTests(unittest.TestCase):
             },
         ]
         candidates = []
-        official = (
-            Path(__file__).resolve().parents[1]
-            / ".local"
-            / "target"
-            / "chat_template.jinja"
-        )
+        official = server.model_dir() / "target/chat_template.jinja"
         if official.is_file():
             candidates.append(server.MetaAtemTemplate(official))
         else:
@@ -694,7 +706,7 @@ class ServerUnitTests(unittest.TestCase):
 
     def test_meta_fixture_tokens(self):
         root = Path(__file__).resolve().parents[1]
-        target = root / ".local/target"
+        target = server.model_dir() / "target"
         if not (target / "tokenizer.json").is_file():
             self.skipTest("Meta artifacts unavailable")
         tpl = server.MetaAtemTemplate(target / "chat_template.jinja")
@@ -795,12 +807,7 @@ class ServerIntegrationTests(unittest.TestCase):
         self.addCleanup(self.tmpdir.cleanup)
         self.root = Path(self.tmpdir.name)
 
-        official = (
-            Path(__file__).resolve().parents[1]
-            / ".local"
-            / "target"
-            / "chat_template.jinja"
-        )
+        official = server.model_dir() / "target/chat_template.jinja"
         self.cfg = server.EngineConfig(
             kv_cache_ram_mib=16384,
             kv_cache_max_sessions=32,
@@ -824,6 +831,67 @@ class ServerIntegrationTests(unittest.TestCase):
 
     def _read_logged_requests(self) -> list[dict[str, Any]]:
         return list(self.backend.recorded_requests)
+
+    def test_vision_gateway(self) -> None:
+        import base64
+        import io
+
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8), "red").save(buf, "PNG")
+        url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+        self.cfg.vision = Path("glimmer-vision.mi50")
+        if not (server.model_dir() / "target/chat_template.jinja").is_file():
+            self.skipTest("requires Meta template")
+        with TestClient(self.app) as client:
+            for path, field, kind in [
+                ("chat/completions", "messages", "image_url"),
+                ("responses", "input", "input_image"),
+            ]:
+                part = {
+                    "type": kind,
+                    "image_url": {"url": url} if field == "messages" else url,
+                }
+                payload = {
+                    "model": server.DEFAULT_MODEL_NAME,
+                    field: [
+                        {
+                            "role": "user",
+                            "content": [part, {"type": "text", "text": "Color?"}],
+                        }
+                    ],
+                }
+                res = client.post("/v1/" + path, headers=self.headers_a, json=payload)
+                self.assertEqual(res.status_code, 200, res.text)
+                prompt = FakeTokenizer().decode(
+                    self.backend.recorded_requests[-1]["ids"]
+                )
+                req = self.backend.recorded_requests[-1]
+                self.assertEqual(req["rgb"], bytes([1,0,1,0]) + bytes([255, 0, 0]) * (28 * 28))
+                first = req["ids"].index(200080)
+                self.assertEqual(req["ids"][first:first+3], [200080,200092,200081])
+                self.assertNotIn("base64", prompt)
+                if field == "input":
+                    rid = res.json()["id"]
+                    stored = client.get(
+                        f"/v1/responses/{rid}/input_items", headers=self.headers_a
+                    )
+                    self.assertIn(url, stored.text)
+                    follow = client.post(
+                        "/v1/responses",
+                        headers=self.headers_a,
+                        json={"previous_response_id": rid, "input": "Repeat"},
+                    )
+                    self.assertEqual(follow.status_code, 200, follow.text)
+                    ids = self.backend.recorded_requests[-1]["ids"]
+                    self.assertEqual(ids.count(200092), 1)
+                for bad in ("http://localhost/image", "data:image/png;base64,YQ=="):
+                    part["image_url"] = bad
+                    res = client.post(
+                        "/v1/" + path, headers=self.headers_a, json=payload
+                    )
+                    self.assertEqual(res.status_code, 400)
 
     def test_auth_chat_completions_sse_and_metrics(self) -> None:
         with TestClient(self.app) as client:
@@ -1168,7 +1236,7 @@ class ServerIntegrationTests(unittest.TestCase):
             cancel_timeout_s=5.0,
         )
         df_backend = InMemoryBackend(df_cfg, tokenizer=FakeTokenizer())
-        official = Path(".local/target/chat_template.jinja")
+        official = server.model_dir() / "target/chat_template.jinja"
         if not official.is_file():
             official = self.root / "fake.jinja"
             official.write_text("{{ messages|tojson }}<|start|>assistant")
@@ -1315,7 +1383,7 @@ class ServerIntegrationTests(unittest.TestCase):
             self.assertNotIn("access-control-allow-origin", preflight.headers)
 
             # Explicit cors_origins allows the configured origin
-            tpl_path = Path(".local/target/chat_template.jinja")
+            tpl_path = server.model_dir() / "target/chat_template.jinja"
             if not tpl_path.is_file():
                 tpl_path = self.root / "fake.jinja"
                 tpl_path.write_text("{{ messages|tojson }}<|start|>assistant")

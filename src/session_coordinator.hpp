@@ -1,5 +1,6 @@
 #pragma once
 #include "plan.hpp"
+#include "vision_layout.hpp"
 #include "prefix.hpp"
 #include "session_cache.hpp"
 #include <algorithm>
@@ -243,6 +244,7 @@ inline std::string validate_serve_id(const std::string &raw) {
 }
 
 struct ServeRequest {
+    std::vector<uint8_t> rgb;
     std::string workspace_id = "default";
     std::string session_id = "default";
     std::string request_id;
@@ -274,6 +276,27 @@ inline ServeRequest parse_serve_request(const std::string &line, int default_max
     if (!req.clear_cache.empty())
         return req;
     req.ids = extract_json_int_array(line, "ids");
+    const bool framed = extract_json_number_str(line, "rgb_frames", val);
+    if (framed || extract_json_number_str(line, "rgb", val)) {
+        constexpr size_t frame = 448 * 448 * 3 * 2;
+        constexpr size_t max_hex = 2 * vision::max_images * (4 + vision::max_tokens * vision::token_bytes);
+        if (val.size() <= 2 || val.size() % 2 || val.size() > max_hex + 2 ||
+            (!framed && ((val.size()-2) % frame || val.size() > 4*frame+2)) ||
+            val.front() != '"' || val.back() != '"')
+            throw std::invalid_argument("invalid RGB size");
+        auto digit = [](char c) {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            throw std::invalid_argument("invalid RGB hex");
+        };
+        req.rgb.reserve((val.size() - 2) / 2);
+        for (size_t i = 1; i < val.size() - 1; i += 2) {
+            if (!framed && (i-1) % frame == 0)
+                req.rgb.insert(req.rgb.end(), {16, 0, 16, 0});
+            req.rgb.push_back(uint8_t(digit(val[i]) * 16 + digit(val[i+1])));
+        }
+        (void)vision::frames(req.rgb);
+    }
     req.max_tokens = default_max_tokens;
     if (extract_json_number_str(line, "max_tokens", val))
         req.max_tokens = parse_strict_int(val, "max_tokens");
@@ -361,6 +384,8 @@ concept ServeEnginePort =
         { ce.active_prefix() } -> std::same_as<const PrefixState &>;
         { ce.has_drafter() } -> std::convertible_to<bool>;
         { ce.drafter_aligned() } -> std::convertible_to<bool>;
+        e.prepare_vision(ids, std::vector<uint8_t>{});
+        e.clear_vision();
         e.sync_stream();
         e.reset_all();
         e.reset_drafter();
@@ -474,13 +499,16 @@ class SessionCoordinator {
 
             auto start = Clock::now();
             const auto &current = engine_.active_prefix();
-            bool compatible = req.workspace_id == active_ws_ &&
+            // Image placeholders are identical across images. Never restore or
+            // publish an image prefix under a text-only cache key.
+            const bool image = !req.rgb.empty();
+            bool compatible = !image && req.workspace_id == active_ws_ &&
                               req.session_id == active_session_ &&
                               extends(req.ids, current.ids()) &&
                               (req.ids.size() != current.ids().size() || current.has_logits());
             // A single local agent can revise the final prompt chunk in place.
             // Restored snapshots and speculative KV have different lifetimes.
-            if (!compatible && !req.reset && !cfg_.cache_enabled && !engine_.has_drafter() &&
+            if (!image && !compatible && !req.reset && !cfg_.cache_enabled && !engine_.has_drafter() &&
                 req.workspace_id == active_ws_ && req.session_id == active_session_) {
                 compatible = engine_.rewind_target_tail(req.ids);
             }
@@ -491,7 +519,7 @@ class SessionCoordinator {
                 save();
                 engine_.reset_all();
                 saved_ = 0;
-                if (cfg_.cache_enabled && !req.reset) {
+                if (!image && cfg_.cache_enabled && !req.reset) {
                     auto begin = Clock::now();
                     try {
                         auto hit = cache_.restore(req.workspace_id, key, req.ids, transfer_,
@@ -507,6 +535,8 @@ class SessionCoordinator {
                     restore_ms = elapsed(begin);
                 }
             }
+            if (image)
+                engine_.prepare_vision(req.ids, req.rgb);
             active_ws_ = req.workspace_id;
             active_session_ = req.session_id;
             if (req.seeded && (cfg_.cache_enabled || !req.request_id.empty()))
@@ -516,6 +546,7 @@ class SessionCoordinator {
             auto checkpoint_cb = [&](bool last) {
                 if (cancelled())
                     throw std::runtime_error("cancelled");
+                if (image) return;
                 const int n = engine_.prefix_position();
                 const int last_chunk = engine_.active_prefix().schedule().back();
                 if (should_save_checkpoint(n, last_chunk, int(req.ids.size()), cfg_.chunk, last,
@@ -533,14 +564,14 @@ class SessionCoordinator {
             const bool req_greedy = (req.sampler.temperature <= 0.0f || req.sampler.top_k == 1);
             const int needed_chunk = cfg_.serve_draft_adaptive ? 16 : cfg_.serve_draft_block;
             const bool use_dflash =
-                engine_.has_drafter() && req_greedy && cfg_.chunk >= needed_chunk &&
+                !image && engine_.has_drafter() && req_greedy && cfg_.chunk >= needed_chunk &&
                 (engine_.prefix_position() == 0 || engine_.drafter_aligned());
             RunStats st{};
             DFlashStats df_st{};
             std::vector<int> out_ids;
             const bool speculate =
                 use_dflash ||
-                (cfg_.prompt_lookup && !engine_.has_drafter() && req_greedy &&
+                (!image && cfg_.prompt_lookup && !engine_.has_drafter() && req_greedy &&
                  cfg_.chunk >= needed_chunk);
             if (speculate) {
                 SpeculationOptions spec_opts = cfg_.speculation;
@@ -554,6 +585,11 @@ class SessionCoordinator {
                     engine_.reset_drafter();
                 out_ids = engine_.generate_turn(req.ids, req.max_tokens, req.sampler, &st,
                                                   checkpoint_cb, emit_cb);
+            }
+            if (image) {
+                engine_.clear_vision();
+                engine_.reset_all();
+                saved_ = 0;
             }
             st.ttft_ms += setup_ms;
             const double suffix_ms = std::max(0., st.ttft_ms - save_ms - restore_ms);
@@ -603,6 +639,7 @@ class SessionCoordinator {
             return true;
         } catch (const std::exception &e) {
             if (touched_engine) {
+                engine_.clear_vision();
                 engine_.reset_all();
                 saved_ = 0;
             }

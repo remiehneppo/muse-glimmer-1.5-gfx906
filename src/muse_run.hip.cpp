@@ -145,7 +145,8 @@ void print_dflash_stats_json(std::ostream &os, const DFlashStats &st, std::optio
 int main(int argc, char **argv) {
     try {
         std::string model_path;
-        std::string assistant_path;
+        std::string assistant_path, vision_path;
+        bool vision_a8 = false;
         std::string adapter_name;
         std::string adapters_dir = ".local/adapters";
         std::string mode_str = "grouped";
@@ -246,6 +247,10 @@ int main(int argc, char **argv) {
                 cost_policy = true;
             } else if (arg == "--assistant")
                 assistant_path = need("--assistant");
+            else if (arg == "--vision-a8")
+                vision_a8 = true;
+            else if (arg == "--vision")
+                vision_path = need("--vision");
             else if (arg == "--adapter")
                 adapter_name = need("--adapter");
             else if (arg == "--adapters-dir")
@@ -395,6 +400,8 @@ int main(int argc, char **argv) {
             return 0;
         }
 
+        if (vision_a8 && (!adaptive_split_k || vision_path.empty() || !serve))
+            throw std::invalid_argument("--vision-a8 requires --serve --vision and --adaptive-split-k");
         if (agent_checkpoints) {
             if (!serve || capacity < 512)
                 throw std::invalid_argument("--agent-checkpoints requires --serve and capacity >= 512");
@@ -1205,6 +1212,7 @@ int main(int argc, char **argv) {
         }
 
         if (serve) {
+            if (!vision_path.empty()) engine.load_vision(vision_path, vision_a8);
             const bool cache_enabled = (ram_mib > 0 || vram_mib > 0);
             const size_t pinned_l2_cap =
                 std::min(size_t(ram_mib) << 20, size_t(2ULL << 30));
@@ -1221,6 +1229,10 @@ int main(int argc, char **argv) {
             }
             struct MuseServeEngineAdapter {
                 MuseEngine &eng;
+                void prepare_vision(std::span<const int> ids, const std::vector<uint8_t> &rgb) {
+                    eng.prepare_vision(ids, rgb);
+                }
+                void clear_vision() { eng.clear_vision(); }
                 DFlashDrafter *draft;
                 PrefixKey prefix_key() const { return eng.prefix_key(); }
                 int prefix_position() const { return eng.prefix_position(); }

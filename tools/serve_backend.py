@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from .atem import BackendError, ValidationError, validate_safe_id
+from .model_dir import model_dir
 
 logger = logging.getLogger("muse.server")
 
@@ -30,7 +31,7 @@ DEFAULT_KV_CACHE_MAX_SESSIONS = 32
 @dataclasses.dataclass
 class EngineConfig:
     binary: Path = Path("build-native-hip/muse-run")
-    model: Path = Path(".local/glimmer-target.mi50")
+    model: Path = model_dir() / "glimmer-target.mi50"
     mode: str = "grouped"
     kv_mode: str = "q4"
     capacity: int = 8192
@@ -59,8 +60,15 @@ class EngineConfig:
     agent_checkpoints: bool = False
     cancel_timeout_s: float = 10.0
     kv_cache_tail_checkpoint: bool = False
+    vision: Path | None = None
+    vision_a8: bool = False
+    vision_max_tokens: int = 1024
 
     def __post_init__(self) -> None:
+        if not 1 <= self.vision_max_tokens <= 4096:
+            raise ValueError("--vision-max-tokens must be in 1..4096")
+        if self.vision_a8 and (self.vision is None or not self.adaptive_split_k):
+            raise ValueError("--vision-a8 requires --vision and --adaptive-split-k")
         if self.agent_checkpoints:
             self.chunk = self.kv_cache_checkpoint_tokens = 512
             if not self.kv_cache_vram_mib and not self.kv_cache_ram_mib:
@@ -124,6 +132,10 @@ class EngineConfig:
             cmd.extend(["--draft-policy", self.draft_policy])
         if self.assistant is not None or self.prompt_lookup:
             cmd.extend(["--draft-block", str(self.draft_block)])
+        if self.vision is not None:
+            cmd.extend(["--vision", str(self.vision)])
+        if self.vision_a8:
+            cmd.append("--vision-a8")
         return cmd
 
 
@@ -598,6 +610,7 @@ class GenerationBackend(Protocol):
         self,
         *,
         ids: list[int],
+        rgb: bytes = b"",
         max_tokens: int,
         temp: float,
         top_k: int,
@@ -826,6 +839,7 @@ class MuseServeBackend:
         self,
         *,
         ids: list[int],
+        rgb: bytes = b"",
         max_tokens: int,
         temp: float,
         top_k: int,
@@ -867,6 +881,8 @@ class MuseServeBackend:
             "stream": True,
         }
 
+        if rgb:
+            payload["rgb_frames"] = rgb.hex()
         loop = asyncio.get_running_loop()
         out_q: asyncio.Queue[tuple[str, Any] | None] = asyncio.Queue()
         client_cancelled = threading.Event()

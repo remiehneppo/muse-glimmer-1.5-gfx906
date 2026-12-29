@@ -6,17 +6,18 @@ import unittest
 from pathlib import Path
 
 from tools.convert_assistant import validate_config
+from tools.model_dir import model_dir
 
 
 class AssistantValidationTest(unittest.TestCase):
-    ASSISTANT_DIR = Path(".local/assistant")
-    TARGET_CFG_PATH = Path(".local/target/config.json")
+    ASSISTANT_DIR = model_dir() / "assistant"
+    TARGET_CFG_PATH = model_dir() / "target/config.json"
 
     def setUp(self):
         if not (self.ASSISTANT_DIR / "config.json").exists():
-            self.skipTest("assistant checkpoint not downloaded in .local/assistant")
+            self.skipTest(f"missing assistant in {self.ASSISTANT_DIR}")
         if not self.TARGET_CFG_PATH.exists():
-            self.skipTest("target config not downloaded in .local/target/config.json")
+            self.skipTest(f"missing {self.TARGET_CFG_PATH}")
         self.target_cfg = json.loads(self.TARGET_CFG_PATH.read_text(encoding="utf-8"))
 
     def test_accepts_matching_target_config(self):

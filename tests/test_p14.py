@@ -3,6 +3,9 @@ from importlib.util import find_spec
 from pathlib import Path
 
 from tools.bench_p14 import TASKS, benchmark_cases, prompts
+from tools.model_dir import model_dir
+
+TOKENIZER = model_dir() / "target/tokenizer.json"
 
 
 class P14Tests(unittest.TestCase):
@@ -23,11 +26,11 @@ class P14Tests(unittest.TestCase):
             benchmark_cases(self.Tokenizer(), 8192, ["complete"])
 
     @unittest.skipUnless(find_spec("tokenizers"), "requires tokenizers")
-    @unittest.skipUnless(Path(".local/target/tokenizer.json").is_file(), "requires Meta tokenizer")
+    @unittest.skipUnless(TOKENIZER.is_file(), "requires Meta tokenizer")
     def test_pinned_workloads(self):
         from tokenizers import Tokenizer
 
-        tokenizer = Tokenizer.from_file(".local/target/tokenizer.json")
+        tokenizer = Tokenizer.from_file(str(TOKENIZER))
         for size in (8192, 32768, 65536, 131072):
             with self.subTest(size=size):
                 cases = benchmark_cases(tokenizer, size, TASKS)
