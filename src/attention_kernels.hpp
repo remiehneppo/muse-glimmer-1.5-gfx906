@@ -37,6 +37,7 @@ __global__ void init_rope_freq(double *rope_freq) {
 //   k_cache, v_cache: [slots, 2, 128] FP16 written at slot = local ? (pos % slots) : pos
 // Grid: (34 + 2, M) -> blockIdx.x in [0..31]: Q head, [32..33]: K head, [34..35]: V head.
 // Block: 64 threads (1 Wave64; each thread owns pair (j, j+64) for half-split RoPE!).
+template <bool HasFreqTable = true>
 __device__ __forceinline__ void qkv_norm_rope_kv_write_impl(
     const float *qkvg, float *q_out, __half *k_cache, __half *v_cache, int pos, int tok,
     int slots, bool local, const double *rope_freq) {
@@ -72,7 +73,12 @@ __device__ __forceinline__ void qkv_norm_rope_kv_write_impl(
     b *= inv_rms;
 
     if (local) {
-        double freq = rope_freq ? rope_freq[j] : pow(double(kRopeTheta), -double(j) / 64.0);
+        double freq;
+        if constexpr (HasFreqTable) {
+            freq = rope_freq[j];
+        } else {
+            freq = rope_freq ? rope_freq[j] : pow(double(kRopeTheta), -double(j) / 64.0);
+        }
         double angle = double(pos) * freq;
         double sd, cd;
         sincos(angle, &sd, &cd);
@@ -96,12 +102,12 @@ __device__ __forceinline__ void qkv_norm_rope_kv_write_impl(
 
 __global__ void qkv_norm_rope_kv_write(const float *qkvg, float *q_out, __half *k_cache,
                                        __half *v_cache, int pos_base, int m, int slots,
-                                       bool local, const double *rope_freq = nullptr) {
+                                       bool local, const double *rope_freq) {
     int tok = blockIdx.y;
     if (tok >= m || threadIdx.x >= 64)
         return;
-    qkv_norm_rope_kv_write_impl(qkvg, q_out, k_cache, v_cache, pos_base + tok, tok, slots, local,
-                                rope_freq);
+    qkv_norm_rope_kv_write_impl<true>(qkvg, q_out, k_cache, v_cache, pos_base + tok, tok, slots,
+                                      local, rope_freq);
 }
 
 // Device-position M=1 decode variant for HIP Graph capture across steps.
@@ -110,7 +116,8 @@ __global__ void qkv_norm_rope_kv_write_devpos(const float *qkvg, float *q_out, _
                                               const double *rope_freq, int slots, bool local) {
     if (blockIdx.y != 0 || threadIdx.x >= 64)
         return;
-    qkv_norm_rope_kv_write_impl(qkvg, q_out, k_cache, v_cache, *d_pos, 0, slots, local, rope_freq);
+    qkv_norm_rope_kv_write_impl<true>(qkvg, q_out, k_cache, v_cache, *d_pos, 0, slots, local,
+                                      rope_freq);
 }
 
 // Single-pass or split-K GQA attention for SWA ring (local) or global FP16 KV cache.

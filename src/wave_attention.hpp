@@ -114,14 +114,14 @@ template <bool Packed> struct WaveQ4 {
 // XOR 4 uses DS swizzle, XOR 2 and 1 permute lanes inside each quad.
 __device__ inline float sum_eight_score(float x) {
     x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 31 | (4 << 10)));
-    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4e, 15, 15, 0));
-    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0xb1, 15, 15, 0));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4e, 15, 15, true));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0xb1, 15, 15, true));
     return x;
 }
 
 __device__ inline float sum_half_score(float x) {
     // XOR 8 is a half-row rotation in each 16-lane subgroup.
-    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x128, 15, 15, 0));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x128, 15, 15, true));
     return sum_eight_score(x);
 }
 

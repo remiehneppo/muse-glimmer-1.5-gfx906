@@ -124,7 +124,7 @@ __device__ __forceinline__ F16x2 deq_fast_f16_pair(uint32_t w, unsigned shift, F
                                                    F16x2 off_sc2) {
     uint32_t pair = ((w >> shift) & 0x000F000Fu) | 0x64006400u;
     F16x2 q = __builtin_bit_cast(F16x2, pair) + F16x2{_Float16(-1024.0f), _Float16(-1024.0f)};
-    return q * sc2 + off_sc2;
+    return __builtin_elementwise_fma(q, sc2, off_sc2);
 }
 
 __device__ __forceinline__ uint16_t f32_to_bf16_rtne(float v) {
@@ -281,10 +281,10 @@ __global__ void w4a16_gemm_small_m(const uint32_t *codes, const Params *params,
                 unsigned tok_local = unsigned(tm_base + tm);
                 if (tok_local < m_count) {
                     float val = acc[r][tm];
-                    val += __shfl_down(val, 8, 16);
-                    val += __shfl_down(val, 4, 16);
-                    val += __shfl_down(val, 2, 16);
-                    val += __shfl_down(val, 1, 16);
+                    val += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(val), 0x108, 15, 15, true));
+                    val += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(val), 0x104, 15, 15, true));
+                    val += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(val), 0x102, 15, 15, true));
+                    val += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(val), 0x101, 15, 15, true));
                     if (l16 == 0) {
                         size_t out_idx = size_t(m_base + tok_local) * stride_out + row;
                         if constexpr (OutBf16) {

@@ -123,10 +123,10 @@ __launch_bounds__(kNormThreads) __global__ void batched_post_norm_res_pre_norm_a
     int t = threadIdx.x, tok = blockIdx.x;
     if (tok >= m)
         return;
-    in += tok * k;
-    residual += tok * k;
-    codes += tok * k;
-    sums += tok * groups;
+    in += size_t(tok) * k;
+    residual += size_t(tok) * k;
+    codes += size_t(tok) * k;
+    sums += size_t(tok) * groups;
     // Use 1024 threads for all elementwise work. Keep the original 256
     // chains of 26 squares, then the same 128, 64, ..., 1 reduction tree.
     __shared__ float s[k];

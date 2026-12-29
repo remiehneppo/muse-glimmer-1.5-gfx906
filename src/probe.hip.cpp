@@ -43,7 +43,7 @@ __global__ void scan(const uint4 *data, unsigned *sums) {
     scratch[l] = s;
     for (int step = 128; step; step /= 2) {
         __syncthreads();
-        if (l < step)
+        if (l < unsigned(step))
             scratch[l] += scratch[l + step];
     }
     if (!l)

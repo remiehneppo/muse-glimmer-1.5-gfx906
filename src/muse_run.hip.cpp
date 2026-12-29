@@ -496,10 +496,12 @@ int main(int argc, char **argv) {
         }
         if (probe_generation) {
             std::unique_ptr<DFlashDrafter> drafter;
-            if (!assistant_path.empty())
+            if (!assistant_path.empty()) {
                 drafter = std::make_unique<DFlashDrafter>(
                     assistant_path, engine.embed_codes(), engine.embed_meta(), engine.lm_head_codes(),
                     engine.lm_head_meta(), engine.stream_handle(), verify_sha);
+                drafter->set_graph_enabled(!no_graph);
+            }
             int suffix = int(ids.size());
             ids.insert(ids.begin(), probe_pos - suffix, 0);
             engine.seed_generation_probe(ids, suffix, max_tokens, drafter.get());
@@ -997,6 +999,7 @@ int main(int argc, char **argv) {
                 DFlashDrafter drafter(assistant_path, engine.embed_codes(), engine.embed_meta(),
                                       engine.lm_head_codes(), engine.lm_head_meta(),
                                       engine.stream_handle(), false);
+                drafter.set_graph_enabled(!no_graph);
                 auto df_out =
                     engine.generate_tokens_dflash(drafter, ids, steps, 16, SamplerConfig{});
                 dflash_unaffected = (df_out == base_out);
@@ -1301,6 +1304,7 @@ int main(int argc, char **argv) {
             DFlashDrafter drafter(assistant_path, engine.embed_codes(), engine.embed_meta(),
                                   engine.lm_head_codes(), engine.lm_head_meta(),
                                   engine.stream_handle(), verify_sha);
+            drafter.set_graph_enabled(!no_graph);
 
             if (!dump_dflash_dir.empty()) {
                 auto tr = engine.dump_dflash_trace(drafter, ids, draft_block, dump_dflash_dir);

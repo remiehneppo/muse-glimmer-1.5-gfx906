@@ -70,10 +70,10 @@ __global__ void gemm_ref(const uint32_t *codes, const Params *params, const uint
     float total = 0;
     for (unsigned g = 0; g < groups; ++g) {
         bool valid_row = row < n;
-        unsigned j = valid_row ? (row * groups + g) : 0;
+        size_t j = valid_row ? (size_t(row) * groups + g) : 0;
         float s = valid_row ? float(params[j].scale) : 0.0f;
         float o = valid_row ? float(params[j].offset) : 0.0f;
-        uint32_t w = valid_row ? codes[j * 32 + lane] : 0u;
+        uint32_t w = valid_row ? codes[j * 32u + lane] : 0u;
         unsigned base = g * 64 + lane * 2;
         int dot = valid_row ? lane_dot(w, a_tok[base], a_tok[base + 1]) : 0;
         for (int d = 16; d; d /= 2)
@@ -121,10 +121,10 @@ __global__ void small_m_gemm(const uint32_t *codes, const Params *params, const 
             __syncthreads();
         }
 
-        unsigned j = valid_row ? weight_group<Rows>(row, groups, g) : 0;
+        size_t j = valid_row ? weight_group<Rows>(row, groups, g) : 0;
         float s = valid_row ? float(params[j].scale) : 0.0f;
         float o = valid_row ? float(params[j].offset) : 0.0f;
-        uint32_t w = valid_row ? codes[j * 32 + lane] : 0u;
+        uint32_t w = valid_row ? codes[j * 32u + lane] : 0u;
         unsigned base = g * 64 + lane * 2;
 
 #pragma unroll
@@ -564,6 +564,7 @@ void gemm_splitg_smallm(const uint32_t *__restrict__ codes, const Params *__rest
                         float *__restrict__ out, unsigned stride_out,
                         StoreOp store = StoreOp{}) {
     static_assert(SplitG == 2 || SplitG == 4);
+    static_assert(!OneBarrier || std::is_same_v<StoreOp, SplitGLinearStore>);
     constexpr unsigned ThreadsM = TileM / RegM;
     constexpr unsigned ThreadsN = TileN / RegN;
     constexpr unsigned WaveThreads = ThreadsM * ThreadsN;
@@ -652,8 +653,7 @@ void gemm_splitg_smallm(const uint32_t *__restrict__ codes, const Params *__rest
             w_lds[sub_id][c][7][r] = (wv[i].w >> 4) & 0x0f0f0f0fu;
         }
         // Prevent Wave64 compiler reordering of wrapped LDS writes past load_dot reads.
-        if constexpr (TileM == 4)
-            asm volatile("" ::: "memory");
+        asm volatile("" ::: "memory");
     };
 
     auto load_dot = [&](unsigned c, int32_t dot[RegM][RegN]) {

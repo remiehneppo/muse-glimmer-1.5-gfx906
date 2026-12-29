@@ -125,6 +125,15 @@ __global__ void dflash_rmsnorm_bf16_kernel(const uint16_t *x_bf16, const uint16_
     }
 }
 
+// Precompute exact FP64 RoPE inverse frequencies for DFlash-2 (head_dim = 128).
+// Grid: (1,), Block: 64.
+__launch_bounds__(64)
+__global__ void dflash_init_rope_freq(double *freq, double theta) {
+    unsigned lane = threadIdx.x;
+    if (lane < 64u)
+        freq[lane] = 1.0 / pow(theta, double(lane * 2u) / 128.0);
+}
+
 // Per-head uncentered RMSNorm (`head_dim = 128`) + half-split RoPE (`theta = 500000.0`).
 // If `write_ring` is true, writes `[pos_ring, head, 128]` into `out_bf16` with stride `num_heads * 128`,
 // otherwise writes `[tok, head, 128]`. Grid: (num_heads, m), Block: 64.
@@ -134,7 +143,9 @@ __global__ void dflash_head_norm_rope_bf16_kernel(const uint16_t *src_bf16,
                                                   const uint16_t *weight_bf16, unsigned num_heads,
                                                   int pos_base, int window, float eps, double theta,
                                                   uint16_t *out_bf16, unsigned src_stride = 0,
-                                                  const int32_t *d_pos_base = nullptr) {
+                                                  const int32_t *d_pos_base = nullptr,
+                                                  const double *rope_freq = nullptr) {
+    (void)theta;
     unsigned head = blockIdx.x;
     unsigned tok = blockIdx.y;
     unsigned lane = threadIdx.x;  // 0..63 -> pairs (lane, lane + 64) for head_dim = 128
@@ -156,10 +167,12 @@ __global__ void dflash_head_norm_rope_bf16_kernel(const uint16_t *src_bf16,
 
     int base_p = d_pos_base ? d_pos_base[0] : pos_base;
     int abs_pos = base_p + int(tok);
-    double inv_freq = 1.0 / pow(theta, double(lane * 2u) / 128.0);
+    double inv_freq = rope_freq ? rope_freq[lane] : 1.0;
     double ang = double(abs_pos) * inv_freq;
-    float c = round_bf16_dev(float(cos(ang)));
-    float s = round_bf16_dev(float(sin(ang)));
+    double sd, cd;
+    sincos(ang, &sd, &cd);
+    float c = round_bf16_dev(float(cd));
+    float s = round_bf16_dev(float(sd));
 
     float r0 = n0 * c - n1 * s;
     float r1 = n1 * c + n0 * s;
@@ -281,10 +294,10 @@ __global__ void dflash_attn_bf16_kernel(const uint16_t *q_bf16, const uint16_t *
 
 __device__ __forceinline__ float dflash_dpp_sum64(float x) {
     // XOR 8 (half-row rot), XOR 4 (ds_swizzle), XOR 2 (0x4e), XOR 1 (0xb1), then shfl 16 & 32.
-    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x128, 15, 15, 0));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x128, 15, 15, true));
     x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 31 | (4 << 10)));
-    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4e, 15, 15, 0));
-    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0xb1, 15, 15, 0));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4e, 15, 15, true));
+    x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0xb1, 15, 15, true));
     x += __shfl_xor(x, 16, 64);
     x += __shfl_xor(x, 32, 64);
     return x;
@@ -517,7 +530,8 @@ __global__ void dflash_topk_stage1_kernel(const float *logits, unsigned vocab, f
     int32_t local_id[MaxPerThr];
     int n_loc = 0;
     for (unsigned idx = c_beg + tid; idx < c_end; idx += 256u) {
-        local_v[n_loc] = row[idx];
+        float v = row[idx];
+        local_v[n_loc] = isfinite(v) ? v : -FLT_MAX;
         local_id[n_loc] = int32_t(idx);
         ++n_loc;
     }
@@ -560,8 +574,10 @@ __global__ void dflash_topk_stage1_kernel(const float *logits, unsigned vocab, f
         }
         __syncthreads();
         int32_t winner_id = sw_id[0];
-        if (bpos >= 0 && local_id[bpos] == winner_id)
+        if (bpos >= 0 && local_id[bpos] == winner_id) {
             local_v[bpos] = -FLT_MAX;
+            local_id[bpos] = 0x7fffffff;
+        }
     }
 }
 
@@ -584,7 +600,8 @@ __global__ void dflash_topk_stage2_merge_kernel(const float *tmp_vals, const int
     int32_t li[MaxCand];
     int n_loc = 0;
     for (unsigned i = tid; i < total; i += 256u) {
-        lv[n_loc] = tmp_vals[base + i];
+        float v = tmp_vals[base + i];
+        lv[n_loc] = isfinite(v) ? v : -FLT_MAX;
         li[n_loc] = tmp_ids[base + i];
         ++n_loc;
     }
@@ -627,8 +644,10 @@ __global__ void dflash_topk_stage2_merge_kernel(const float *tmp_vals, const int
         }
         __syncthreads();
         int32_t win = sw_id[0];
-        if (bpos >= 0 && li[bpos] == win)
+        if (bpos >= 0 && li[bpos] == win) {
             lv[bpos] = -FLT_MAX;
+            li[bpos] = 0x7fffffff;
+        }
     }
 }
 
@@ -651,8 +670,10 @@ __global__ void dflash_selector_walk_kernel(const int32_t *cand_ids, const float
     __shared__ float s_wave[TopK][4];
     __shared__ int32_t prev_token;
 
-    if (tid == 0u)
-        prev_token = d_anchor_ptr ? d_anchor_ptr[0] : anchor_token;
+    if (tid == 0u) {
+        int32_t p = d_anchor_ptr ? d_anchor_ptr[0] : anchor_token;
+        prev_token = (p >= 0 && p < vocab) ? p : 0;
+    }
     __syncthreads();
 
     for (unsigned s = 0; s < slots; ++s) {
@@ -662,6 +683,8 @@ __global__ void dflash_selector_walk_kernel(const int32_t *cand_ids, const float
 #pragma unroll
         for (int k = 0; k < TopK; ++k) {
             int32_t cid = cand_ids[sbase + k];
+            if (cid < 0 || cid >= vocab)
+                cid = 0;
             float p = pv * bf16_to_f32_dev(succ_codebook_bf16[size_t(cid) * rank + tid]);
 #pragma unroll
             for (int d = 32; d > 0; d >>= 1)
@@ -689,7 +712,8 @@ __global__ void dflash_selector_walk_kernel(const int32_t *cand_ids, const float
                 }
             }
             if (lane == 0u) {
-                int32_t chosen = cand_ids[sbase + idx];
+                int32_t raw_chosen = (idx >= 0 && idx < TopK) ? cand_ids[sbase + idx] : 0;
+                int32_t chosen = (raw_chosen >= 0 && raw_chosen < vocab) ? raw_chosen : 0;
                 prev_token = chosen;
                 out_draft_ids[s] = chosen;
             }

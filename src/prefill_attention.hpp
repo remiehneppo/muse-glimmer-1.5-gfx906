@@ -41,6 +41,8 @@ __global__ __launch_bounds__(kOrderedThreads<KV>) void ordered_attention(
     int kv = head / kHeadsPerKV, d = threadIdx.x, lane = d % lanes;
     int idx = tok * kNumQHeads + head;
     auto span = key_span((device_pos ? *device_pos : pos) + tok, local, seg, splits);
+    if (span.length > limit)
+        return;
     int start = local ? span.first % slots : span.first;
     auto row = [&](int t) {
         int key = start + t;
@@ -146,10 +148,10 @@ __global__ __launch_bounds__(kOrderedThreads<KV>) void ordered_attention(
     if (splits == 1) {
         float a = acc * (sum > 0 ? 1.0f / sum : 0);
         if (gate)
-            a *= 1.0f / (1.0f + expf(-gate[tok * kQkvgCols + 4608 + head * kHeadDim + d]));
-        out[idx * kHeadDim + d] = a;
+            a *= 1.0f / (1.0f + expf(-gate[size_t(tok) * kQkvgCols + 4608 + head * kHeadDim + d]));
+        out[size_t(idx) * kHeadDim + d] = a;
     } else {
-        int o = idx * splits + seg;
+        size_t o = size_t(idx) * splits + seg;
         if (!d) {
             pm[o] = peak;
             pl[o] = sum;
@@ -278,11 +280,12 @@ __global__ __launch_bounds__(kHeadsPerKV * Lanes * TileQ) void prefill_attention
             int d = lane + i * Lanes;
             float a = acc[i] * inv;
             if (gate)
-                a *= 1.0f / (1.0f + expf(-gate[tok * kQkvgCols + 4608 + head * kHeadDim + d]));
-            out[idx * kHeadDim + d] = a;
+                a *= 1.0f /
+                     (1.0f + expf(-gate[size_t(tok) * kQkvgCols + 4608 + head * kHeadDim + d]));
+            out[size_t(idx) * kHeadDim + d] = a;
         }
     } else {
-        int o = idx * splits + seg;
+        size_t o = size_t(idx) * splits + seg;
         if (!lane) {
             pm[o] = peak;
             pl[o] = sum;
@@ -324,10 +327,22 @@ __device__ __forceinline__ float2 q4_scale_bias(const KvQ4Group &g) {
 // [seg * seg_keys, (seg + 1) * seg_keys) and every row masks it to its own length, so each row
 // runs the same pair-ordered FP32 chain whatever TileQ and block offset it lands in.
 // M=1 decode (TileQ=1) and M=16 verify (TileQ=4) are therefore bit-identical per row.
+// HIP __launch_bounds__'s 2nd argument maps directly to amdgpu_waves_per_eu (4 SIMDs/CU on gfx906).
+constexpr int fa2_min_waves_per_eu(int block_threads, int tile_k, bool qk_int8) {
+    const int k_bytes = qk_int8 ? (tile_k * 192) : (tile_k * 256);
+    const int v_bytes = (tile_k / 2) * 512;
+    const int lds_bytes = (k_bytes + v_bytes + 255) & ~255;
+    const int max_blocks = (lds_bytes > 0) ? (65536 / lds_bytes) : 16;
+    const int max_waves_cu = max_blocks * (block_threads / 64);
+    const int target_waves_cu = (max_waves_cu > 16) ? 16 : max_waves_cu;
+    const int w_eu = target_waves_cu / 4;
+    return (w_eu < 1) ? 1 : w_eu;
+}
+
 template <typename KV, int TileK = 32, int BlockThreads = 512,
           int PairUnroll = (std::is_same_v<KV, KvQ4Group> && TileK == 64 ? 8 : 1),
           bool Fixed = false, bool QkInt8 = false, bool Sparse = false, int Swizzle = 0>
-__global__ __launch_bounds__(BlockThreads, 1024 / BlockThreads) void prefill_attention_fa2_s(
+__global__ __launch_bounds__(BlockThreads, fa2_min_waves_per_eu(BlockThreads, TileK, QkInt8)) void prefill_attention_fa2_s(
     const float *__restrict__ q, const KV *__restrict__ k_cache, const KV *__restrict__ v_cache,
     const float *__restrict__ gate, float *__restrict__ out, float *__restrict__ pm,
     float *__restrict__ pl, float *__restrict__ po, int pos_arg, int slots, bool local,
@@ -585,6 +600,8 @@ __global__ __launch_bounds__(BlockThreads, 1024 / BlockThreads) void prefill_att
             cur_key0 = device_pos[(kv_head * kSparseMaxGroups + blockIdx.y) * kSparseListStride + 1 +
                                   sel_first + off / 64] * 64;
             count = max(0, min(TileK, pos + last + 1 - cur_key0));
+            if (count == 0)
+                break;
         }
         // Expose the constant count on interior tiles so the compiler can
         // eliminate the tail predicates and the second V bounds check.
@@ -666,11 +683,12 @@ __global__ __launch_bounds__(BlockThreads, 1024 / BlockThreads) void prefill_att
             int d = lane + i * Lanes;
             float a = acc[i] * inv;
             if (gate)
-                a *= 1.0f / (1.0f + expf(-gate[tok * kQkvgCols + 4608 + head * kHeadDim + d]));
-            out[idx * kHeadDim + d] = a;
+                a *= 1.0f /
+                     (1.0f + expf(-gate[size_t(tok) * kQkvgCols + 4608 + head * kHeadDim + d]));
+            out[size_t(idx) * kHeadDim + d] = a;
         }
     } else {
-        int o = idx * splits + seg;
+        size_t o = size_t(idx) * splits + seg;
         if (!lane) {
             pm[o] = (peak == -INFINITY) ? -INFINITY : peak * ln2;
             pl[o] = sum;

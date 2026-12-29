@@ -149,7 +149,7 @@ __global__ __launch_bounds__(256) void repack_w4_tiles(const uint4 *__restrict__
 inline hipError_t repack_w4_projection(hipStream_t stream, void *codes, void *params, unsigned n,
                                        unsigned k, void *scratch,
                                        size_t scratch_bytes = kRepackBytes) {
-    if ((n % kProjectionRows) != 0u || (k % 256u) != 0u)
+    if (n == 0u || k == 0u || (n % kProjectionRows) != 0u || (k % 256u) != 0u)
         return hipErrorInvalidValue;
     const unsigned groups = k / 256u;
     const unsigned total_tiles = n / kProjectionRows;

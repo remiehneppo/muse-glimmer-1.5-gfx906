@@ -310,9 +310,13 @@ void verify_and_bench(const char *label, bool local, int capacity, int chunk, in
     d_po.allocate(size_t(m) * kNumQHeads * splits * kHeadDim * sizeof(float));
 
     // Step 1: QK norm + RoPE + KV write on GPU.
+    Buffer d_rope_freq;
+    d_rope_freq.allocate(64 * sizeof(double));
+    hipLaunchKernelGGL(init_rope_freq, dim3(1), dim3(64), 0, stream.handle,
+                       d_rope_freq.as<double>());
     hipLaunchKernelGGL(qkv_norm_rope_kv_write, dim3(36, m), dim3(64), 0, stream.handle,
                        d_qkvg.as<float>(), d_q.as<float>(), d_k.as<__half>(), d_v.as<__half>(),
-                       pos_base, m, slots, local);
+                       pos_base, m, slots, local, d_rope_freq.as<double>());
     HIP(hipStreamSynchronize(stream.handle));
 
     // Verify Q and written K/V against CPU oracle.

@@ -88,10 +88,24 @@ inline void kv_q4_quantize_group(const float x[kKvQ4GroupSize], KvQ4Group &out) 
         lo = std::min(lo, x[i]);
         hi = std::max(hi, x[i]);
     }
+    if (!std::isfinite(lo) || !std::isfinite(hi)) {
+        lo = 0.0f;
+        hi = 0.0f;
+    }
     float diff = hi - lo;
     float span = (diff > 0.0f) ? diff : std::fabs(hi);
-    uint16_t s_bits = host_f32_to_f16_rtne(std::max(span / 15.0f, kKvQ4MinScale));
+    float raw_s = std::min(std::max(span / 15.0f, kKvQ4MinScale), 65504.0f);
+    uint16_t s_bits = host_f32_to_f16_rtne(raw_s);
     float s = host_f16_to_f32(s_bits);
+    float min_s_for_offset = std::fabs(lo) / 65000.0f;
+    if (std::isfinite(min_s_for_offset) && min_s_for_offset > s) {
+        s_bits = host_f32_to_f16_rtne(std::min(min_s_for_offset, 65504.0f));
+        s = host_f16_to_f32(s_bits);
+    }
+    if (std::fabs(lo / s) > 65504.0f && s_bits < 0x7BFFu) {
+        s_bits = uint16_t(s_bits + 1u);
+        s = host_f16_to_f32(s_bits);
+    }
     uint16_t o_bits = host_f32_to_f16_rtne(lo / s);
     float o = host_f16_to_f32(o_bits);
 
@@ -100,11 +114,7 @@ inline void kv_q4_quantize_group(const float x[kKvQ4GroupSize], KvQ4Group &out) 
     out.offset_bits = o_bits;
     for (int i = 0; i < kKvQ4GroupSize; ++i) {
         float qf = std::nearbyint(x[i] / s - o); // FE_TONEAREST default RTNE
-        int q = int(qf);
-        if (q < 0)
-            q = 0;
-        else if (q > 15)
-            q = 15;
+        int q = std::isfinite(qf) ? int(std::min(std::max(qf, 0.0f), 15.0f)) : 0;
         out.codes[i >> 3] |= uint32_t(q) << ((i & 7) * 4);
     }
 }
@@ -133,29 +143,50 @@ __device__ __forceinline__ void quantize_store_q4_halfwave(float val, KvQ4Group 
     int lane32 = int(threadIdx.x) & 31;
     float lo = val;
     float hi = val;
-#pragma unroll
-    for (int d = 16; d > 0; d >>= 1) {
-        lo = fminf(lo, __shfl_xor(lo, d, 32));
-        hi = fmaxf(hi, __shfl_xor(hi, d, 32));
+    lo = fminf(lo, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(lo), 0xB1, 0xf, 0xf, true)));
+    hi = fmaxf(hi, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(hi), 0xB1, 0xf, 0xf, true)));
+    lo = fminf(lo, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(lo), 0x4E, 0xf, 0xf, true)));
+    hi = fmaxf(hi, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(hi), 0x4E, 0xf, 0xf, true)));
+    lo = fminf(lo, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(lo), 31 | (4 << 10))));
+    hi = fmaxf(hi, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(hi), 31 | (4 << 10))));
+    lo = fminf(lo, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(lo), 0x128, 0xf, 0xf, true)));
+    hi = fmaxf(hi, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(hi), 0x128, 0xf, 0xf, true)));
+    lo = fminf(lo, __shfl_xor(lo, 16, 32));
+    hi = fmaxf(hi, __shfl_xor(hi, 16, 32));
+
+    if (!isfinite(lo) || !isfinite(hi)) {
+        lo = 0.0f;
+        hi = 0.0f;
     }
     float diff = hi - lo;
     float span = (diff > 0.0f) ? diff : fabsf(hi);
-    __half h_scale = __float2half(fmaxf(span / 15.0f, kKvQ4MinScale));
+    float raw_s = fminf(fmaxf(span / 15.0f, kKvQ4MinScale), 65504.0f);
+    __half h_scale = __float2half(raw_s);
     float s = __half2float(h_scale);
+    float min_s_for_offset = fabsf(lo) / 65000.0f;
+    if (isfinite(min_s_for_offset) && min_s_for_offset > s) {
+        h_scale = __float2half(fminf(min_s_for_offset, 65504.0f));
+        s = __half2float(h_scale);
+    }
+    if (fabsf(lo / s) > 65504.0f) {
+        uint16_t sb = 0;
+        __builtin_memcpy(&sb, &h_scale, sizeof(sb));
+        if (sb < 0x7BFFu) {
+            sb = uint16_t(sb + 1u);
+            __builtin_memcpy(&h_scale, &sb, sizeof(sb));
+            s = __half2float(h_scale);
+        }
+    }
     __half h_offset = __float2half(lo / s);
     float o = __half2float(h_offset);
 
     float qf = rintf(val / s - o);
-    int qi = int(qf);
-    if (qi < 0)
-        qi = 0;
-    else if (qi > 15)
-        qi = 15;
+    int qi = isfinite(qf) ? int(fminf(fmaxf(qf, 0.0f), 15.0f)) : 0;
 
     uint32_t word = uint32_t(qi) << ((lane32 & 7) * 4);
-    word |= __shfl_xor(word, 1, 8);
-    word |= __shfl_xor(word, 2, 8);
-    word |= __shfl_xor(word, 4, 8);
+    word |= uint32_t(__builtin_amdgcn_mov_dpp(int(word), 0xB1, 0xf, 0xf, true));
+    word |= uint32_t(__builtin_amdgcn_mov_dpp(int(word), 0x4E, 0xf, 0xf, true));
+    word |= uint32_t(__builtin_amdgcn_ds_swizzle(int(word), 31 | (4 << 10)));
     if ((lane32 & 7) == 0)
         dst->codes[lane32 >> 3] = word;
     if (lane32 == 0) {

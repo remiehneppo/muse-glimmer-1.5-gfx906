@@ -72,6 +72,34 @@ int main() {
         assert(rel_l2 < 0.12);
     }
 
+    // Near-constant high-magnitude vectors must not overflow FP16 offset_bits to +/-Inf.
+    for (std::pair<float, float> pair :
+         std::vector<std::pair<float, float>>{{100.0f, 100.001f}, {1.0f, 1.0002f}, {-100.0f, -99.999f}}) {
+        float hc[32];
+        for (int i = 0; i < 32; ++i)
+            hc[i] = (i % 2 == 0) ? pair.first : pair.second;
+        KvQ4Group g{};
+        kv_q4_quantize_group(hc, g);
+        assert(std::isfinite(host_f16_to_f32(g.scale_bits)));
+        assert(std::isfinite(host_f16_to_f32(g.offset_bits)));
+        float rec[32]{};
+        kv_q4_dequantize_group(g, rec);
+        for (float v : rec)
+            assert(std::isfinite(v));
+    }
+
+    // NaN / +/-Inf inputs must yield finite metadata and valid codes.
+    {
+        float bad[32]{};
+        bad[0] = std::numeric_limits<float>::quiet_NaN();
+        bad[1] = std::numeric_limits<float>::infinity();
+        bad[2] = -std::numeric_limits<float>::infinity();
+        KvQ4Group g{};
+        kv_q4_quantize_group(bad, g);
+        assert(std::isfinite(host_f16_to_f32(g.scale_bits)));
+        assert(std::isfinite(host_f16_to_f32(g.offset_bits)));
+    }
+
     std::cout << "kv_q4 host tests PASS\n";
     return 0;
 }

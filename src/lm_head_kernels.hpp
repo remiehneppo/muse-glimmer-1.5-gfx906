@@ -32,6 +32,8 @@ __global__ void embed_lookup_norm(const uint32_t *codes, const Params *params, c
     if (tok >= m)
         return;
     int id = ids[tok];
+    if (id < 0 || id >= vocab)
+        id = 0;
     int groups = k / 256;
     float *dst = out + size_t(tok) * k;
 
@@ -134,6 +136,7 @@ __global__ void tiled_lm_head_greedy_stage1(const uint32_t *codes, const Params 
     unsigned row_in_block = threadIdx.x / kLanes; // 0..15
     int row = int(blockIdx.x) * 16 + int(row_in_block);
     bool valid = row < n;
+    int safe_row = valid ? row : 0;
 
     float total = 0.0f;
 // Benchmark paired group loads without changing the FP32 accumulation order.
@@ -143,19 +146,20 @@ __global__ void tiled_lm_head_greedy_stage1(const uint32_t *codes, const Params 
 #pragma clang loop unroll(disable)
 #endif
     for (unsigned g = 0; g < kGroups; ++g) {
-        unsigned i = weight_group<kProjectionRows>(row, kGroups, g);
+        size_t i = weight_group<kProjectionRows>(unsigned(safe_row), kGroups, g);
         Params p = params[i];
-        int32_t dot = packed_dot<kLanes>(codes + i * 32 + lane * kWidth,
+        int32_t dot = packed_dot<kLanes>(codes + i * 32u + lane * kWidth,
                                          a + g * 64 + lane * 2 * kWidth);
-        dot += __builtin_amdgcn_mov_dpp(dot, 0x104, 15, 15, 0);
-        dot += __builtin_amdgcn_mov_dpp(dot, 0x102, 15, 15, 0);
-        dot += __builtin_amdgcn_mov_dpp(dot, 0x101, 15, 15, 0);
+        dot += __builtin_amdgcn_mov_dpp(dot, 0x104, 15, 15, true);
+        dot += __builtin_amdgcn_mov_dpp(dot, 0x102, 15, 15, true);
+        dot += __builtin_amdgcn_mov_dpp(dot, 0x101, 15, 15, true);
         total += (dot + sums[g] * float(p.offset)) * float(p.scale);
     }
 
     // Only multiples of 8 hold complete dots. Merge adjacent ranges
     // in increasing row order so equality always keeps the lower ID.
-    float best = valid ? softcap_logit(total * (*sx)) : -INFINITY;
+    float sc_val = valid ? softcap_logit(total * (*sx)) : -INFINITY;
+    float best = isfinite(sc_val) ? sc_val : -INFINITY;
     int id = valid ? row : INT32_MAX;
 #pragma unroll
     for (int delta = 8; delta <= 32; delta *= 2) {
@@ -203,10 +207,13 @@ struct VerifyArgmaxStore {
                 unsigned gn = tn * RegN + rn;
                 int row = int(n_base + gn);
                 bool ok = (gm < m) && (unsigned(row) < n);
-                s_v[gm * TileN + gn] = ok ? softcap_logit(acc[rm][rn] * scale_x) : -FLT_MAX;
+                float val = ok ? softcap_logit(acc[rm][rn] * scale_x) : -INFINITY;
+                s_v[gm * TileN + gn] = isfinite(val) ? val : -INFINITY;
                 s_i[gm * TileN + gn] = ok ? row : INT32_MAX;
             }
         }
+        // Prevent Wave64 compiler reordering of LDS writes before cross-lane reads.
+        asm volatile("" ::: "memory");
         // Caller wave (sub_id == 0) is a single Wave64 in lockstep.
         if (wtid < m) {
             unsigned gm = wtid;
@@ -239,6 +246,8 @@ inline unsigned launch_lm_head_verify_argmax_stage1(
     hipStream_t stream, const uint32_t *codes, const Params *params, const uint32_t *a,
     unsigned stride_a_words, const int32_t *sums, unsigned stride_sums, const float *sx,
     unsigned m, unsigned n, unsigned groups, float *block_vals, int32_t *block_ids) {
+    if (m < 1u || m > 16u)
+        throw std::invalid_argument("launch_lm_head_verify_argmax_stage1 requires m in [1, 16]");
     unsigned nblocks = verify_argmax_blocks(n);
     VerifyArgmaxStore store{block_vals, block_ids};
     if (m <= 8u) {

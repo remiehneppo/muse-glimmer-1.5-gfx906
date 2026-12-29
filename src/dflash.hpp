@@ -217,6 +217,8 @@ public:
         }
 
         allocate_scratch();
+        hipLaunchKernelGGL(dflash_init_rope_freq, dim3(1), dim3(64), 0, stream, d_rope_freq_,
+                           kRopeTheta);
         h_state_.allocate(2u * sizeof(int32_t));
         HIP(hipStreamSynchronize(stream));
     }
@@ -273,7 +275,7 @@ public:
                 hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_head_norm_rope_bf16_kernel<true>),
                                    dim3(kKvHeads, batch), dim3(64), 0, stream, d_qkv_, L.k_norm,
                                    unsigned(kKvHeads), ctx_len_, kWindow, kRmsEps, kRopeTheta,
-                                   L.k_ring, unsigned(2 * kKvDim));
+                                   L.k_ring, unsigned(2 * kKvDim), nullptr, d_rope_freq_);
                 hipLaunchKernelGGL(dflash_commit_v_ring_bf16_kernel, dim3(kKvHeads, batch),
                                    dim3(64), 0, stream, d_qkv_ + kKvDim, unsigned(kKvHeads),
                                    ctx_len_, kWindow, L.v_ring, unsigned(2 * kKvDim));
@@ -312,7 +314,7 @@ public:
             enqueue_draft_head(stream, block_size);
             if (events)
                 HIP(hipEventRecord(events->ev_head.handle, stream));
-            enqueue_draft_sel(stream, block_size);
+            enqueue_draft_sel(stream, block_size, 0, d_state_);
             if (events)
                 HIP(hipEventRecord(events->ev_sel.handle, stream));
         };
@@ -583,11 +585,11 @@ private:
             hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_head_norm_rope_bf16_kernel<false>),
                                dim3(kQHeads, block_size), dim3(64), 0, stream, d_qkv_, L.q_norm,
                                unsigned(kQHeads), host_ctx_len, kWindow, kRmsEps, kRopeTheta, d_q_,
-                               unsigned(kQkvDim), d_ctx_pos);
+                               unsigned(kQkvDim), d_ctx_pos, d_rope_freq_);
             hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_head_norm_rope_bf16_kernel<false>),
                                dim3(kKvHeads, block_size), dim3(64), 0, stream, d_qkv_ + kQDim,
                                L.k_norm, unsigned(kKvHeads), host_ctx_len, kWindow, kRmsEps,
-                               kRopeTheta, d_k_, unsigned(kQkvDim), d_ctx_pos);
+                               kRopeTheta, d_k_, unsigned(kQkvDim), d_ctx_pos, d_rope_freq_);
 
             launch_dflash_attn_bf16(stream, d_q_, L.k_ring, L.v_ring, d_k_,
                                     d_qkv_ + kQDim + kKvDim, host_ctx_len, block_size, kWindow,
@@ -692,6 +694,7 @@ private:
     int32_t *d_ids_ = nullptr;
     int32_t *d_draft_out_ = nullptr;
     int32_t *d_state_ = nullptr;
+    double *d_rope_freq_ = nullptr;
 
     void allocate_scratch() {
         size_t off = 0;
@@ -729,6 +732,7 @@ private:
         size_t o_ids = alloc(size_t(kMaxBlock) * sizeof(int32_t));
         size_t o_dout = alloc(size_t(kMaxBlock - 1) * sizeof(int32_t));
         size_t o_state = alloc(2u * sizeof(int32_t));
+        size_t o_rope = alloc(64u * sizeof(double));
 
         scratch_bytes_ = align_up(off);
         d_scratch_.allocate(scratch_bytes_);
@@ -758,6 +762,7 @@ private:
         d_ids_ = reinterpret_cast<int32_t *>(ptr(o_ids));
         d_draft_out_ = reinterpret_cast<int32_t *>(ptr(o_dout));
         d_state_ = reinterpret_cast<int32_t *>(ptr(o_state));
+        d_rope_freq_ = reinterpret_cast<double *>(ptr(o_rope));
     }
 
     static std::vector<float> copy_bf16_as_f32(hipStream_t stream, const uint16_t *dev_bf16,

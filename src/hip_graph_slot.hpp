@@ -37,8 +37,17 @@ public:
         hipGraph_t graph = nullptr;
         hipError_t err = hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal);
         if (err == hipSuccess) {
-            enqueue_fn();
-            err = hipStreamEndCapture(stream, &graph);
+            try {
+                enqueue_fn();
+                err = hipStreamEndCapture(stream, &graph);
+            } catch (...) {
+                hipGraph_t abandoned = nullptr;
+                (void)hipStreamEndCapture(stream, &abandoned);
+                if (abandoned != nullptr)
+                    (void)hipGraphDestroy(abandoned);
+                (void)hipGetLastError();
+                throw;
+            }
         }
         if (err == hipSuccess && graph != nullptr) {
             err = hipGraphInstantiate(&exec_, graph, nullptr, nullptr, 0);

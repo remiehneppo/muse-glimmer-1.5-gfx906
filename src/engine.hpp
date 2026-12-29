@@ -142,6 +142,7 @@ class MuseEngine {
     PrefixState prefix_;
 
     const LoraAdapter *lora_ = nullptr;
+    std::string lora_sha256_;
     float lora_strength_ = 0.0f;
     float lora_scale_ = 0.0f;
 
@@ -169,6 +170,7 @@ class MuseEngine {
         float temp;
         float top_p;
         const LoraAdapter *lora;
+        std::string lora_sha256;
         float lora_scale;
         bool operator==(const DecodeGraphKey &) const = default;
     };
@@ -396,7 +398,11 @@ public:
         inv_compact_ = compact;
     }
     // Opt-in: Global Q4 prefill scores with int8 Q and sdot4 (approximate, needs --adaptive-split-k).
-    void set_qk_int8(bool on) { qk_int8_ = on; }
+    void set_qk_int8(bool on) {
+        if (on && !adaptive_split_k_)
+            throw std::invalid_argument("--qk-int8 requires --adaptive-split-k");
+        qk_int8_ = on;
+    }
     void enable_gate_fusion() {
         if (!adaptive_split_k_)
             throw std::invalid_argument("--fuse-gate-up requires --adaptive-split-k");
@@ -417,6 +423,18 @@ public:
                             unsigned dense_mask = 0) {
         if (!adaptive_split_k_ || kv_mode_ != KvMode::GlobalQ4)
             throw std::invalid_argument("--sparse-prefill requires --adaptive-split-k and Q4 KV");
+        // Estimate SparseScratch VRAM footprint (scores + lists + summaries + qmat).
+        const size_t est_bytes = (size_t(kNumKVHeads) * kSparseMaxGroups * kSparseMaxBlocks +
+                                  size_t(WorkspacePlan::kGlobalLayers) * kSparseMaxBlocks * 2u * kHeadDim +
+                                  size_t(kSparseMaxGroups) * kNumQHeads * 2u * kHeadDim) *
+                                     sizeof(float) +
+                                 size_t(kNumKVHeads) * kSparseMaxGroups * kSparseListStride * sizeof(int32_t);
+        size_t free_now = 0, total_now = 0;
+        HIP(hipMemGetInfo(&free_now, &total_now));
+        ws_.extra_vram.sparse_bytes = est_bytes;
+        ws_.extra_vram_bytes = ws_.extra_vram.total();
+        if (free_now < checked_add(est_bytes, ws_.headroom_bytes))
+            throw std::runtime_error("insufficient VRAM headroom for sparse prefill scratch");
         sparse_ = std::make_unique<SparseScratch>(topk, plan_.capacity, plan_.chunk, rows,
                                                    WorkspacePlan::kGlobalLayers, adaptive, dense_mask);
     }
@@ -626,12 +644,14 @@ public:
 
     void set_lora(const LoraAdapter *adapter, float strength = 1.0f) {
         const LoraAdapter *next_lora = nullptr;
+        std::string next_sha;
         float next_strength = 0.0f;
         float next_scale = 0.0f;
         if (adapter != nullptr) {
             next_scale = lora_effective_scale(adapter->alpha(), adapter->rank(), strength);
             if (next_scale != 0.0f) {
                 next_lora = adapter;
+                next_sha = adapter->sha256();
                 next_strength = strength;
                 if (!d_lora_low_.ptr) {
                     size_t elems = std::max<size_t>(size_t(plan_.chunk) * 8u,
@@ -640,9 +660,10 @@ public:
                 }
             }
         }
-        if (lora_ != next_lora || lora_scale_ != next_scale)
+        if (lora_ != next_lora || lora_sha256_ != next_sha || lora_scale_ != next_scale)
             invalidate_graph();
         lora_ = next_lora;
+        lora_sha256_ = std::move(next_sha);
         lora_strength_ = next_strength;
         lora_scale_ = next_scale;
     }
@@ -1112,6 +1133,26 @@ public:
             return tok;
         }
 
+        if (cfg.top_k == 0) {
+            sync_rng(cfg.seed);
+            hipLaunchKernelGGL(full_vocab_max_stage1, dim3(kFullVocabBlocks), dim3(256), 0,
+                               stream_.handle, d_logits, vocab, d_sample_vals_.as<float>(),
+                               d_sample_ids_.as<int32_t>());
+            hipLaunchKernelGGL(full_vocab_hist_stage1, dim3(kFullVocabBlocks), dim3(256), 0,
+                               stream_.handle, d_logits, vocab, cfg.temperature,
+                               d_sample_vals_.as<float>(), d_sample_vals_.as<float>() + kFullVocabBlocks);
+            hipLaunchKernelGGL(full_vocab_pick_stage2, dim3(1), dim3(256), 0, stream_.handle,
+                               d_logits, vocab, cfg.temperature, cfg.top_p,
+                               d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>(),
+                               d_sample_vals_.as<float>() + kFullVocabBlocks,
+                               scratch_ptr<uint64_t>(ws_.off_rng_state), d_out_id);
+            int32_t tok = -1;
+            HIP(hipMemcpyAsync(&tok, d_out_id, sizeof(int32_t), hipMemcpyDeviceToHost,
+                               stream_.handle));
+            HIP(hipStreamSynchronize(stream_.handle));
+            return tok;
+        }
+
         if (cfg.top_k > 1 && cfg.top_k <= 64) {
             sync_rng(cfg.seed);
             constexpr int kStage1Blocks = 64;
@@ -1129,8 +1170,7 @@ public:
             return tok;
         }
 
-        // Full-distribution fallback (top_k == 0 or top_k > 64)
-        // The device holds the advancing state across sampler changes and snapshots.
+        // Fallback for top_k > 64: sanitize non-finite logits before partial_sort.
         sync_rng(cfg.seed);
         uint64_t state;
         HIP(hipMemcpyAsync(&state, scratch_ptr<uint64_t>(ws_.off_rng_state), sizeof(state),
@@ -1139,6 +1179,9 @@ public:
         HIP(hipMemcpyAsync(logits.data(), d_logits, size_t(vocab) * sizeof(float),
                            hipMemcpyDeviceToHost, stream_.handle));
         HIP(hipStreamSynchronize(stream_.handle));
+        for (float &v : logits)
+            if (!std::isfinite(v))
+                v = -INFINITY;
         std::vector<int32_t> idx(vocab);
         for (int i = 0; i < vocab; ++i)
             idx[i] = i;
@@ -1147,14 +1190,18 @@ public:
             return logits[a] > logits[b] || (logits[a] == logits[b] && a < b);
         });
         float max_v = logits[idx[0]];
+        if (!std::isfinite(max_v))
+            return 0;
         std::vector<double> probs(k_limit);
         double sum_e = 0.0;
         for (int i = 0; i < k_limit; ++i) {
-            double p = std::exp(double(logits[idx[i]] - max_v) / double(cfg.temperature));
+            double p = std::isfinite(logits[idx[i]])
+                           ? std::exp(double(logits[idx[i]] - max_v) / double(cfg.temperature))
+                           : 0.0;
             probs[i] = p;
             sum_e += p;
         }
-        double inv = 1.0 / sum_e;
+        double inv = (sum_e > 0.0) ? (1.0 / sum_e) : 1.0;
         int keep = k_limit;
         double kept_sum = 0.0;
         for (int i = 0; i < k_limit; ++i) {
@@ -1180,7 +1227,7 @@ public:
             if (cum >= target)
                 return idx[i];
         }
-        return idx[0];
+        return idx[keep - 1];
     }
 
     enum class DecodeOp {
@@ -1365,6 +1412,20 @@ public:
                     hipLaunchKernelGGL(greedy_stage2, dim3(1), dim3(256), 0, stream_.handle,
                                        d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>(),
                                        num_blocks, sv.out_id, nullptr);
+                } else if (sampler.top_k == 0) {
+                    hipLaunchKernelGGL(full_vocab_max_stage1, dim3(kFullVocabBlocks), dim3(256), 0,
+                                       stream_.handle, sv.logits, vocab,
+                                       d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>());
+                    hipLaunchKernelGGL(full_vocab_hist_stage1, dim3(kFullVocabBlocks), dim3(256), 0,
+                                       stream_.handle, sv.logits, vocab, sampler.temperature,
+                                       d_sample_vals_.as<float>(),
+                                       d_sample_vals_.as<float>() + kFullVocabBlocks);
+                    hipLaunchKernelGGL(full_vocab_pick_stage2, dim3(1), dim3(256), 0,
+                                       stream_.handle, sv.logits, vocab, sampler.temperature,
+                                       sampler.top_p, d_sample_vals_.as<float>(),
+                                       d_sample_ids_.as<int32_t>(),
+                                       d_sample_vals_.as<float>() + kFullVocabBlocks,
+                                       sv.rng_state, sv.out_id);
                 } else {
                     constexpr int kStage1Blocks = 64;
                     hipLaunchKernelGGL(HIP_KERNEL_NAME(topk_stage1<64>), dim3(kStage1Blocks),
@@ -1420,6 +1481,7 @@ public:
                            is_greedy ? 0.0f : sampler.temperature,
                            is_greedy ? 1.0f : sampler.top_p,
                            lora_,
+                           lora_sha256_,
                            lora_scale_};
 
         if (hip_graph_enabled_ && !hip_graph_failed_) {
@@ -1592,7 +1654,7 @@ public:
             limit = int(out.size());
 
         bool is_greedy = (sampler.temperature <= 0.0f || sampler.top_k == 1);
-        bool use_gpu_sampler = is_greedy || (sampler.top_k > 1 && sampler.top_k <= 64);
+        bool use_gpu_sampler = is_greedy || (sampler.top_k >= 0 && sampler.top_k <= 64);
         std::vector<double> step_times_ms;
         step_times_ms.reserve(size_t(limit));
 
@@ -2227,7 +2289,6 @@ public:
                 if (kv_commit < cur_block) {
                     if (gpu_timing)
                         HIP(hipEventRecord(ev_rb0.handle, engine.stream_.handle));
-                    engine.prefix_.rollback(size_t(verify_pos + kv_commit));
                     if (need_swa_backup) {
                         hipLaunchKernelGGL(
                             dflash_restore_swa_slots_kernel,
@@ -2236,6 +2297,9 @@ public:
                             dim3(128), 0, engine.stream_.handle, kv_local, layer_stride_u32,
                             verify_pos, kv_commit, cur_block, engine.plan_.ring,
                             engine.d_dflash_swa_backup_.as<uint32_t>());
+                        engine.prefix_.rollback_restored_ring(size_t(verify_pos + kv_commit));
+                    } else {
+                        engine.prefix_.rollback(size_t(verify_pos + kv_commit));
                     }
                     if (gpu_timing) {
                         HIP(hipEventRecord(ev_rb1.handle, engine.stream_.handle));

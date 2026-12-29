@@ -180,14 +180,14 @@ __global__ void interleaved_gemv(const uint32_t *__restrict__ codes, const Param
             __builtin_memcpy(x, __builtin_assume_aligned(a + t * stride_a + g * 64 + lane * 8, 16),
                              sizeof(x));
             int dot = packed_dot<8>(codes + i * 32 + lane * 4, x);
-            dot += __builtin_amdgcn_mov_dpp(dot, 0x104, 15, 15, 0);
-            dot += __builtin_amdgcn_mov_dpp(dot, 0x102, 15, 15, 0);
-            dot += __builtin_amdgcn_mov_dpp(dot, 0x101, 15, 15, 0);
+            dot += __builtin_amdgcn_mov_dpp(dot, 0x104, 15, 15, true);
+            dot += __builtin_amdgcn_mov_dpp(dot, 0x102, 15, 15, true);
+            dot += __builtin_amdgcn_mov_dpp(dot, 0x101, 15, 15, true);
             float value = (dot + sums[t * stride_s + g] * float(p.offset)) * float(p.scale);
             total[t] += value;
             if constexpr (step == 2)
                 total[t] +=
-                    __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x108, 15, 15, 0));
+                    __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x108, 15, 15, true));
         }
     }
     if (!lane && !part) {
@@ -203,6 +203,8 @@ inline void launch_gate_swiglu(hipStream_t stream, const uint32_t *codes, const 
                                const uint32_t *a, const int32_t *sums, const float *sx,
                                unsigned m, float *z) {
     constexpr unsigned n = 39936, k = 6656;
+    if (m == 0u || (m % 64u) != 0u)
+        throw std::invalid_argument("launch_gate_swiglu requires positive multiple of 64 rows");
     auto kernel = gemm_prefill<64, 64, 4, 4, kProjectionRows, true, true, true, false, false, true>;
     hipLaunchKernelGGL(kernel, dim3(m / 64, n / 64), 256, 0, stream, codes, params, a, k / 4,
                        sums, k / 256, sx, m, n, k / 256, z, n / 2);
@@ -214,6 +216,8 @@ inline void launch_projection(hipStream_t stream, const uint32_t *codes, const P
                               unsigned stride_sums, const float *sx, unsigned m, unsigned n,
                               unsigned k, float *out, unsigned stride_out) {
     static_assert(Rows == 1 || Rows == kProjectionRows);
+    if (m == 0u || n == 0u || k == 0u || (k % 256u) != 0u)
+        throw std::invalid_argument("launch_projection requires positive dims and k % 256 == 0");
     const unsigned groups = k / 256u;
     const bool aligned =
         (stride_a_words % 4u) == 0u && (reinterpret_cast<uintptr_t>(a) % alignof(uint4)) == 0u;
