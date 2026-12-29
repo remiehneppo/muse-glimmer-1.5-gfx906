@@ -30,4 +30,9 @@ inline void Plan::validate(int pos, std::span<const int> ids, int reserve) const
         if (id < 0 || id >= vocab)
             throw std::invalid_argument("invalid token ID");
 }
+
+inline bool extends(std::span<const int> prompt, std::span<const int> history) {
+    return prompt.size() >= history.size() &&
+           std::equal(history.begin(), history.end(), prompt.begin());
+}
 } // namespace muse

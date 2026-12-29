@@ -3,19 +3,25 @@
 #include "device.hpp"
 #include "dflash.hpp"
 #include "dispatch_gemm.hpp"
-#include "engine_kernels.hpp"
+#include "attention_kernels.hpp"
+#include "lm_head_kernels.hpp"
+#include "norm_a8.hpp"
+#include "sampling_kernels.hpp"
+#include "swiglu_a8.hpp"
 #include "hip_bench.hpp"
+#include "hip_graph_slot.hpp"
 #include "kv_q4_kernels.hpp"
 #include "lora.hpp"
 #include "lora_kernels.hpp"
 #include "prefill_attention.hpp"
 #include "sparse_audit.hpp"
 #include "prefix.hpp"
-#include "prompt_lookup.hpp"
+#include "speculative_scheduler.hpp"
 #include "wave_attention.hpp"
 #include "weight_upload.hpp"
 #include "workspace.hpp"
 #include "session_cache.hpp"
+#include "session_coordinator.hpp"
 #include "kv_transfer.hpp"
 #include <functional>
 #include <memory>
@@ -34,13 +40,6 @@
 #include <vector>
 
 namespace muse {
-
-struct SamplerConfig {
-    float temperature = 0.0f;
-    int top_k = 0;
-    float top_p = 1.0f;
-    uint64_t seed = 906;
-};
 
 struct LayerWeights {
     const uint32_t *qkvg_codes = nullptr;
@@ -64,25 +63,6 @@ struct TraceData {
     std::map<std::string, std::vector<float>> tensors;
     std::vector<float> final_norm;
     std::vector<float> logits;
-};
-
-struct RunStats {
-    double cold_start_ms = 0.0;
-    double prefill_ms = 0.0;
-    double decode_ms = 0.0;
-    double ttft_ms = 0.0;
-    double prefill_tok_s = 0.0;
-    double decode_tok_s = 0.0;
-    double decode_p50_ms = 0.0;
-    double decode_p95_ms = 0.0;
-    int prompt_tokens = 0;
-    int prefill_tokens_run = 0;
-    int generated_tokens = 0;
-    int graph_captures = 0;
-    int graph_replays = 0;
-    int launches_per_decode_step = 0;
-    size_t peak_vram_bytes = 0;
-    size_t total_vram_bytes = 0;
 };
 
 struct LayerOpProfile {
@@ -126,54 +106,6 @@ struct DecodeProfile {
     double wall_p95_ms = 0.0;
     double host_gap_ms = 0.0;
     double decode_tok_s = 0.0;
-};
-
-struct SpeculationOptions {
-    bool adaptive_block = false;
-    bool record_gpu_events = true;
-    bool lookup = false;
-    bool cost_policy = false;
-    bool window_prefill = false;
-    int checkpoint_tokens = 0;
-    bool tail_checkpoint = false;
-    const std::vector<std::vector<int>> *forced_cycles = nullptr;
-};
-
-struct DFlashStats {
-    int skipped_prefill_tokens = 0;
-    int calibration_cycles = 0;
-    double calibration_ms = 0;
-    std::array<int, 3> block_cycles{}; // 4, 8, 16
-    int lookup_hits = 0, lookup_accepted = 0;
-    double lookup_ms = 0;
-    const char *source() const {
-        if (!lookup_hits)
-            return cycles ? "dflash" : "target";
-        return cycles == lookup_hits ? "lookup" : "mixed";
-    }
-    int block_size = 16;
-    int prompt_tokens = 0;
-    int generated_tokens = 0;
-    int cycles = 0;
-    int total_proposed = 0;
-    int total_accepted_drafts = 0;
-    double accept_rate = 0.0;
-    double mean_tokens_per_cycle = 0.0;
-    double prefill_ms = 0.0;
-    double decode_ms = 0.0;
-    double decode_tok_s = 0.0;
-    double cycle_p50_ms = 0.0;
-    double cycle_p95_ms = 0.0;
-    double prefill_commit_ms = 0.0;
-    double draft_commit_ms = 0.0;
-    double draft_fwd_ms = 0.0;
-    double draft_head_ms = 0.0;
-    double draft_selector_ms = 0.0;
-    double target_verify_ms = 0.0;
-    double rollback_ms = 0.0;
-    int bypass_steps = 0;
-    int block_transitions = 0;
-    size_t peak_vram_bytes = 0;
 };
 
 class MuseEngine {
@@ -240,18 +172,16 @@ class MuseEngine {
         float lora_scale;
         bool operator==(const DecodeGraphKey &) const = default;
     };
-    hipGraphExec_t decode_graph_exec_ = nullptr;
+    HipGraphSlot decode_graph_;
     std::optional<DecodeGraphKey> decode_graph_key_;
     bool hip_graph_enabled_ = true;
     bool hip_graph_failed_ = false;
     int graph_captures_ = 0;
     int graph_replays_ = 0;
+    int last_decode_launches_ = 0;
 
     void invalidate_graph() {
-        if (decode_graph_exec_) {
-            (void)hipGraphExecDestroy(decode_graph_exec_);
-            decode_graph_exec_ = nullptr;
-        }
+        decode_graph_.reset();
         decode_graph_key_.reset();
     }
 
@@ -266,6 +196,60 @@ class MuseEngine {
 
     template <class T> T *scratch_ptr(size_t offset) const {
         return reinterpret_cast<T *>(static_cast<char *>(d_scratch_.ptr) + offset);
+    }
+
+    struct ScratchViews {
+        int32_t *ids;
+        int32_t *decode_pos;
+        int32_t *decode_tok;
+        const double *rope_freq;
+        float *x;
+        float *norm;
+        int8_t *a8;
+        int32_t *sums;
+        float *sx;
+        float *qkvg;
+        float *q;
+        float *attn_out;
+        float *pm;
+        float *pl;
+        float *po;
+        float *o_out;
+        float *gate_up;
+        float *swiglu;
+        float *swiglu_peaks;
+        float *down;
+        float *logits;
+        int32_t *out_id;
+        uint64_t *rng_state;
+    };
+
+    ScratchViews scratch_views() const {
+        return ScratchViews{
+            .ids = scratch_ptr<int32_t>(ws_.off_ids),
+            .decode_pos = scratch_ptr<int32_t>(ws_.off_decode_pos),
+            .decode_tok = scratch_ptr<int32_t>(ws_.off_decode_tok),
+            .rope_freq = scratch_ptr<double>(ws_.off_rope_freq),
+            .x = scratch_ptr<float>(ws_.off_x),
+            .norm = scratch_ptr<float>(ws_.off_norm_out),
+            .a8 = scratch_ptr<int8_t>(ws_.off_a8_codes),
+            .sums = scratch_ptr<int32_t>(ws_.off_a8_sums),
+            .sx = scratch_ptr<float>(ws_.off_a8_sx),
+            .qkvg = scratch_ptr<float>(ws_.off_qkvg),
+            .q = scratch_ptr<float>(ws_.off_q),
+            .attn_out = scratch_ptr<float>(ws_.off_attn_out),
+            .pm = scratch_ptr<float>(ws_.off_splitk_m),
+            .pl = scratch_ptr<float>(ws_.off_splitk_l),
+            .po = scratch_ptr<float>(ws_.off_splitk_o),
+            .o_out = scratch_ptr<float>(ws_.off_o_out),
+            .gate_up = scratch_ptr<float>(ws_.off_gate_up),
+            .swiglu = scratch_ptr<float>(ws_.off_swiglu),
+            .swiglu_peaks = scratch_ptr<float>(ws_.off_swiglu_peaks),
+            .down = scratch_ptr<float>(ws_.off_down),
+            .logits = scratch_ptr<float>(ws_.off_logits),
+            .out_id = scratch_ptr<int32_t>(ws_.off_out_id),
+            .rng_state = scratch_ptr<uint64_t>(ws_.off_rng_state),
+        };
     }
 
     __half *kv_ptr(int layer, bool is_v) const {
@@ -295,6 +279,17 @@ class MuseEngine {
                  unsigned stride_out) {
         launch_projection<kProjectionRows>(stream_.handle, codes, params, a, stride_a_words, sums,
                                            stride_sums, sx, m, n, k, out, stride_out);
+    }
+
+    AttentionPolicy attention_policy() const {
+        return {adaptive_split_k_,
+                kv_mode_ == KvMode::GlobalQ4,
+                inv_shift_,
+                inv_compact_,
+                qk_int8_,
+                lora_ != nullptr,
+                sparse_ != nullptr,
+                sparse_ ? sparse_->config : SparseConfig{}};
     }
 
     // Share the dispatch between prefill, graph replay and operator timing.
@@ -346,15 +341,15 @@ class MuseEngine {
     // The single-CU reduction wins for four splits. LoRA needs the
     // original gated FP32 vector, and longer contexts need more CUs.
     bool fuse_decode_attention(int splits) const {
-        return splits == kFusedSplits && !lora_;
+        return select_attention_reducer(true, splits, true, lora_ != nullptr) ==
+               AttentionReducerKind::FusedA8;
     }
 
     void reduce_decode_attention(int splits, const float *pm, const float *pl, const float *po,
                                  const float *qkvg, float *out) {
-        auto kernel = splits >= 256 && splits % 64 == 0 ? attention_splitk_reduce_long
-                                                       : attention_splitk_reduce;
-        hipLaunchKernelGGL(kernel, kNumQHeads, kHeadDim, 0, stream_.handle,
-                           pm, pl, po, qkvg, out, 1, splits);
+        launch_attention_reduce(stream_.handle,
+                                select_attention_reducer(true, splits, false, lora_ != nullptr),
+                                pm, pl, po, qkvg, out, 1, splits);
     }
 
     void finish_decode_attention(int splits, const float *pm, const float *pl, const float *po,
@@ -372,9 +367,7 @@ class MuseEngine {
     }
 
     AttentionSplits splits_for(int pos, int m = 1) const {
-        auto splits = attention_splits(pos, m, adaptive_split_k_, kv_mode_ == KvMode::GlobalQ4,
-                                       inv_shift_);
-        return inv_compact_ ? compact_inv_splits(pos, splits) : splits;
+        return resolve_attention_splits(pos, m, attention_policy());
     }
 
     // Segment count (2^shift) of the Global Q4 decode and verify schedule. Decode and verify
@@ -727,7 +720,8 @@ public:
                        TraceData *trace = nullptr, uint16_t *d_taps_out = nullptr,
                        int32_t *d_verify_preds_out = nullptr, bool ids_on_device = false,
                        int device_m = 0) {
-        int32_t *d_ids = scratch_ptr<int32_t>(ws_.off_ids);
+        const auto sv = scratch_views();
+        int32_t *d_ids = sv.ids;
         int m = 0;
         if (ids_on_device) {
             m = device_m;
@@ -743,26 +737,26 @@ public:
                                hipMemcpyHostToDevice, stream_.handle));
         }
 
-        float *d_x = scratch_ptr<float>(ws_.off_x);
-        float *d_norm = scratch_ptr<float>(ws_.off_norm_out);
-        int8_t *d_a8 = scratch_ptr<int8_t>(ws_.off_a8_codes);
-        int32_t *d_sums = scratch_ptr<int32_t>(ws_.off_a8_sums);
-        float *d_sx = scratch_ptr<float>(ws_.off_a8_sx);
+        float *d_x = sv.x;
+        float *d_norm = sv.norm;
+        int8_t *d_a8 = sv.a8;
+        int32_t *d_sums = sv.sums;
+        float *d_sx = sv.sx;
 
-        float *d_qkvg = scratch_ptr<float>(ws_.off_qkvg);
-        float *d_q = scratch_ptr<float>(ws_.off_q);
-        float *d_attn_out = scratch_ptr<float>(ws_.off_attn_out);
-        float *d_pm = scratch_ptr<float>(ws_.off_splitk_m);
-        float *d_pl = scratch_ptr<float>(ws_.off_splitk_l);
-        float *d_po = scratch_ptr<float>(ws_.off_splitk_o);
-        float *d_o_out = scratch_ptr<float>(ws_.off_o_out);
+        float *d_qkvg = sv.qkvg;
+        float *d_q = sv.q;
+        float *d_attn_out = sv.attn_out;
+        float *d_pm = sv.pm;
+        float *d_pl = sv.pl;
+        float *d_po = sv.po;
+        float *d_o_out = sv.o_out;
 
-        float *d_gate_up = scratch_ptr<float>(ws_.off_gate_up);
-        float *d_swiglu = scratch_ptr<float>(ws_.off_swiglu);
-        float *d_swiglu_peaks = scratch_ptr<float>(ws_.off_swiglu_peaks);
-        float *d_down = scratch_ptr<float>(ws_.off_down);
-        float *d_logits = scratch_ptr<float>(ws_.off_logits);
-        const double *d_rope_freq = scratch_ptr<double>(ws_.off_rope_freq);
+        float *d_gate_up = sv.gate_up;
+        float *d_swiglu = sv.swiglu;
+        float *d_swiglu_peaks = sv.swiglu_peaks;
+        float *d_down = sv.down;
+        float *d_logits = sv.logits;
+        const double *d_rope_freq = sv.rope_freq;
 
         // 1. Embedding lookup (+ optional embed LoRA) + unweighted RMSNorm (eps=1e-5)
         if (lora_ != nullptr && lora_->has_embed()) {
@@ -791,7 +785,6 @@ public:
             return host;
         };
 
-        const auto partition = splits_for(pos, m);
         const bool verify = all_logits && d_verify_preds_out != nullptr;
         bool use_fused = (trace == nullptr);
         if (use_fused) {
@@ -826,43 +819,34 @@ public:
             // QK norm + scale 3.87 + half-split RoPE (local) + FP16 or Global-Q4 KV cache write
             // DFlash verification must reproduce the partition used by standalone
             // decode for each query. A draft can straddle a graph threshold.
+            const auto attn_policy = attention_policy();
             auto attend_chunk = [&](auto *keys, auto *values) {
-                if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(keys)>>,
-                                             KvQ4Group>) {
-                    if (sparse_ && !local && !verify && sparse_->enabled(pos, m, i / 4)) {
-                        sparse_->select(stream_.handle, keys, d_q, pos, m, i / 4);
-                        sparse_->attend(stream_.handle, keys, values, d_q, d_qkvg, d_attn_out, d_pm,
-                                        d_pl, d_po, pos, plan_.capacity, m, qk_int8_);
-                        hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, m), kHeadDim, 0,
-                                           stream_.handle, d_pm, d_pl, d_po, d_qkvg, d_attn_out, m,
-                                           kSparseSplits);
-                        return;
-                    }
-                }
                 for (int first = 0; first < m;) {
-                    auto schedule = verify ? splits_for(pos + first) : partition;
-                    int splits = local ? schedule.local : schedule.global;
-                    int seg_keys = local ? 0 : schedule.global_seg;
-                    int count = m - first;
-                    if (verify) {
-                        if (count > 16)
-                            count = 16;
-                        while (count > 1 && splits_for(pos + first + count - 1) != schedule)
-                            --count;
+                    const auto step =
+                        next_attention_step(pos, m, first, local, verify, i / 4, attn_policy);
+                    if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(keys)>>,
+                                                 KvQ4Group>) {
+                        if (step.kernel == AttentionKernelKind::SparseFa2) {
+                            sparse_->select(stream_.handle, keys, d_q, pos, m, i / 4);
+                            sparse_->attend(stream_.handle, keys, values, d_q, d_qkvg, d_attn_out,
+                                            d_pm, d_pl, d_po, pos, plan_.capacity, m, qk_int8_);
+                            launch_attention_reduce(stream_.handle, step.reducer, d_pm, d_pl, d_po,
+                                                    d_qkvg, d_attn_out, m, step.splits);
+                            return;
+                        }
                     }
-                    auto *gate = d_qkvg + first * kQkvgCols;
-                    auto *out = d_attn_out + first * kNumQHeads * kHeadDim;
+                    auto *gate = d_qkvg + step.offset * kQkvgCols;
+                    auto *out = d_attn_out + step.offset * kNumQHeads * kHeadDim;
                     // FA2 changes the reduction order and can flip greedy argmax.
                     // All draft sources must use the same partitions as M=1.
-                    attend(d_q + first * kNumQHeads * kHeadDim, keys, values, gate, out,
-                           d_pm, d_pl, d_po, pos + first, count, nullptr, slots, local, splits,
-                           adaptive_split_k_ && !verify, verify, seg_keys);
-                    if (splits > 1) {
-                        hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, count), kHeadDim,
-                                           0, stream_.handle, d_pm, d_pl, d_po, gate, out, count,
-                                           splits);
+                    attend(d_q + step.offset * kNumQHeads * kHeadDim, keys, values, gate, out,
+                           d_pm, d_pl, d_po, pos + step.offset, step.rows, nullptr, slots, local,
+                           step.splits, step.fast_prefill, verify, step.seg_keys);
+                    if (step.splits > 1) {
+                        launch_attention_reduce(stream_.handle, AttentionReducerKind::Short, d_pm,
+                                                d_pl, d_po, gate, out, step.rows, step.splits);
                     }
-                    first += count;
+                    first += step.rows;
                 }
             };
             bool global_q4 = (!local && kv_mode_ == KvMode::GlobalQ4);
@@ -968,14 +952,8 @@ public:
                         WorkspacePlan::kHidden / 4, d_sums, WorkspacePlan::kHidden / 256, d_sx,
                         unsigned(m), WorkspacePlan::kGateUpCols, WorkspacePlan::kHidden, d_gate_up,
                         WorkspacePlan::kGateUpCols);
-                if (use_fused && m <= 16) {
-                    launch_swiglu_a8(stream_.handle, d_gate_up, m, WorkspacePlan::kFfnHidden,
-                                      d_swiglu, d_swiglu_peaks, d_sx, d_a8, d_sums);
-                } else {
-                    hipLaunchKernelGGL(batched_swiglu_a8<false>, dim3(m), dim3(256), 0, stream_.handle,
-                                       d_gate_up, m, int(WorkspacePlan::kFfnHidden), d_swiglu, d_sx,
-                                       d_a8, d_sums);
-                }
+                launch_swiglu_a8_policy(stream_.handle, d_gate_up, m, int(WorkspacePlan::kFfnHidden),
+                                        use_fused, d_swiglu, d_swiglu_peaks, d_sx, d_a8, d_sums);
             }
             project(lw.down_codes, lw.down_meta, reinterpret_cast<const uint32_t *>(d_a8),
                     WorkspacePlan::kFfnHidden / 4, d_sums, WorkspacePlan::kFfnHidden / 256, d_sx,
@@ -1205,162 +1183,229 @@ public:
         return idx[0];
     }
 
+    enum class DecodeOp {
+        Embed,
+        InNorm,
+        Qkvg,
+        QkvRope,
+        Attn,
+        Splitk,
+        A8,
+        OProj,
+        PostAttn,
+        GateUp,
+        Swiglu,
+        Down,
+        PostFfn,
+        LmHead,
+        Epilogue
+    };
+
+    template <typename OpRunner>
+    void run_decode_layer(int i, AttentionSplits splits, const ScratchViews &sv,
+                          OpRunner &&run) const {
+        auto *self = const_cast<MuseEngine *>(this);
+        const auto &lw = layers_[size_t(i)];
+        const bool local = (i % 4) != 3;
+        const int slots = local ? plan_.ring : plan_.capacity;
+        const int layer_splits = local ? splits.local : splits.global;
+        const int layer_seg = local ? 0 : splits.global_seg;
+        __half *k_cache = self->kv_ptr(i, false);
+        __half *v_cache = self->kv_ptr(i, true);
+
+        if (i == 0) {
+            run(DecodeOp::InNorm, 1, [&] {
+                hipLaunchKernelGGL(batched_rmsnorm_a8, dim3(1), dim3(256), 0, stream_.handle, sv.x,
+                                   lw.in_norm, 1, int(WorkspacePlan::kHidden), 1e-5f, true, sv.norm,
+                                   sv.sx, sv.a8, sv.sums);
+            });
+        }
+        run(DecodeOp::Qkvg, 1, [&] {
+            self->project(lw.qkvg_codes, lw.qkvg_meta, reinterpret_cast<const uint32_t *>(sv.a8),
+                          WorkspacePlan::kHidden / 4, sv.sums, WorkspacePlan::kHidden / 256, sv.sx,
+                          1, 8704, WorkspacePlan::kHidden, sv.qkvg, 8704);
+        });
+        if (!local && kv_mode_ == KvMode::GlobalQ4) {
+            KvQ4Group *k_q4 = self->kv_global_q4_ptr(i, false);
+            KvQ4Group *v_q4 = self->kv_global_q4_ptr(i, true);
+            run(DecodeOp::QkvRope, 1, [&] {
+                hipLaunchKernelGGL(qkv_norm_kv_write_global_q4_devpos, dim3(36, 1), dim3(64), 0,
+                                   stream_.handle, sv.qkvg, sv.q, k_q4, v_q4, sv.decode_pos);
+            });
+            run(DecodeOp::Attn, 1, [&] {
+                self->attend(sv.q, k_q4, v_q4, sv.qkvg, sv.attn_out, sv.pm, sv.pl, sv.po, 0, 1,
+                             sv.decode_pos, slots, local, layer_splits, false, false, layer_seg);
+            });
+        } else {
+            run(DecodeOp::QkvRope, 1, [&] {
+                hipLaunchKernelGGL(qkv_norm_rope_kv_write_devpos, dim3(36, 1), dim3(64), 0,
+                                   stream_.handle, sv.qkvg, sv.q, k_cache, v_cache, sv.decode_pos,
+                                   sv.rope_freq, slots, local);
+            });
+            run(DecodeOp::Attn, 1, [&] {
+                self->attend(sv.q, k_cache, v_cache, sv.qkvg, sv.attn_out, sv.pm, sv.pl, sv.po, 0,
+                             1, sv.decode_pos, slots, local, layer_splits);
+            });
+        }
+        if (fuse_decode_attention(layer_splits)) {
+            run(DecodeOp::Splitk, 1, [&] {
+                self->finish_decode_attention(layer_splits, sv.pm, sv.pl, sv.po, sv.qkvg,
+                                              sv.attn_out, sv.sx, sv.a8, sv.sums);
+            });
+        } else {
+            if (layer_splits > 1) {
+                run(DecodeOp::Splitk, 1, [&] {
+                    self->reduce_decode_attention(layer_splits, sv.pm, sv.pl, sv.po, sv.qkvg,
+                                                  sv.attn_out);
+                });
+            }
+            run(DecodeOp::A8, 1, [&] {
+                hipLaunchKernelGGL(attention_a8, dim3(1), dim3(kAttentionA8Threads), 0,
+                                   stream_.handle, sv.attn_out, sv.sx, sv.a8, sv.sums);
+            });
+        }
+        run(DecodeOp::OProj, 1, [&] {
+            self->project(lw.o_codes, lw.o_meta, reinterpret_cast<const uint32_t *>(sv.a8),
+                          4096 / 4, sv.sums, 4096 / 256, sv.sx, 1, WorkspacePlan::kHidden, 4096,
+                          sv.o_out, WorkspacePlan::kHidden);
+        });
+        if (lora_ != nullptr) {
+            run(DecodeOp::OProj, 2, [&] {
+                self->launch_lora_proj(sv.attn_out, lora_->o_a(i), lora_->o_b_t(i), sv.o_out, 1u,
+                                       unsigned(WorkspacePlan::kHidden), 4096u);
+            });
+        }
+        run(DecodeOp::PostAttn, 1, [&] {
+            hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(1), dim3(kNormThreads), 0,
+                               stream_.handle, sv.o_out, lw.post_attn_norm, sv.x, lw.pre_ffn_norm,
+                               1, 1e-8f, 1e-5f, true, sv.sx, sv.a8, sv.sums);
+        });
+
+        run(DecodeOp::GateUp, 1, [&] {
+            self->project(lw.gate_up_codes, lw.gate_up_meta,
+                          reinterpret_cast<const uint32_t *>(sv.a8), WorkspacePlan::kHidden / 4,
+                          sv.sums, WorkspacePlan::kHidden / 256, sv.sx, 1,
+                          WorkspacePlan::kGateUpCols, WorkspacePlan::kHidden, sv.gate_up,
+                          WorkspacePlan::kGateUpCols);
+        });
+        run(DecodeOp::Swiglu, 2, [&] {
+            launch_swiglu_a8(stream_.handle, sv.gate_up, 1, WorkspacePlan::kFfnHidden, sv.swiglu,
+                             sv.swiglu_peaks, sv.sx, sv.a8, sv.sums);
+        });
+        run(DecodeOp::Down, 1, [&] {
+            self->project(lw.down_codes, lw.down_meta, reinterpret_cast<const uint32_t *>(sv.a8),
+                          WorkspacePlan::kFfnHidden / 4, sv.sums, WorkspacePlan::kFfnHidden / 256,
+                          sv.sx, 1, WorkspacePlan::kHidden, WorkspacePlan::kFfnHidden, sv.down,
+                          WorkspacePlan::kHidden);
+        });
+        if (lora_ != nullptr) {
+            run(DecodeOp::Down, 2, [&] {
+                self->launch_lora_proj(sv.swiglu, lora_->down_a(i), lora_->down_b_t(i), sv.down, 1u,
+                                       unsigned(WorkspacePlan::kHidden),
+                                       unsigned(WorkspacePlan::kFfnHidden));
+            });
+        }
+
+        const float *next_w = (i + 1 < int(WorkspacePlan::kLayers))
+                                  ? layers_[size_t(i + 1)].in_norm
+                                  : final_norm_;
+        const bool next_centered = (i + 1 < int(WorkspacePlan::kLayers));
+        run(DecodeOp::PostFfn, 1, [&] {
+            hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(1), dim3(kNormThreads), 0,
+                               stream_.handle, sv.down, lw.post_ffn_norm, sv.x, next_w, 1, 1e-8f,
+                               1e-5f, next_centered, sv.sx, sv.a8, sv.sums);
+        });
+    }
+
+    template <typename OpRunner>
+    void run_decode_step(AttentionSplits splits, const SamplerConfig &sampler,
+                         bool can_use_fused_greedy, OpRunner &&run) const {
+        const auto sv = scratch_views();
+        run(DecodeOp::Embed, 1, [&] {
+            if (lora_ != nullptr && lora_->has_embed()) {
+                hipLaunchKernelGGL(embed_lookup_lora_norm, dim3(1), dim3(256), 0, stream_.handle,
+                                   embed_codes_, embed_meta_, sv.decode_tok, lora_->embed_a(),
+                                   lora_->embed_b_t(), lora_->rank(), lora_scale_, 1,
+                                   int(WorkspacePlan::kHidden), sv.x);
+            } else {
+                hipLaunchKernelGGL(embed_lookup_norm, dim3(1), dim3(256), 0, stream_.handle,
+                                   embed_codes_, embed_meta_, sv.decode_tok, 1,
+                                   int(WorkspacePlan::kHidden), sv.x);
+            }
+        });
+
+        for (int i = 0; i < int(WorkspacePlan::kLayers); ++i)
+            run_decode_layer(i, splits, sv, run);
+
+        if (can_use_fused_greedy) {
+            run(DecodeOp::LmHead, 2, [&] {
+                int num_blocks = (vocab + 15) / 16;
+                hipLaunchKernelGGL(tiled_lm_head_greedy_stage1, dim3(num_blocks), dim3(128), 0,
+                                   stream_.handle, lm_head_codes_, lm_head_meta_,
+                                   reinterpret_cast<const uint32_t *>(sv.a8), sv.sums, sv.sx, vocab,
+                                   d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>());
+                hipLaunchKernelGGL(greedy_stage2, dim3(1), dim3(256), 0, stream_.handle,
+                                   d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>(),
+                                   num_blocks, sv.out_id, nullptr);
+            });
+        } else {
+            run(DecodeOp::LmHead, 4, [&] {
+                launch_projection<kProjectionRows>(
+                    stream_.handle, lm_head_codes_, lm_head_meta_,
+                    reinterpret_cast<const uint32_t *>(sv.a8), WorkspacePlan::kHidden / 4, sv.sums,
+                    WorkspacePlan::kHidden / 256, sv.sx, 1, vocab, WorkspacePlan::kHidden,
+                    sv.logits, vocab);
+                hipLaunchKernelGGL(apply_softcap, dim3((vocab + 255) / 256), dim3(256), 0,
+                                   stream_.handle, sv.logits, size_t(vocab));
+                if (sampler.temperature <= 0.0f || sampler.top_k == 1) {
+                    int num_blocks = (vocab + 255) / 256;
+                    hipLaunchKernelGGL(logits_argmax_stage1, dim3(num_blocks), dim3(256), 0,
+                                       stream_.handle, sv.logits, vocab, d_sample_vals_.as<float>(),
+                                       d_sample_ids_.as<int32_t>());
+                    hipLaunchKernelGGL(greedy_stage2, dim3(1), dim3(256), 0, stream_.handle,
+                                       d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>(),
+                                       num_blocks, sv.out_id, nullptr);
+                } else {
+                    constexpr int kStage1Blocks = 64;
+                    hipLaunchKernelGGL(HIP_KERNEL_NAME(topk_stage1<64>), dim3(kStage1Blocks),
+                                       dim3(256), 0, stream_.handle, sv.logits, vocab,
+                                       sampler.top_k, d_sample_vals_.as<float>(),
+                                       d_sample_ids_.as<int32_t>());
+                    hipLaunchKernelGGL(topk_topp_sample_stage2, dim3(1), dim3(256), 0,
+                                       stream_.handle, d_sample_vals_.as<float>(),
+                                       d_sample_ids_.as<int32_t>(), kStage1Blocks * sampler.top_k,
+                                       sampler.top_k, sampler.temperature, sampler.top_p,
+                                       sv.rng_state, sv.out_id);
+                }
+            });
+        }
+
+        run(DecodeOp::Epilogue, 1, [&] {
+            hipLaunchKernelGGL(decode_step_epilogue, dim3(1), dim3(1), 0, stream_.handle,
+                               sv.decode_pos, sv.decode_tok, sv.out_id, mapped_token_);
+        });
+    }
+
     // Enqueue 1 full M=1 decode step + GPU sampling + epilogue using only device-resident buffers.
     // Must contain zero host allocations, zero host-device copies, and zero stream synchronizations
     // so it is safely capturable into a HIP Graph.
     void enqueue_decode_step(AttentionSplits splits, const SamplerConfig &sampler,
                              bool can_use_fused_greedy) {
-        int32_t *d_decode_pos = scratch_ptr<int32_t>(ws_.off_decode_pos);
-        int32_t *d_decode_tok = scratch_ptr<int32_t>(ws_.off_decode_tok);
-        const double *d_rope_freq = scratch_ptr<double>(ws_.off_rope_freq);
-
-        float *d_x = scratch_ptr<float>(ws_.off_x);
-        float *d_norm = scratch_ptr<float>(ws_.off_norm_out);
-        int8_t *d_a8 = scratch_ptr<int8_t>(ws_.off_a8_codes);
-        int32_t *d_sums = scratch_ptr<int32_t>(ws_.off_a8_sums);
-        float *d_sx = scratch_ptr<float>(ws_.off_a8_sx);
-
-        float *d_qkvg = scratch_ptr<float>(ws_.off_qkvg);
-        float *d_q = scratch_ptr<float>(ws_.off_q);
-        float *d_attn_out = scratch_ptr<float>(ws_.off_attn_out);
-        float *d_pm = scratch_ptr<float>(ws_.off_splitk_m);
-        float *d_pl = scratch_ptr<float>(ws_.off_splitk_l);
-        float *d_po = scratch_ptr<float>(ws_.off_splitk_o);
-        float *d_o_out = scratch_ptr<float>(ws_.off_o_out);
-
-        float *d_gate_up = scratch_ptr<float>(ws_.off_gate_up);
-        float *d_swiglu = scratch_ptr<float>(ws_.off_swiglu);
-        float *d_swiglu_peaks = scratch_ptr<float>(ws_.off_swiglu_peaks);
-        float *d_down = scratch_ptr<float>(ws_.off_down);
-        float *d_logits = scratch_ptr<float>(ws_.off_logits);
-        int32_t *d_out_id = scratch_ptr<int32_t>(ws_.off_out_id);
-
-        if (lora_ != nullptr && lora_->has_embed()) {
-            hipLaunchKernelGGL(embed_lookup_lora_norm, dim3(1), dim3(256), 0, stream_.handle,
-                               embed_codes_, embed_meta_, d_decode_tok, lora_->embed_a(),
-                               lora_->embed_b_t(), lora_->rank(), lora_scale_, 1,
-                               int(WorkspacePlan::kHidden), d_x);
-        } else {
-            hipLaunchKernelGGL(embed_lookup_norm, dim3(1), dim3(256), 0, stream_.handle,
-                               embed_codes_, embed_meta_, d_decode_tok, 1,
-                               int(WorkspacePlan::kHidden), d_x);
-        }
-        hipLaunchKernelGGL(batched_rmsnorm_a8, dim3(1), dim3(256), 0, stream_.handle, d_x,
-                           layers_[0].in_norm, 1, int(WorkspacePlan::kHidden), 1e-5f, true, d_norm,
-                           d_sx, d_a8, d_sums);
-
-        for (int i = 0; i < int(WorkspacePlan::kLayers); ++i) {
-            const auto &lw = layers_[size_t(i)];
-            bool local = (i % 4) != 3;
-            int slots = local ? plan_.ring : plan_.capacity;
-            int layer_splits = local ? splits.local : splits.global;
-            int layer_seg = local ? 0 : splits.global_seg;
-            __half *k_cache = kv_ptr(i, false);
-            __half *v_cache = kv_ptr(i, true);
-
-            project(lw.qkvg_codes, lw.qkvg_meta, reinterpret_cast<const uint32_t *>(d_a8),
-                    WorkspacePlan::kHidden / 4, d_sums, WorkspacePlan::kHidden / 256, d_sx, 1,
-                    8704, WorkspacePlan::kHidden, d_qkvg, 8704);
-            if (!local && kv_mode_ == KvMode::GlobalQ4) {
-                KvQ4Group *k_q4 = kv_global_q4_ptr(i, false);
-                KvQ4Group *v_q4 = kv_global_q4_ptr(i, true);
-                hipLaunchKernelGGL(qkv_norm_kv_write_global_q4_devpos, dim3(36, 1), dim3(64), 0,
-                                   stream_.handle, d_qkvg, d_q, k_q4, v_q4, d_decode_pos);
-                attend(d_q, k_q4, v_q4, d_qkvg, d_attn_out, d_pm, d_pl, d_po, 0, 1, d_decode_pos, slots,
-                       local, layer_splits, false, false, layer_seg);
-            } else {
-                hipLaunchKernelGGL(qkv_norm_rope_kv_write_devpos, dim3(36, 1), dim3(64), 0,
-                                   stream_.handle, d_qkvg, d_q, k_cache, v_cache, d_decode_pos,
-                                   d_rope_freq, slots, local);
-                attend(d_q, k_cache, v_cache, d_qkvg, d_attn_out, d_pm, d_pl, d_po, 0, 1, d_decode_pos,
-                       slots, local, layer_splits);
-            }
-            finish_decode_attention(layer_splits, d_pm, d_pl, d_po, d_qkvg, d_attn_out,
-                                    d_sx, d_a8, d_sums);
-            project(lw.o_codes, lw.o_meta, reinterpret_cast<const uint32_t *>(d_a8), 4096 / 4,
-                    d_sums, 4096 / 256, d_sx, 1, WorkspacePlan::kHidden, 4096, d_o_out,
-                    WorkspacePlan::kHidden);
-            if (lora_ != nullptr) {
-                launch_lora_proj(d_attn_out, lora_->o_a(i), lora_->o_b_t(i), d_o_out, 1u,
-                                 unsigned(WorkspacePlan::kHidden), 4096u);
-            }
-            hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(1), dim3(kNormThreads), 0,
-                               stream_.handle, d_o_out, lw.post_attn_norm, d_x, lw.pre_ffn_norm, 1,
-                               1e-8f, 1e-5f, true, d_sx, d_a8, d_sums);
-
-            project(lw.gate_up_codes, lw.gate_up_meta, reinterpret_cast<const uint32_t *>(d_a8),
-                    WorkspacePlan::kHidden / 4, d_sums, WorkspacePlan::kHidden / 256, d_sx, 1,
-                    WorkspacePlan::kGateUpCols, WorkspacePlan::kHidden, d_gate_up,
-                    WorkspacePlan::kGateUpCols);
-            launch_swiglu_a8(stream_.handle, d_gate_up, 1, WorkspacePlan::kFfnHidden,
-                              d_swiglu, d_swiglu_peaks, d_sx, d_a8, d_sums);
-            project(lw.down_codes, lw.down_meta, reinterpret_cast<const uint32_t *>(d_a8),
-                    WorkspacePlan::kFfnHidden / 4, d_sums, WorkspacePlan::kFfnHidden / 256, d_sx, 1,
-                    WorkspacePlan::kHidden, WorkspacePlan::kFfnHidden, d_down,
-                    WorkspacePlan::kHidden);
-            if (lora_ != nullptr) {
-                launch_lora_proj(d_swiglu, lora_->down_a(i), lora_->down_b_t(i), d_down, 1u,
-                                 unsigned(WorkspacePlan::kHidden),
-                                 unsigned(WorkspacePlan::kFfnHidden));
-            }
-
-            const float *next_w = (i + 1 < int(WorkspacePlan::kLayers))
-                                      ? layers_[size_t(i + 1)].in_norm
-                                      : final_norm_;
-            bool next_centered = (i + 1 < int(WorkspacePlan::kLayers));
-            hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(1), dim3(kNormThreads), 0,
-                               stream_.handle, d_down, lw.post_ffn_norm, d_x, next_w, 1, 1e-8f, 1e-5f,
-                               next_centered, d_sx, d_a8, d_sums);
-        }
-
-        if (can_use_fused_greedy) {
-            int num_blocks = (vocab + 15) / 16;
-            hipLaunchKernelGGL(tiled_lm_head_greedy_stage1, dim3(num_blocks), dim3(128), 0,
-                               stream_.handle, lm_head_codes_, lm_head_meta_,
-                               reinterpret_cast<const uint32_t *>(d_a8), d_sums, d_sx, vocab,
-                               d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>());
-            hipLaunchKernelGGL(greedy_stage2, dim3(1), dim3(256), 0, stream_.handle,
-                               d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>(), num_blocks,
-                               d_out_id, nullptr);
-        } else {
-            launch_projection<kProjectionRows>(stream_.handle, lm_head_codes_, lm_head_meta_,
-                              reinterpret_cast<const uint32_t *>(d_a8), WorkspacePlan::kHidden / 4,
-                              d_sums, WorkspacePlan::kHidden / 256, d_sx, 1, vocab,
-                              WorkspacePlan::kHidden, d_logits, vocab);
-            hipLaunchKernelGGL(apply_softcap, dim3((vocab + 255) / 256), dim3(256), 0,
-                               stream_.handle, d_logits, size_t(vocab));
-            if (sampler.temperature <= 0.0f || sampler.top_k == 1) {
-                int num_blocks = (vocab + 255) / 256;
-                hipLaunchKernelGGL(logits_argmax_stage1, dim3(num_blocks), dim3(256), 0,
-                                   stream_.handle, d_logits, vocab, d_sample_vals_.as<float>(),
-                                   d_sample_ids_.as<int32_t>());
-                hipLaunchKernelGGL(greedy_stage2, dim3(1), dim3(256), 0, stream_.handle,
-                                   d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>(),
-                                   num_blocks, d_out_id, nullptr);
-            } else {
-                constexpr int kStage1Blocks = 64;
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(topk_stage1<64>), dim3(kStage1Blocks), dim3(256),
-                                   0, stream_.handle, d_logits, vocab, sampler.top_k,
-                                   d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>());
-                hipLaunchKernelGGL(topk_topp_sample_stage2, dim3(1), dim3(256), 0, stream_.handle,
-                                   d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>(),
-                                   kStage1Blocks * sampler.top_k, sampler.top_k, sampler.temperature,
-                                   sampler.top_p, scratch_ptr<uint64_t>(ws_.off_rng_state),
-                                   d_out_id);
-            }
-        }
-
-        hipLaunchKernelGGL(decode_step_epilogue, dim3(1), dim3(1), 0, stream_.handle, d_decode_pos,
-                           d_decode_tok, d_out_id, mapped_token_);
+        int launches = 0;
+        run_decode_step(splits, sampler, can_use_fused_greedy,
+                        [&](DecodeOp, int count, auto &&fn) {
+                            launches += count;
+                            fn();
+                        });
+        last_decode_launches_ = launches;
     }
 
-    int decode_step_launch_count(AttentionSplits splits, bool can_use_fused_greedy) const {
-        auto separate_reduce = [&](int n) { return n > 1 && !fuse_decode_attention(n); };
-        int extra_splitk = (separate_reduce(splits.local) ? int(WorkspacePlan::kLocalLayers) : 0) +
-                           (separate_reduce(splits.global) ? int(WorkspacePlan::kGlobalLayers) : 0);
-        int lm_launches = can_use_fused_greedy ? 2 : 4;
-        int extra_lora = (lora_ != nullptr) ? (52 * 4) : 0;
-        return 2 + 52 * 11 + extra_splitk + lm_launches + extra_lora + 1;
+    int count_decode_step_launches(AttentionSplits splits, const SamplerConfig &sampler,
+                                   bool can_use_fused_greedy) const {
+        int launches = 0;
+        run_decode_step(splits, sampler, can_use_fused_greedy,
+                        [&](DecodeOp, int count, auto &&) { launches += count; });
+        return launches;
     }
 
     bool run_decode_device_step(int pos, const SamplerConfig &sampler) {
@@ -1378,38 +1423,21 @@ public:
                            lora_scale_};
 
         if (hip_graph_enabled_ && !hip_graph_failed_) {
-            if (!decode_graph_exec_ || decode_graph_key_ != key) {
+            if (!decode_graph_.valid() || decode_graph_key_ != key) {
                 invalidate_graph();
-                hipGraph_t graph = nullptr;
-                hipError_t err =
-                    hipStreamBeginCapture(stream_.handle, hipStreamCaptureModeThreadLocal);
-                if (err == hipSuccess) {
-                    enqueue_decode_step(splits, sampler, can_fused_greedy);
-                    err = hipStreamEndCapture(stream_.handle, &graph);
-                }
-                if (err == hipSuccess && graph != nullptr) {
-                    err = hipGraphInstantiate(&decode_graph_exec_, graph, nullptr, nullptr, 0);
-                    (void)hipGraphDestroy(graph);
-                    graph = nullptr;
-                } else if (graph != nullptr) {
-                    (void)hipGraphDestroy(graph);
-                    graph = nullptr;
-                }
-                if (err != hipSuccess || !decode_graph_exec_) {
-                    invalidate_graph();
+                if (!decode_graph_.capture(stream_.handle, [&]() {
+                        enqueue_decode_step(splits, sampler, can_fused_greedy);
+                    })) {
                     hip_graph_failed_ = true;
-                    (void)hipGetLastError();
                     enqueue_decode_step(splits, sampler, can_fused_greedy);
                     return !can_fused_greedy;
                 }
                 decode_graph_key_ = key;
                 ++graph_captures_;
             }
-            hipError_t lerr = hipGraphLaunch(decode_graph_exec_, stream_.handle);
-            if (lerr != hipSuccess) {
+            if (!decode_graph_.launch(stream_.handle)) {
                 invalidate_graph();
                 hip_graph_failed_ = true;
-                (void)hipGetLastError();
                 enqueue_decode_step(splits, sampler, can_fused_greedy);
                 return !can_fused_greedy;
             }
@@ -1442,18 +1470,24 @@ public:
 
     SessionCache::State snapshot(const DFlashDrafter *drafter = nullptr,
                                  KvTransfer *transfer = nullptr) {
-        SessionCache::State state{prefix_, {}, 0, rng_seed_, rng_initialized_, 0, {}, {}};
+        SessionCache::State state{prefix_, {}, 0, rng_seed_, rng_initialized_, 0, {}, {},
+                                  PayloadResidency::None, PayloadResidency::None};
         bool need_sync = false;
         const bool l1_active = (transfer && transfer->vram_capacity() > 0);
-        if (prefix_.has_logits() && !l1_active) {
-            state.logits.resize(vocab);
-            HIP(hipMemcpyAsync(state.logits.data(), scratch_ptr<float>(ws_.off_logits),
-                               vocab * sizeof(float), hipMemcpyDeviceToHost, stream_.handle));
-            need_sync = true;
+        if (prefix_.has_logits()) {
+            if (l1_active) {
+                state.logits_residency = PayloadResidency::DeviceResident;
+            } else {
+                state.logits.resize(vocab);
+                state.logits_residency = PayloadResidency::Host;
+                HIP(hipMemcpyAsync(state.logits.data(), scratch_ptr<float>(ws_.off_logits),
+                                   vocab * sizeof(float), hipMemcpyDeviceToHost, stream_.handle));
+                need_sync = true;
+            }
         }
         if (rng_initialized_) {
-            HIP(hipMemcpyAsync(&state.rng, scratch_ptr<uint64_t>(ws_.off_rng_state), sizeof(state.rng),
-                               hipMemcpyDeviceToHost, stream_.handle));
+            HIP(hipMemcpyAsync(&state.rng, scratch_ptr<uint64_t>(ws_.off_rng_state),
+                               sizeof(state.rng), hipMemcpyDeviceToHost, stream_.handle));
             need_sync = true;
         }
         if (need_sync)
@@ -1462,11 +1496,14 @@ public:
             drafter->ctx_len() == prefix_.position() && drafter->ctx_len() > 0) {
             state.assistant_ctx_len = drafter->ctx_len();
             state.assistant_revision = drafter->revision();
-            // When an L1 HBM2 cache pool is active, let SessionCache::save copy D2D into L1
-            // (and demote to L2 Host RAM automatically only when L1 cannot fit it).
-            if (!l1_active) {
+            // When an L1 HBM2 cache pool is active, SessionCache::save copies D2D into L1
+            // (and demotes to L2 Host RAM automatically only when L1 cannot fit it).
+            if (l1_active) {
+                state.assistant_residency = PayloadResidency::DeviceResident;
+            } else {
                 state.assistant_kv.resize(transfer->assistant_bytes(state.assistant_ctx_len));
                 transfer->copy_assistant(state.assistant_ctx_len, state.assistant_kv.data(), false);
+                state.assistant_residency = PayloadResidency::Host;
             }
         }
         return state;
@@ -1474,22 +1511,23 @@ public:
 
     void restore_snapshot(const SessionCache::State &state, DFlashDrafter *drafter = nullptr,
                           KvTransfer *transfer = nullptr) {
-        const bool l1_active = (transfer && transfer->vram_capacity() > 0);
         bool need_sync = false;
         if (state.prefix.has_logits()) {
-            if (state.logits.empty() && l1_active) {
+            if (state.logits_residency == PayloadResidency::DeviceResident) {
                 // Logits were already restored straight into GPU scratch via L1 D2D.
-            } else {
+            } else if (state.logits_residency == PayloadResidency::Host) {
                 if (state.logits.size() != vocab)
                     throw std::invalid_argument("invalid logits");
                 HIP(hipMemcpyAsync(scratch_ptr<float>(ws_.off_logits), state.logits.data(),
                                    vocab * sizeof(float), hipMemcpyHostToDevice, stream_.handle));
                 need_sync = true;
+            } else {
+                throw std::invalid_argument("missing logits payload residency");
             }
         }
         if (state.initialized) {
-            HIP(hipMemcpyAsync(scratch_ptr<uint64_t>(ws_.off_rng_state), &state.rng, sizeof(state.rng),
-                               hipMemcpyHostToDevice, stream_.handle));
+            HIP(hipMemcpyAsync(scratch_ptr<uint64_t>(ws_.off_rng_state), &state.rng,
+                               sizeof(state.rng), hipMemcpyHostToDevice, stream_.handle));
             need_sync = true;
         }
         if (need_sync)
@@ -1504,10 +1542,11 @@ public:
                 transfer && transfer->has_assistant() &&
                 state.assistant_ctx_len == state.prefix.position() &&
                 state.assistant_ctx_len > 0 && state.assistant_revision == drafter->revision();
-            if (assistant_meta_ok && state.assistant_kv.empty() && l1_active) {
+            if (assistant_meta_ok &&
+                state.assistant_residency == PayloadResidency::DeviceResident) {
                 // Assistant ring was already restored straight from L1 VRAM slab via D2D.
                 drafter->set_ctx_len(state.assistant_ctx_len);
-            } else if (assistant_meta_ok && !state.assistant_kv.empty() &&
+            } else if (assistant_meta_ok && state.assistant_residency == PayloadResidency::Host &&
                        state.assistant_kv.size() ==
                            transfer->assistant_bytes(state.assistant_ctx_len)) {
                 transfer->copy_assistant(state.assistant_ctx_len,
@@ -1626,7 +1665,7 @@ public:
                 (use_gpu_sampler && hip_graph_enabled_ && !hip_graph_failed_ &&
                  stats->graph_replays > 0)
                     ? 1
-                    : decode_step_launch_count(last_splits, is_greedy);
+                    : count_decode_step_launches(last_splits, sampler, is_greedy);
             size_t free_vram = 0, total_vram = 0;
             HIP(hipMemGetInfo(&free_vram, &total_vram));
             peak_vram_bytes_ = std::max(peak_vram_bytes_, total_vram - free_vram);
@@ -1660,33 +1699,13 @@ public:
             return double(ms) * 1000.0;
         };
 
-        int32_t *d_decode_pos = scratch_ptr<int32_t>(ws_.off_decode_pos);
-        int32_t *d_decode_tok = scratch_ptr<int32_t>(ws_.off_decode_tok);
-        const double *d_rope_freq = scratch_ptr<double>(ws_.off_rope_freq);
+        const auto sv = scratch_views();
         int32_t h_pos = int32_t(pos);
         int32_t h_id = int32_t(token_id);
-        HIP(hipMemcpyAsync(d_decode_pos, &h_pos, sizeof(int32_t), hipMemcpyHostToDevice,
+        HIP(hipMemcpyAsync(sv.decode_pos, &h_pos, sizeof(int32_t), hipMemcpyHostToDevice,
                            stream_.handle));
-        HIP(hipMemcpyAsync(d_decode_tok, &h_id, sizeof(int32_t), hipMemcpyHostToDevice,
+        HIP(hipMemcpyAsync(sv.decode_tok, &h_id, sizeof(int32_t), hipMemcpyHostToDevice,
                            stream_.handle));
-
-        float *d_x = scratch_ptr<float>(ws_.off_x);
-        float *d_norm = scratch_ptr<float>(ws_.off_norm_out);
-        int8_t *d_a8 = scratch_ptr<int8_t>(ws_.off_a8_codes);
-        int32_t *d_sums = scratch_ptr<int32_t>(ws_.off_a8_sums);
-        float *d_sx = scratch_ptr<float>(ws_.off_a8_sx);
-        float *d_qkvg = scratch_ptr<float>(ws_.off_qkvg);
-        float *d_q = scratch_ptr<float>(ws_.off_q);
-        float *d_attn_out = scratch_ptr<float>(ws_.off_attn_out);
-        float *d_pm = scratch_ptr<float>(ws_.off_splitk_m);
-        float *d_pl = scratch_ptr<float>(ws_.off_splitk_l);
-        float *d_po = scratch_ptr<float>(ws_.off_splitk_o);
-        float *d_o_out = scratch_ptr<float>(ws_.off_o_out);
-        float *d_gate_up = scratch_ptr<float>(ws_.off_gate_up);
-        float *d_swiglu = scratch_ptr<float>(ws_.off_swiglu);
-        float *d_swiglu_peaks = scratch_ptr<float>(ws_.off_swiglu_peaks);
-        float *d_down = scratch_ptr<float>(ws_.off_down);
-        int32_t *d_out_id = scratch_ptr<int32_t>(ws_.off_out_id);
 
         constexpr int kOpRepeats = 5;
         auto avg_op = [&](auto fn) -> double {
@@ -1699,102 +1718,37 @@ public:
         };
 
         prof.embed_us = avg_op([&] {
-            hipLaunchKernelGGL(embed_lookup_norm, dim3(1), dim3(256), 0, stream_.handle,
-                               embed_codes_, embed_meta_, d_decode_tok, 1,
-                               int(WorkspacePlan::kHidden), d_x);
+            if (lora_ != nullptr && lora_->has_embed()) {
+                hipLaunchKernelGGL(embed_lookup_lora_norm, dim3(1), dim3(256), 0, stream_.handle,
+                                   embed_codes_, embed_meta_, sv.decode_tok, lora_->embed_a(),
+                                   lora_->embed_b_t(), lora_->rank(), lora_scale_, 1,
+                                   int(WorkspacePlan::kHidden), sv.x);
+            } else {
+                hipLaunchKernelGGL(embed_lookup_norm, dim3(1), dim3(256), 0, stream_.handle,
+                                   embed_codes_, embed_meta_, sv.decode_tok, 1,
+                                   int(WorkspacePlan::kHidden), sv.x);
+            }
         });
 
         auto profile_layer = [&](int layer_idx) -> LayerOpProfile {
             LayerOpProfile lp{};
-            const auto &lw = layers_[size_t(layer_idx)];
-            bool local = (layer_idx % 4) != 3;
-            int slots = local ? plan_.ring : plan_.capacity;
-            __half *k_cache = kv_ptr(layer_idx, false);
-            __half *v_cache = kv_ptr(layer_idx, true);
-            int splits = local ? prof.op_splits.local : prof.op_splits.global;
-            int seg_keys = local ? 0 : prof.op_splits.global_seg;
-
-            if (layer_idx == 0) {
-                lp.in_norm_us = avg_op([&] {
-                    hipLaunchKernelGGL(batched_rmsnorm_a8, dim3(1), dim3(256), 0, stream_.handle,
-                                       d_x, lw.in_norm, 1, int(WorkspacePlan::kHidden), 1e-5f, true,
-                                       d_norm, d_sx, d_a8, d_sums);
-                });
-            }
-            lp.qkvg_us = avg_op([&] {
-                project(lw.qkvg_codes, lw.qkvg_meta, reinterpret_cast<const uint32_t *>(d_a8),
-                        WorkspacePlan::kHidden / 4, d_sums, WorkspacePlan::kHidden / 256, d_sx, 1,
-                        8704, WorkspacePlan::kHidden, d_qkvg, 8704);
-            });
-            lp.qkv_rope_us = avg_op([&] {
-                if (!local && kv_mode_ == KvMode::GlobalQ4) {
-                    hipLaunchKernelGGL(qkv_norm_kv_write_global_q4_devpos, dim3(36, 1), dim3(64), 0,
-                                       stream_.handle, d_qkvg, d_q, kv_global_q4_ptr(layer_idx, false),
-                                       kv_global_q4_ptr(layer_idx, true), d_decode_pos);
-                } else {
-                    hipLaunchKernelGGL(qkv_norm_rope_kv_write_devpos, dim3(36, 1), dim3(64), 0,
-                                       stream_.handle, d_qkvg, d_q, k_cache, v_cache, d_decode_pos,
-                                       d_rope_freq, slots, local);
+            run_decode_layer(layer_idx, prof.op_splits, sv, [&](DecodeOp op, int, auto &&fn) {
+                const double us = avg_op(fn);
+                switch (op) {
+                case DecodeOp::InNorm: lp.in_norm_us += us; break;
+                case DecodeOp::Qkvg: lp.qkvg_us += us; break;
+                case DecodeOp::QkvRope: lp.qkv_rope_us += us; break;
+                case DecodeOp::Attn: lp.attn_us += us; break;
+                case DecodeOp::Splitk: lp.splitk_us += us; break;
+                case DecodeOp::A8: lp.a8_us += us; break;
+                case DecodeOp::OProj: lp.o_us += us; break;
+                case DecodeOp::PostAttn: lp.post_attn_us += us; break;
+                case DecodeOp::GateUp: lp.gate_up_us += us; break;
+                case DecodeOp::Swiglu: lp.swiglu_us += us; break;
+                case DecodeOp::Down: lp.down_us += us; break;
+                case DecodeOp::PostFfn: lp.post_ffn_us += us; break;
+                default: break;
                 }
-            });
-            lp.attn_us = avg_op([&] {
-                if (!local && kv_mode_ == KvMode::GlobalQ4) {
-                    attend(d_q, kv_global_q4_ptr(layer_idx, false), kv_global_q4_ptr(layer_idx, true),
-                           d_qkvg, d_attn_out, d_pm, d_pl, d_po, 0, 1, d_decode_pos, slots, local,
-                           splits, false, false, seg_keys);
-                } else {
-                    attend(d_q, k_cache, v_cache, d_qkvg, d_attn_out, d_pm, d_pl, d_po, 0, 1,
-                           d_decode_pos, slots, local, splits);
-                }
-            });
-            if (fuse_decode_attention(splits)) {
-                // Include quantization in splitk_us when it shares the launch.
-                lp.splitk_us = avg_op([&] {
-                    finish_decode_attention(splits, d_pm, d_pl, d_po, d_qkvg, d_attn_out,
-                                            d_sx, d_a8, d_sums);
-                });
-            } else {
-                if (splits > 1) {
-                    lp.splitk_us = avg_op([&] {
-                        reduce_decode_attention(splits, d_pm, d_pl, d_po, d_qkvg, d_attn_out);
-                    });
-                }
-                lp.a8_us = avg_op([&] {
-                    hipLaunchKernelGGL(attention_a8, dim3(1), dim3(kAttentionA8Threads), 0, stream_.handle,
-                                       d_attn_out, d_sx, d_a8, d_sums);
-                });
-            }
-            lp.o_us = avg_op([&] {
-                project(lw.o_codes, lw.o_meta, reinterpret_cast<const uint32_t *>(d_a8), 4096 / 4,
-                        d_sums, 4096 / 256, d_sx, 1, WorkspacePlan::kHidden, 4096, d_o_out,
-                        WorkspacePlan::kHidden);
-            });
-            lp.post_attn_us = avg_op([&] {
-                hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(1), dim3(kNormThreads), 0,
-                                   stream_.handle, d_o_out, lw.post_attn_norm, d_x, lw.pre_ffn_norm, 1,
-                                   1e-8f, 1e-5f, true, d_sx, d_a8, d_sums);
-            });
-            lp.gate_up_us = avg_op([&] {
-                project(lw.gate_up_codes, lw.gate_up_meta,
-                        reinterpret_cast<const uint32_t *>(d_a8), WorkspacePlan::kHidden / 4,
-                        d_sums, WorkspacePlan::kHidden / 256, d_sx, 1, WorkspacePlan::kGateUpCols,
-                        WorkspacePlan::kHidden, d_gate_up, WorkspacePlan::kGateUpCols);
-            });
-            lp.swiglu_us = avg_op([&] {
-                launch_swiglu_a8(stream_.handle, d_gate_up, 1, WorkspacePlan::kFfnHidden,
-                                  d_swiglu, d_swiglu_peaks, d_sx, d_a8, d_sums);
-            });
-            lp.down_us = avg_op([&] {
-                project(lw.down_codes, lw.down_meta, reinterpret_cast<const uint32_t *>(d_a8),
-                        WorkspacePlan::kFfnHidden / 4, d_sums, WorkspacePlan::kFfnHidden / 256,
-                        d_sx, 1, WorkspacePlan::kHidden, WorkspacePlan::kFfnHidden, d_down,
-                        WorkspacePlan::kHidden);
-            });
-            lp.post_ffn_us = avg_op([&] {
-                hipLaunchKernelGGL(batched_post_norm_res_pre_norm_a8, dim3(1), dim3(kNormThreads), 0,
-                                   stream_.handle, d_down, lw.post_ffn_norm, d_x,
-                                   layers_[size_t(layer_idx + 1)].in_norm, 1, 1e-8f, 1e-5f, true, d_sx,
-                                   d_a8, d_sums);
             });
             lp.sum_us = lp.in_norm_us + lp.qkvg_us + lp.qkv_rope_us + lp.attn_us + lp.splitk_us +
                         lp.a8_us + lp.o_us + lp.post_attn_us + lp.pre_ffn_us + lp.gate_up_us +
@@ -1809,11 +1763,11 @@ public:
             int num_blocks = (vocab + 15) / 16;
             hipLaunchKernelGGL(tiled_lm_head_greedy_stage1, dim3(num_blocks), dim3(128), 0,
                                stream_.handle, lm_head_codes_, lm_head_meta_,
-                               reinterpret_cast<const uint32_t *>(d_a8), d_sums, d_sx, vocab,
+                               reinterpret_cast<const uint32_t *>(sv.a8), sv.sums, sv.sx, vocab,
                                d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>());
             hipLaunchKernelGGL(greedy_stage2, dim3(1), dim3(256), 0, stream_.handle,
                                d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>(), num_blocks,
-                               d_out_id, nullptr);
+                               sv.out_id, nullptr);
         });
 
         prof.projected_52_op_ms =
@@ -1828,9 +1782,9 @@ public:
         SamplerConfig greedy_cfg{};
 
         // Re-seed device pos/tok and run one warmup step (which captures graph if enabled).
-        HIP(hipMemcpyAsync(d_decode_pos, &h_pos, sizeof(int32_t), hipMemcpyHostToDevice,
+        HIP(hipMemcpyAsync(sv.decode_pos, &h_pos, sizeof(int32_t), hipMemcpyHostToDevice,
                            stream_.handle));
-        HIP(hipMemcpyAsync(d_decode_tok, &h_id, sizeof(int32_t), hipMemcpyHostToDevice,
+        HIP(hipMemcpyAsync(sv.decode_tok, &h_id, sizeof(int32_t), hipMemcpyHostToDevice,
                            stream_.handle));
         run_decode_device_step(pos, greedy_cfg);
         HIP(hipStreamSynchronize(stream_.handle));
@@ -1855,7 +1809,7 @@ public:
         // The timed steps cover pos+1 through pos+steps, possibly crossing a graph boundary.
         prof.hip_graph = use_graph && !hip_graph_failed_;
         prof.launches_per_step =
-            prof.hip_graph ? 1 : decode_step_launch_count(splits_for(pos + steps), true);
+            prof.hip_graph ? 1 : last_decode_launches_;
 
         auto calc_stats = [](std::vector<double> v, double &mean, double &p50, double &p95) {
             double s = 0.0;
@@ -2096,314 +2050,239 @@ public:
         if (emit && !emit(anchor))
             limit = int(out.size());
 
-        std::vector<double> cycle_times_ms;
-        std::vector<double> step_times_ms;
-        int cycles = 0;
-        int total_proposed = 0;
-        int total_accepted = 0;
-        int total_bypass_steps = 0;
-        AdaptiveDraftPolicy policy(draft_block);
-        double sum_fwd_ms = 0.0;
-        double sum_head_ms = 0.0;
-        double sum_sel_ms = 0.0;
-        double sum_verify_ms = 0.0;
-        double sum_rollback_ms = 0.0;
+        SpeculativeScheduler scheduler(SpeculativeSchedulerConfig{
+            .draft_block = draft_block,
+            .chunk_size = plan_.chunk,
+            .capacity = plan_.capacity,
+            .has_assistant = (drafter != nullptr),
+            .adaptive_block = adaptive_block,
+            .lookup = lookup,
+            .cost_policy = cost_policy,
+        });
 
-        size_t layer_stride_u32 = ws_.kv_local_per_layer_kv_bytes / sizeof(uint32_t);
-        uint32_t *kv_local = static_cast<uint32_t *>(d_kv_.ptr);
+        struct MuseSpeculativeDriver {
+            MuseEngine &engine;
+            DFlashDrafter *drafter;
+            const SamplerConfig &sampler;
+            uint16_t *d_taps;
+            uint32_t *kv_local;
+            size_t layer_stride_u32;
+            bool gpu_timing;
+            double &total_commit_ms;
+            double sum_fwd_ms = 0.0;
+            double sum_head_ms = 0.0;
+            double sum_sel_ms = 0.0;
+            double sum_verify_ms = 0.0;
+            double sum_rollback_ms = 0.0;
+            Event ev_v0, ev_v1, ev_rb0, ev_rb1, ev_cm0, ev_cm1;
+            DFlashTimingEvents dev_ev{};
+            bool pending_rb_ev = false;
+            bool pending_cm_ev = false;
 
-        Event ev_v0, ev_v1, ev_rb0, ev_rb1, ev_cm0, ev_cm1;
-        DFlashTimingEvents dev_ev{};
-        bool pending_rb_ev = false;
-        bool pending_cm_ev = false;
-        auto event_ms = [](hipEvent_t a, hipEvent_t b) {
-            float ms = 0.0f;
-            HIP(hipEventElapsedTime(&ms, a, b));
-            return double(ms);
-        };
-        auto harvest_deferred = [&]() {
-            if (pending_rb_ev) {
-                sum_rollback_ms += event_ms(ev_rb0.handle, ev_rb1.handle);
-                pending_rb_ev = false;
+            static double event_ms(hipEvent_t a, hipEvent_t b) {
+                float ms = 0.0f;
+                HIP(hipEventElapsedTime(&ms, a, b));
+                return double(ms);
             }
-            if (pending_cm_ev) {
-                total_commit_ms += event_ms(ev_cm0.handle, ev_cm1.handle);
-                pending_cm_ev = false;
-            }
-        };
 
-        using Clock = std::chrono::steady_clock;
-        auto elapsed_ms = [](auto start) {
-            return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-        };
-        DraftCosts costs;
-        int calibration_cycles = 0;
-        double calibration_ms = 0;
-        std::array<int, 3> block_cycles{};
-        auto observe = [&](int pos, DraftChoice choice, double ms, int emitted) {
-            if (costs.observe(pos, choice, ms / emitted)) {
-                ++calibration_cycles;
-                calibration_ms += ms;
-            }
-        };
-        std::optional<PromptLookup> index;
-        size_t indexed = 0;
-        int lookup_hits = 0, lookup_accepted = 0;
-        double lookup_ms = 0;
-        bool device_ready = false;
-        while (anchor != eos && anchor != eot && int(out.size()) < limit) {
-            int verify_pos = prefix_.position();
-            int cap_rem = plan_.capacity - verify_pos;
-            if (cap_rem <= 0) {
-                plan_.validate(verify_pos, std::span<const int>(&anchor, 1));
-            }
-            int rem_out = limit - int(out.size());
-            bool is_forced = forced_cycles && size_t(cycles) < forced_cycles->size();
-            auto c0 = Clock::now();
-            const bool bypass = adaptive_block && !cost_policy && policy.in_bypass();
-            const bool cost_bypass = cost_policy && costs.bypassing(verify_pos);
-            if (cost_bypass)
-                ++total_bypass_steps;
-            std::span<const int> copy;
-            if (lookup && !bypass && !cost_bypass && rem_out > 2 && !is_forced) {
-                if (!index) {
-                    index.emplace(int(prompt.size()) + limit);
-                    index->append(prompt);
+            void harvest_deferred() {
+                if (pending_rb_ev) {
+                    sum_rollback_ms += event_ms(ev_rb0.handle, ev_rb1.handle);
+                    pending_rb_ev = false;
                 }
-                index->append(std::span(out).subspan(indexed));
-                indexed = out.size();
-                copy = index->draft();
-                lookup_ms += elapsed_ms(c0);
+                if (pending_cm_ev) {
+                    total_commit_ms += event_ms(ev_cm0.handle, ev_cm1.handle);
+                    pending_cm_ev = false;
+                }
             }
-            int max_block = !adaptive_block || cost_policy ? draft_block : policy.current_block();
-            if (!is_forced && !lookup && !cost_policy) {
-                // Preserve the original DFlash tail and capacity guards.
-                if (rem_out <= 3)
-                    max_block = std::min(max_block, 4);
-                else if (rem_out <= 7)
-                    max_block = std::min(max_block, 8);
-                if (cap_rem < max_block)
-                    max_block = adaptive_block && cap_rem >= 8 ? 8 :
-                                adaptive_block && cap_rem >= 4 ? 4 : 1;
-            } else if (!is_forced) {
-                while (max_block > 1 && (max_block > cap_rem || max_block > rem_out + 1))
-                    max_block /= 2;
+
+            int position() const { return engine.prefix_.position(); }
+
+            void ensure_capacity_for_token(int pos, int tok) {
+                engine.plan_.validate(pos, std::span<const int>(&tok, 1));
             }
-            DraftChoice choice{};
-            if (!bypass && (is_forced || rem_out > 2)) {
-                if (cost_policy)
-                    choice = costs.choose(verify_pos, int(copy.size()), drafter != nullptr, max_block);
-                else if (!copy.empty()) {
-                    int block = max_block;
-                    while (block > int(copy.size()) + 1)
-                        block /= 2;
-                    choice = {DraftSource::Lookup, block};
-                } else if (drafter)
-                    choice = {DraftSource::Assistant, max_block};
-            }
-            if (choice.block < 4) {
+
+            void flush_deferred_events() {
                 if (pending_rb_ev || pending_cm_ev) {
-                    HIP(hipStreamSynchronize(stream_.handle));
+                    HIP(hipStreamSynchronize(engine.stream_.handle));
                     harvest_deferred();
                 }
-                int done = 0;
-                const int step_cap = bypass ? std::min(policy.bypass_remaining, plan_.chunk)
-                                            : (drafter && rem_out <= 2 && !cost_policy ? rem_out : 1);
-                while (done < step_cap && anchor != eos && anchor != eot &&
-                       int(out.size()) < limit && prefix_.position() < plan_.capacity) {
-                    auto s0 = std::chrono::steady_clock::now();
-                    if (drafter) {
-                        auto *tap_dst = d_taps + size_t(done) * DFlashDrafter::kTapHidden;
-                        prefix_.forward(std::span<const int>(&anchor, 1),
-                                        [&](int pos, std::span<const int> ids) {
-                                            return forward_chunk(pos, ids, false, nullptr, tap_dst);
-                                        });
-                        anchor = sample_token(sampler);
-                    } else {
-                        if (!device_ready) {
-                            HIP(hipMemcpyAsync(scratch_ptr<int32_t>(ws_.off_decode_pos), &verify_pos,
-                                               sizeof(int), hipMemcpyHostToDevice, stream_.handle));
-                            HIP(hipMemcpyAsync(scratch_ptr<int32_t>(ws_.off_decode_tok), &anchor,
-                                               sizeof(int), hipMemcpyHostToDevice, stream_.handle));
-                            device_ready = true;
-                        }
-                        prefix_.forward(std::span<const int>(&anchor, 1), [&](int pos, auto) {
-                            return run_decode_device_step(pos, sampler);
-                        });
-                        HIP(hipStreamSynchronize(stream_.handle));
-                        anchor = *host_token_;
-                    }
-                    auto s1 = std::chrono::steady_clock::now();
-                    step_times_ms.push_back(
-                        std::chrono::duration<double, std::milli>(s1 - s0).count());
-                    out.push_back(anchor);
-                    ++done;
-                    if (bypass) {
-                        ++total_bypass_steps;
-                        policy.consume_bypass_step();
-                    }
-                    if (emit && !emit(anchor))
-                        limit = int(out.size());
+            }
+
+            int step_standalone(int verify_pos, int anchor, int done, bool &device_ready) {
+                if (drafter) {
+                    auto *tap_dst = d_taps + size_t(done) * DFlashDrafter::kTapHidden;
+                    engine.prefix_.forward(std::span<const int>(&anchor, 1),
+                                           [&](int pos, std::span<const int> ids) {
+                                               return engine.forward_chunk(pos, ids, false, nullptr,
+                                                                           tap_dst);
+                                           });
+                    return engine.sample_token(sampler);
                 }
+                if (!device_ready) {
+                    HIP(hipMemcpyAsync(engine.scratch_ptr<int32_t>(engine.ws_.off_decode_pos),
+                                       &verify_pos, sizeof(int), hipMemcpyHostToDevice,
+                                       engine.stream_.handle));
+                    HIP(hipMemcpyAsync(engine.scratch_ptr<int32_t>(engine.ws_.off_decode_tok),
+                                       &anchor, sizeof(int), hipMemcpyHostToDevice,
+                                       engine.stream_.handle));
+                    device_ready = true;
+                }
+                engine.prefix_.forward(std::span<const int>(&anchor, 1), [&](int pos, auto) {
+                    return engine.run_decode_device_step(pos, sampler);
+                });
+                HIP(hipStreamSynchronize(engine.stream_.handle));
+                return *engine.host_token_;
+            }
+
+            void finish_standalone_batch(int done, bool sync_for_cost) {
                 if (done > 0 && drafter) {
                     if (gpu_timing)
-                        HIP(hipEventRecord(ev_cm0.handle, stream_.handle));
-                    drafter->commit_context(stream_.handle, d_taps, done, nullptr);
+                        HIP(hipEventRecord(ev_cm0.handle, engine.stream_.handle));
+                    drafter->commit_context(engine.stream_.handle, d_taps, done, nullptr);
                     if (gpu_timing) {
-                        HIP(hipEventRecord(ev_cm1.handle, stream_.handle));
+                        HIP(hipEventRecord(ev_cm1.handle, engine.stream_.handle));
                         pending_cm_ev = true;
                     }
                 }
-                if (cost_policy) {
-                    if (drafter)
-                        HIP(hipStreamSynchronize(stream_.handle));
-                    observe(verify_pos, {}, elapsed_ms(c0), 1);
-                }
-                continue;
-            }
-            device_ready = false;
-            const int cur_block = choice.block;
-            ++block_cycles[cur_block == 4 ? 0 : cur_block == 8 ? 1 : 2];
-            const bool from_lookup = choice.source == DraftSource::Lookup;
-            bool need_swa_backup = (verify_pos + cur_block > plan_.ring);
-            std::vector<int> verify_ids(static_cast<size_t>(cur_block));
-            verify_ids[0] = anchor;
-            int32_t *preds = h_dflash_preds_.as<int32_t>();
-
-            const bool device_draft = !is_forced && !from_lookup;
-            if (device_draft) {
-                drafter->draft_block_async(stream_.handle, anchor, cur_block,
-                                           gpu_timing ? &dev_ev : nullptr);
-                hipLaunchKernelGGL(dflash_pack_verify_ids_kernel, dim3(1), dim3(64), 0,
-                                   stream_.handle, int32_t(anchor), drafter->draft_out_dev(),
-                                   cur_block, scratch_ptr<int32_t>(ws_.off_ids));
-            } else {
-                auto drafts = from_lookup ? copy.first(cur_block - 1)
-                                          : std::span<const int>((*forced_cycles)[size_t(cycles)]);
-                if (int(drafts.size()) != cur_block - 1)
-                    throw std::invalid_argument("forced_cycles entry size mismatch");
-                std::copy(drafts.begin(), drafts.end(), verify_ids.begin() + 1);
+                if (sync_for_cost && drafter)
+                    HIP(hipStreamSynchronize(engine.stream_.handle));
             }
 
-            // Both sources use the same target pass. Publish prefix metadata only after
-            // the predictions and (for device drafts) the actual token IDs are available.
-            if (need_swa_backup) {
-                hipLaunchKernelGGL(dflash_backup_swa_slots_kernel,
-                                   dim3(unsigned(cur_block), unsigned(WorkspacePlan::kLocalLayers * 2)),
-                                   dim3(128), 0, stream_.handle, kv_local, layer_stride_u32,
-                                   verify_pos, plan_.ring, d_dflash_swa_backup_.as<uint32_t>());
-            }
-            if (gpu_timing)
-                HIP(hipEventRecord(ev_v0.handle, stream_.handle));
-            try {
-                auto host_ids = device_draft ? std::span<const int>{} : std::span<const int>(verify_ids);
-                bool logits = forward_chunk(verify_pos, host_ids, true, nullptr, d_taps,
-                                            d_dflash_batch_preds_.as<int32_t>(), device_draft,
-                                            cur_block);
-                if (gpu_timing)
-                    HIP(hipEventRecord(ev_v1.handle, stream_.handle));
-                if (device_draft)
-                    HIP(hipMemcpyAsync(h_dflash_drafts_.ptr, drafter->draft_out_dev(),
-                                       size_t(cur_block - 1) * sizeof(int32_t), hipMemcpyDeviceToHost,
-                                       stream_.handle));
-                HIP(hipMemcpyAsync(preds, d_dflash_batch_preds_.ptr,
-                                   size_t(cur_block) * sizeof(int32_t), hipMemcpyDeviceToHost,
-                                   stream_.handle));
-                HIP(hipStreamSynchronize(stream_.handle));
-                if (device_draft)
-                    std::copy_n(h_dflash_drafts_.as<int32_t>(), cur_block - 1, verify_ids.begin() + 1);
-                prefix_.forward(verify_ids, [&](int, std::span<const int>) { return logits; });
-            } catch (...) {
-                prefix_.reset();
-                throw;
-            }
-            if (gpu_timing) {
-                harvest_deferred();
+            bool verify_block(int verify_pos, int anchor, const SpeculativeStepPlan &step,
+                              std::span<const int> drafts, std::vector<int> &verify_ids,
+                              std::vector<int32_t> &preds) {
+                const int cur_block = step.choice.block;
+                const bool from_lookup = (step.choice.source == DraftSource::Lookup);
+                const bool need_swa_backup = (verify_pos + cur_block > engine.plan_.ring);
+                verify_ids[0] = anchor;
+                int32_t *h_preds = engine.h_dflash_preds_.as<int32_t>();
+
+                const bool device_draft = !step.is_forced && !from_lookup;
                 if (device_draft) {
-                    sum_fwd_ms += event_ms(dev_ev.ev_start.handle, dev_ev.ev_fwd.handle);
-                    sum_head_ms += event_ms(dev_ev.ev_fwd.handle, dev_ev.ev_head.handle);
-                    sum_sel_ms += event_ms(dev_ev.ev_head.handle, dev_ev.ev_sel.handle);
+                    drafter->draft_block_async(engine.stream_.handle, anchor, cur_block,
+                                               gpu_timing ? &dev_ev : nullptr);
+                    hipLaunchKernelGGL(dflash_pack_verify_ids_kernel, dim3(1), dim3(64), 0,
+                                       engine.stream_.handle, int32_t(anchor),
+                                       drafter->draft_out_dev(), cur_block,
+                                       engine.scratch_ptr<int32_t>(engine.ws_.off_ids));
+                } else {
+                    std::copy(drafts.begin(), drafts.end(), verify_ids.begin() + 1);
                 }
-                sum_verify_ms += event_ms(ev_v0.handle, ev_v1.handle);
-            }
 
-            int n_match = 0;
-            while (n_match < cur_block - 1 &&
-                   preds[size_t(n_match)] == verify_ids[size_t(n_match + 1)]) {
-                ++n_match;
-            }
-            int emitted = 0;
-            bool cancelled_emit = false;
-            for (int j = 0; j <= n_match; ++j) {
-                if (int(out.size()) >= limit)
-                    break;
-                int tok = preds[size_t(j)];
-                out.push_back(tok);
-                ++emitted;
-                anchor = tok;
-                if (emit && !emit(tok)) {
-                    limit = int(out.size());
-                    cancelled_emit = true;
-                }
-                if (tok == eos || tok == eot || cancelled_emit)
-                    break;
-            }
-            int kv_commit = emitted;
-            int accepted = std::max(0, kv_commit - 1);
-            if (from_lookup) {
-                ++lookup_hits;
-                lookup_accepted += std::min(n_match, emitted);
-            }
-            total_proposed += (cur_block - 1);
-            total_accepted += accepted;
-
-            if (kv_commit < cur_block) {
-                if (gpu_timing)
-                    HIP(hipEventRecord(ev_rb0.handle, stream_.handle));
-                prefix_.rollback(size_t(verify_pos + kv_commit));
+                // Both sources use the same target pass. Publish prefix metadata only after
+                // the predictions and (for device drafts) the actual token IDs are available.
                 if (need_swa_backup) {
-                    hipLaunchKernelGGL(dflash_restore_swa_slots_kernel,
-                                       dim3(unsigned(cur_block - kv_commit),
-                                            unsigned(WorkspacePlan::kLocalLayers * 2)),
-                                       dim3(128), 0, stream_.handle, kv_local, layer_stride_u32,
-                                       verify_pos, kv_commit, cur_block, plan_.ring,
-                                       d_dflash_swa_backup_.as<uint32_t>());
+                    hipLaunchKernelGGL(
+                        dflash_backup_swa_slots_kernel,
+                        dim3(unsigned(cur_block), unsigned(WorkspacePlan::kLocalLayers * 2)),
+                        dim3(128), 0, engine.stream_.handle, kv_local, layer_stride_u32,
+                        verify_pos, engine.plan_.ring,
+                        engine.d_dflash_swa_backup_.as<uint32_t>());
                 }
-                if (gpu_timing) {
-                    HIP(hipEventRecord(ev_rb1.handle, stream_.handle));
-                    pending_rb_ev = true;
-                }
-            }
-            if (drafter) {
                 if (gpu_timing)
-                    HIP(hipEventRecord(ev_cm0.handle, stream_.handle));
-                drafter->commit_context(stream_.handle, d_taps, kv_commit, nullptr);
-                if (gpu_timing) {
-                    HIP(hipEventRecord(ev_cm1.handle, stream_.handle));
-                    pending_cm_ev = true;
+                    HIP(hipEventRecord(ev_v0.handle, engine.stream_.handle));
+                try {
+                    auto host_ids = device_draft ? std::span<const int>{}
+                                                 : std::span<const int>(verify_ids);
+                    bool logits = engine.forward_chunk(
+                        verify_pos, host_ids, true, nullptr, d_taps,
+                        engine.d_dflash_batch_preds_.as<int32_t>(), device_draft, cur_block);
+                    if (gpu_timing)
+                        HIP(hipEventRecord(ev_v1.handle, engine.stream_.handle));
+                    if (device_draft) {
+                        HIP(hipMemcpyAsync(engine.h_dflash_drafts_.ptr, drafter->draft_out_dev(),
+                                           size_t(cur_block - 1) * sizeof(int32_t),
+                                           hipMemcpyDeviceToHost, engine.stream_.handle));
+                    }
+                    HIP(hipMemcpyAsync(h_preds, engine.d_dflash_batch_preds_.ptr,
+                                       size_t(cur_block) * sizeof(int32_t), hipMemcpyDeviceToHost,
+                                       engine.stream_.handle));
+                    HIP(hipStreamSynchronize(engine.stream_.handle));
+                    if (device_draft) {
+                        std::copy_n(engine.h_dflash_drafts_.as<int32_t>(), cur_block - 1,
+                                    verify_ids.begin() + 1);
+                    }
+                    std::copy_n(h_preds, cur_block, preds.begin());
+                    engine.prefix_.forward(verify_ids,
+                                           [&](int, std::span<const int>) { return logits; });
+                } catch (...) {
+                    engine.prefix_.reset();
+                    throw;
                 }
-            }
-            if (adaptive_block && !cost_policy && !from_lookup)
-                policy.observe(accepted);
-            if (cost_policy) {
-                HIP(hipStreamSynchronize(stream_.handle));
-                observe(verify_pos, choice, elapsed_ms(c0), emitted);
+                if (gpu_timing) {
+                    harvest_deferred();
+                    if (device_draft) {
+                        sum_fwd_ms += event_ms(dev_ev.ev_start.handle, dev_ev.ev_fwd.handle);
+                        sum_head_ms += event_ms(dev_ev.ev_fwd.handle, dev_ev.ev_head.handle);
+                        sum_sel_ms += event_ms(dev_ev.ev_head.handle, dev_ev.ev_sel.handle);
+                    }
+                    sum_verify_ms += event_ms(ev_v0.handle, ev_v1.handle);
+                }
+                return need_swa_backup;
             }
 
-            auto c1 = std::chrono::steady_clock::now();
-            double cycle_ms = std::chrono::duration<double, std::milli>(c1 - c0).count();
-            cycle_times_ms.push_back(cycle_ms);
-            if (emitted > 0) {
-                double per_tok = cycle_ms / double(emitted);
-                for (int k = 0; k < emitted; ++k)
-                    step_times_ms.push_back(per_tok);
+            void rollback_and_commit(int verify_pos, int kv_commit, int cur_block,
+                                     bool need_swa_backup, bool sync_for_cost) {
+                if (kv_commit < cur_block) {
+                    if (gpu_timing)
+                        HIP(hipEventRecord(ev_rb0.handle, engine.stream_.handle));
+                    engine.prefix_.rollback(size_t(verify_pos + kv_commit));
+                    if (need_swa_backup) {
+                        hipLaunchKernelGGL(
+                            dflash_restore_swa_slots_kernel,
+                            dim3(unsigned(cur_block - kv_commit),
+                                 unsigned(WorkspacePlan::kLocalLayers * 2)),
+                            dim3(128), 0, engine.stream_.handle, kv_local, layer_stride_u32,
+                            verify_pos, kv_commit, cur_block, engine.plan_.ring,
+                            engine.d_dflash_swa_backup_.as<uint32_t>());
+                    }
+                    if (gpu_timing) {
+                        HIP(hipEventRecord(ev_rb1.handle, engine.stream_.handle));
+                        pending_rb_ev = true;
+                    }
+                }
+                if (drafter) {
+                    if (gpu_timing)
+                        HIP(hipEventRecord(ev_cm0.handle, engine.stream_.handle));
+                    drafter->commit_context(engine.stream_.handle, d_taps, kv_commit, nullptr);
+                    if (gpu_timing) {
+                        HIP(hipEventRecord(ev_cm1.handle, engine.stream_.handle));
+                        pending_cm_ev = true;
+                    }
+                }
+                if (sync_for_cost)
+                    HIP(hipStreamSynchronize(engine.stream_.handle));
             }
-            ++cycles;
-        }
-        if (pending_rb_ev || pending_cm_ev) {
-            HIP(hipStreamSynchronize(stream_.handle));
-            harvest_deferred();
-        }
+        };
+        static_assert(SpeculativeDriverPort<MuseSpeculativeDriver>);
+
+        MuseSpeculativeDriver driver{
+            .engine = *this,
+            .drafter = drafter,
+            .sampler = sampler,
+            .d_taps = d_taps,
+            .kv_local = static_cast<uint32_t *>(d_kv_.ptr),
+            .layer_stride_u32 = ws_.kv_local_per_layer_kv_bytes / sizeof(uint32_t),
+            .gpu_timing = gpu_timing,
+            .total_commit_ms = total_commit_ms,
+            .sum_fwd_ms = 0.0,
+            .sum_head_ms = 0.0,
+            .sum_sel_ms = 0.0,
+            .sum_verify_ms = 0.0,
+            .sum_rollback_ms = 0.0,
+            .ev_v0 = {},
+            .ev_v1 = {},
+            .ev_rb0 = {},
+            .ev_rb1 = {},
+            .ev_cm0 = {},
+            .ev_cm1 = {},
+            .dev_ev = {},
+            .pending_rb_ev = false,
+            .pending_cm_ev = false,
+        };
+        auto summary = run_speculative_loop(driver, scheduler, prompt, anchor, limit, eos, eot,
+                                            forced_cycles, out, emit);
         auto t_end = std::chrono::steady_clock::now();
 
         size_t free_vram = 0, total_vram = 0;
@@ -2413,44 +2292,47 @@ public:
         }
         if (stats) {
             stats->skipped_prefill_tokens = skip;
-            stats->calibration_cycles = calibration_cycles;
-            stats->calibration_ms = calibration_ms;
-            stats->block_cycles = block_cycles;
-            stats->lookup_hits = lookup_hits;
-            stats->lookup_accepted = lookup_accepted;
-            stats->lookup_ms = lookup_ms;
+            stats->calibration_cycles = scheduler.calibration_cycles();
+            stats->calibration_ms = scheduler.calibration_ms();
+            stats->block_cycles = scheduler.block_cycles();
+            stats->lookup_hits = scheduler.lookup_hits();
+            stats->lookup_accepted = scheduler.lookup_accepted();
+            stats->lookup_ms = scheduler.lookup_ms();
             stats->block_size = adaptive_block ? 0 : draft_block;
-            stats->bypass_steps = total_bypass_steps;
-            stats->block_transitions = adaptive_block ? policy.transitions : 0;
+            stats->bypass_steps = scheduler.total_bypass_steps();
+            stats->block_transitions = adaptive_block ? scheduler.policy().transitions : 0;
             stats->prompt_tokens = int(prompt.size());
             stats->generated_tokens = int(out.size());
-            stats->cycles = cycles;
-            stats->total_proposed = total_proposed;
-            stats->total_accepted_drafts = total_accepted;
-            stats->accept_rate =
-                (total_proposed > 0) ? (double(total_accepted) / double(total_proposed)) : 0.0;
+            stats->cycles = summary.cycles;
+            stats->total_proposed = summary.total_proposed;
+            stats->total_accepted_drafts = summary.total_accepted;
+            stats->accept_rate = (summary.total_proposed > 0)
+                                     ? (double(summary.total_accepted) /
+                                        double(summary.total_proposed))
+                                     : 0.0;
             int decode_steps = int(out.size()) - 1;
             stats->mean_tokens_per_cycle =
-                (cycles > 0) ? (double(decode_steps) / double(cycles)) : 0.0;
+                (summary.cycles > 0) ? (double(decode_steps) / double(summary.cycles)) : 0.0;
             stats->prefill_ms = std::chrono::duration<double, std::milli>(t_first - t_start).count();
             stats->decode_ms = std::chrono::duration<double, std::milli>(t_end - t_first).count();
             stats->decode_tok_s =
                 (stats->decode_ms > 0.0 && decode_steps > 0)
                     ? (double(decode_steps) * 1000.0 / stats->decode_ms)
                     : 0.0;
-            if (!cycle_times_ms.empty()) {
-                std::sort(cycle_times_ms.begin(), cycle_times_ms.end());
-                stats->cycle_p50_ms = cycle_times_ms[cycle_times_ms.size() / 2];
-                stats->cycle_p95_ms = cycle_times_ms[std::min(cycle_times_ms.size() - 1,
-                                                              (cycle_times_ms.size() * 95) / 100)];
+            if (!summary.cycle_times_ms.empty()) {
+                auto sorted = summary.cycle_times_ms;
+                std::sort(sorted.begin(), sorted.end());
+                stats->cycle_p50_ms = sorted[sorted.size() / 2];
+                stats->cycle_p95_ms =
+                    sorted[std::min(sorted.size() - 1, (sorted.size() * 95) / 100)];
             }
             stats->prefill_commit_ms = prefill_commit_ms;
             stats->draft_commit_ms = total_commit_ms;
-            stats->draft_fwd_ms = sum_fwd_ms;
-            stats->draft_head_ms = sum_head_ms;
-            stats->draft_selector_ms = sum_sel_ms;
-            stats->target_verify_ms = sum_verify_ms;
-            stats->rollback_ms = sum_rollback_ms;
+            stats->draft_fwd_ms = driver.sum_fwd_ms;
+            stats->draft_head_ms = driver.sum_head_ms;
+            stats->draft_selector_ms = driver.sum_sel_ms;
+            stats->target_verify_ms = driver.sum_verify_ms;
+            stats->rollback_ms = driver.sum_rollback_ms;
             stats->peak_vram_bytes = peak_vram_bytes_;
         }
         if (run_stats) {
@@ -2470,12 +2352,12 @@ public:
                 (run_stats->decode_ms > 0.0 && decode_steps > 0)
                     ? (double(decode_steps) * 1000.0 / run_stats->decode_ms)
                     : 0.0;
-            if (!step_times_ms.empty()) {
-                std::sort(step_times_ms.begin(), step_times_ms.end());
-                run_stats->decode_p50_ms = step_times_ms[step_times_ms.size() / 2];
+            if (!summary.step_times_ms.empty()) {
+                auto sorted = summary.step_times_ms;
+                std::sort(sorted.begin(), sorted.end());
+                run_stats->decode_p50_ms = sorted[sorted.size() / 2];
                 run_stats->decode_p95_ms =
-                    step_times_ms[std::min(step_times_ms.size() - 1,
-                                           (step_times_ms.size() * 95) / 100)];
+                    sorted[std::min(sorted.size() - 1, (sorted.size() * 95) / 100)];
             }
             run_stats->graph_captures = (drafter ? drafter->graph_captures() : graph_captures_) - dcap0;
             run_stats->graph_replays = (drafter ? drafter->graph_replays() : graph_replays_) - drep0;

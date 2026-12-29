@@ -15,8 +15,7 @@ int main() {
         assert((w.off_stage_base % 256) == 0);
         assert((w.scratch_bytes % 256) == 0);
         // Ensure persistent scratch buffers do not overlap each other or stage_base
-        assert(w.off_x + 64 * 6656 * 4 <= w.off_residual);
-        assert(w.off_residual + 64 * 6656 * 4 <= w.off_norm_out);
+        assert(w.off_x + 64 * 6656 * 4 <= w.off_norm_out);
         assert(w.off_rng_state + 8 <= w.off_decode_pos);
         assert(w.off_decode_pos + 4 <= w.off_decode_tok);
         assert(w.off_decode_tok + 4 <= w.off_rope_freq);
@@ -173,6 +172,24 @@ int main() {
                        msg.find("batch_slots=1") != std::string::npos;
         }
         assert(pool_oom);
+    }
+
+    // ExtraVramBudget accounting (staging + assistant + sparse)
+    {
+        ExtraVramBudget extra{64ULL << 20, 1800ULL << 20, 32ULL << 20};
+        auto w_base = WorkspacePlan::create(Plan(8192, 512), weights, KvMode::GlobalQ4);
+        assert(w_base.extra_vram_bytes == 0);
+        auto w_ext = WorkspacePlan::create(Plan(8192, 512), weights, KvMode::GlobalQ4,
+                                           256ULL << 20, 1, 0, extra);
+        assert(w_ext.extra_vram_bytes == extra.total());
+        assert(w_ext.total_allocated_bytes() == w_base.total_allocated_bytes() + extra.total());
+        bool ext_oom = false;
+        try {
+            w_ext.check_vram(w_ext.total_required_bytes() - 1);
+        } catch (const std::runtime_error &e) {
+            ext_oom = std::string(e.what()).find("extra=1896 MiB") != std::string::npos;
+        }
+        assert(ext_oom);
     }
 
     // Overflow arithmetic rejection

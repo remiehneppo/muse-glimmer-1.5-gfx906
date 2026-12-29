@@ -45,8 +45,12 @@ def prompts(tokenizer, size, tasks, *, pinned=False):
 
     encode = lambda text: tokenizer.encode(text, add_special_tokens=False).ids
     plan = source("plan")
-    context = encode("".join(source(name) for name in
-                             ("workspace", "generation", "gemv", "gemm", "session_cache")))
+    names = (
+        ("workspace", "generation", "gemv", "gemm", "session_cache")
+        if pinned
+        else ("workspace", "prefix", "gemm", "session_cache")
+    )
+    context = encode("".join(source(name) for name in names))
     for task in tasks:
         suffix = TASKS[task]
         if task == "tool":

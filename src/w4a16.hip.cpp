@@ -91,9 +91,9 @@ int main() {
             upload(d_codes, h_codes, stream.handle);
             upload(d_params, h_params, stream.handle);
             d_scratch.allocate(16u * 1024u * 1024u);
-            HIP(repack_w4a16_projection(stream.handle, d_codes.as<uint32_t>(),
-                                        d_params.as<Params>(), test_n, sh.k, d_scratch.ptr,
-                                        16u * 1024u * 1024u));
+            HIP(repack_w4_projection(stream.handle, d_codes.as<uint32_t>(),
+                                     d_params.as<Params>(), test_n, sh.k, d_scratch.ptr,
+                                     16u * 1024u * 1024u));
 
             for (unsigned m : {1u, 4u, 7u, 8u, 15u, 16u}) {
                 std::vector<uint16_t> h_x(size_t(m) * sh.k);

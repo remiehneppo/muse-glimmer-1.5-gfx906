@@ -2,15 +2,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <stdexcept>
 
 namespace muse {
 
-struct VramSlab {
+struct Slab {
     size_t offset = 0;
     size_t bytes = 0;
     bool valid() const { return bytes > 0; }
 };
+using VramSlab = Slab;
 
 struct BlockTransferOp {
     bool local = false;
@@ -23,28 +25,28 @@ struct DeviceBlockOp {
     bool local = false;
     int start = 0;
     int count = 0;
-    VramSlab slab{};
+    Slab slab{};
 };
 
-// Address-ordered coalescing free-list allocator over a fixed HBM2 pool region.
-// All allocations and sizes are aligned to kAlign (256 bytes) to match GPU uint4/DMA alignment.
-class VramAllocator {
+// Address-ordered coalescing free-list allocator over a fixed 256-byte-aligned pool region
+// (shared by L1 HBM2 VRAM and L2 pinned host RAM pools).
+class SlabAllocator {
   public:
     static constexpr size_t kAlign = 256;
 
-    explicit VramAllocator(size_t capacity_bytes) : capacity_(capacity_bytes & ~(kAlign - 1)) {
+    explicit SlabAllocator(size_t capacity_bytes) : capacity_(capacity_bytes & ~(kAlign - 1)) {
         if (capacity_ > 0)
             free_by_off_.emplace(0, capacity_);
     }
 
-    VramAllocator(const VramAllocator &) = delete;
-    VramAllocator &operator=(const VramAllocator &) = delete;
+    SlabAllocator(const SlabAllocator &) = delete;
+    SlabAllocator &operator=(const SlabAllocator &) = delete;
 
     size_t capacity() const { return capacity_; }
     size_t used() const { return used_; }
     size_t free_bytes() const { return capacity_ - used_; }
 
-    bool alloc(size_t raw_bytes, VramSlab &out) {
+    bool alloc(size_t raw_bytes, Slab &out) {
         out = {};
         if (raw_bytes == 0 || capacity_ == 0)
             return false;
@@ -60,21 +62,21 @@ class VramAllocator {
             if (rem > 0)
                 free_by_off_.emplace(off + need, rem);
             used_ += need;
-            out = VramSlab{off, need};
+            out = Slab{off, need};
             return true;
         }
         return false;
     }
 
-    void free(VramSlab slab) {
+    void free(Slab slab) {
         if (!slab.valid())
             return;
         if (slab.offset > capacity_ || slab.bytes > capacity_ - slab.offset ||
             (slab.offset & (kAlign - 1)) != 0 || (slab.bytes & (kAlign - 1)) != 0) {
-            throw std::invalid_argument("invalid VramSlab passed to VramAllocator::free");
+            throw std::invalid_argument("invalid Slab passed to SlabAllocator::free");
         }
         if (slab.bytes > used_)
-            throw std::invalid_argument("VramAllocator double-free or underflow");
+            throw std::invalid_argument("SlabAllocator double-free or underflow");
         used_ -= slab.bytes;
 
         size_t off = slab.offset;
@@ -106,6 +108,22 @@ class VramAllocator {
     size_t capacity_ = 0;
     size_t used_ = 0;
     std::map<size_t, size_t> free_by_off_;
+};
+using VramAllocator = SlabAllocator;
+
+// Owning handle for a bounded pinned L2 host RAM pool so slabs stay valid even if
+// the transfer adapter is destroyed before cached blocks.
+struct PinnedHostPool {
+    std::shared_ptr<SlabAllocator> alloc;
+    std::shared_ptr<void> backing;
+    uint8_t *base = nullptr;
+    size_t bytes = 0;
+
+    uint8_t *ptr(Slab slab) const {
+        if (!base || !slab.valid() || slab.offset > bytes || slab.bytes > bytes - slab.offset)
+            throw std::invalid_argument("invalid pinned L2 slab");
+        return base + slab.offset;
+    }
 };
 
 } // namespace muse

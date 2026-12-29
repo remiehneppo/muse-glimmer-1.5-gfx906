@@ -1,7 +1,6 @@
 #pragma once
-#include "bench_input.hpp"
-#include "group_dot.hpp"
-#include "swiglu_op.hpp"
+#include "swiglu_a8.hpp"
+#include "w4_layout.hpp"
 #include <bit>
 #include <cstdint>
 #include <cstring>

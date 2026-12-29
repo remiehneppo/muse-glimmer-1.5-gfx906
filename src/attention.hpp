@@ -1,5 +1,6 @@
 #pragma once
 #include <bit>
+#include <stdexcept>
 #include "plan.hpp"
 
 namespace muse {
@@ -104,6 +105,145 @@ __host__ __device__
     int n = total < slots - offset ? total : slots - offset;
     return {{offset, n}, {0, total - n}};
 }
+// Bounded block-sparse Global prefill constants & pure host-side config (P15-06).
+constexpr int kSparseKeys = 64;
+constexpr int kSparseMaxBlocks = 4096;
+constexpr int kSparseListStride = 289;
+constexpr int kSparseMaxGroups = 512;
+constexpr int kSparseMaxSel = kSparseListStride - 1;
+constexpr int kSparseRecent = 8;
+constexpr int kSparseSplits = 8;
+constexpr int kSparseMinPos = 16384;
+constexpr int kSparseRowsPerGroup = 4; // TileQ of the 512-thread FA2 kernel
+
+constexpr int sparse_budget(int pos) {
+    return pos < 32768 ? 128 : pos < 65536 ? 192 : 256;
+}
+static_assert(sparse_budget(32767) == 128 && sparse_budget(32768) == 192 &&
+              sparse_budget(65535) == 192 && sparse_budget(65536) == 256);
+
+struct SparseConfig {
+    int topk = 0;
+    int rows = kSparseRowsPerGroup;
+    bool adaptive = false;
+    unsigned dense_mask = 0;
+
+    constexpr int budget(int pos) const { return adaptive ? sparse_budget(pos) : topk; }
+    constexpr bool enabled(int pos, int m, int global_layer) const {
+        return pos >= kSparseMinPos && m >= 128 && !(dense_mask & (1u << global_layer));
+    }
+    constexpr int blocks_per_split(int pos, int m) const {
+        int bound = 2 + kSparseRecent + (m + kSparseKeys - 1) / kSparseKeys + 1 + budget(pos);
+        return (bound + kSparseSplits - 1) / kSparseSplits;
+    }
+    inline void validate(int capacity, int chunk, int global_layers) const {
+        if (dense_mask >= (1u << global_layers))
+            throw std::invalid_argument("--sparse-dense-mask exceeds Global layer count");
+        if (rows != 1 && rows != 2 && rows != 4)
+            throw std::invalid_argument("--sparse-rows must be 1, 2 or 4");
+        // Forced blocks (sink, recent, the chunk and its straddled neighbor) plus top-k must fit.
+        if (topk < 1 ||
+            topk > kSparseMaxSel - 3 - kSparseRecent - (chunk + kSparseKeys - 1) / kSparseKeys)
+            throw std::invalid_argument(
+                "--sparse-prefill: top-k blocks plus forced blocks exceed 288");
+        if (capacity > kSparseMaxBlocks * kSparseKeys)
+            throw std::invalid_argument("--sparse-prefill supports capacity up to 262144");
+        if (chunk > 512)
+            throw std::invalid_argument("--sparse-prefill supports chunks up to 512 tokens");
+    }
+};
+
+enum class AttentionKernelKind { Ordered, Prefill, Fa2Inv, Wave, WaveVerify, SparseFa2 };
+enum class AttentionReducerKind { None, Short, Long, FusedA8 };
+
+struct AttentionPolicy {
+    bool adaptive = false;
+    bool global_q4 = false;
+    int inv_shift = kInvShiftDefault;
+    bool inv_compact = false;
+    bool qk_int8 = false;
+    bool has_lora = false;
+    bool sparse_enabled = false;
+    SparseConfig sparse{};
+};
+
+constexpr AttentionSplits resolve_attention_splits(int pos, int m, const AttentionPolicy &policy) {
+    auto s = attention_splits(pos, m, policy.adaptive, policy.global_q4, policy.inv_shift);
+    return (policy.inv_compact && m == 1) ? compact_inv_splits(pos, s) : s;
+}
+
+constexpr AttentionReducerKind select_attention_reducer(bool decode_m1, int splits,
+                                                        bool allow_fused_a8 = false,
+                                                        bool has_lora = false) {
+    if (decode_m1 && allow_fused_a8 && splits == 4 && !has_lora)
+        return AttentionReducerKind::FusedA8;
+    if (splits <= 1)
+        return AttentionReducerKind::None;
+    if (decode_m1 && splits >= 256 && (splits % 64) == 0)
+        return AttentionReducerKind::Long;
+    return AttentionReducerKind::Short;
+}
+
+struct AttentionBatchStep {
+    int offset = 0;
+    int rows = 0;
+    int splits = 1;
+    int seg_keys = 0;
+    AttentionKernelKind kernel = AttentionKernelKind::Ordered;
+    AttentionReducerKind reducer = AttentionReducerKind::None;
+    bool fast_prefill = false;
+    bool operator==(const AttentionBatchStep &) const = default;
+};
+
+// Unified host-testable attention step planner driving MuseEngine and attention.hip.cpp.
+constexpr AttentionBatchStep next_attention_step(int pos, int total_m, int first, bool local,
+                                                 bool verify, int global_layer_idx,
+                                                 const AttentionPolicy &policy) {
+    if (first == 0 && !local && !verify && policy.global_q4 && policy.sparse_enabled &&
+        policy.sparse.enabled(pos, total_m, global_layer_idx)) {
+        return {0,
+                total_m,
+                kSparseSplits,
+                policy.sparse.blocks_per_split(pos, total_m),
+                AttentionKernelKind::SparseFa2,
+                AttentionReducerKind::Short,
+                false};
+    }
+    const bool decode_m1 = (total_m == 1 && !verify);
+    const auto schedule = verify ? resolve_attention_splits(pos + first, 1, policy)
+                                 : resolve_attention_splits(pos, total_m, policy);
+    const int splits = local ? schedule.local : schedule.global;
+    const int seg_keys = local ? 0 : schedule.global_seg;
+    int rows = total_m - first;
+    if (verify) {
+        if (rows > 16)
+            rows = 16;
+        while (rows > 1 && resolve_attention_splits(pos + first + rows - 1, 1, policy) != schedule)
+            --rows;
+    }
+    AttentionKernelKind kernel = AttentionKernelKind::Ordered;
+    if (rows > 1) {
+        if (verify && policy.adaptive && splits > 1)
+            kernel = (policy.global_q4 && !local && seg_keys > 0) ? AttentionKernelKind::Fa2Inv
+                                                                  : AttentionKernelKind::WaveVerify;
+        else if (verify)
+            kernel = AttentionKernelKind::Ordered;
+        else
+            kernel = AttentionKernelKind::Prefill;
+    } else if (policy.adaptive && splits > 1) {
+        kernel = (policy.global_q4 && !local && seg_keys > 0) ? AttentionKernelKind::Fa2Inv
+                                                              : AttentionKernelKind::Wave;
+    }
+    const auto reducer = select_attention_reducer(decode_m1, splits, decode_m1, policy.has_lora);
+    return {first,
+            rows,
+            splits,
+            seg_keys,
+            kernel,
+            reducer,
+            kernel == AttentionKernelKind::Prefill && policy.adaptive};
+}
+
 // Bound both products in key_span so the device can use 32-bit division.
 static_assert(int64_t(max_context) * prefill_splits(max_context - 1) <= INT32_MAX);
 static_assert(int64_t(window) * adaptive_splits(max_context - 1).local <= INT32_MAX);

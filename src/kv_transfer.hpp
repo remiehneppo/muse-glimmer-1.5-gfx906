@@ -1,5 +1,6 @@
 #pragma once
 #include "device.hpp"
+#include "session_cache.hpp"
 #include "vram_pool.hpp"
 #include "workspace.hpp"
 #include <algorithm>
@@ -165,18 +166,16 @@ class KvTransfer {
         }
         if (d_stage_)
             (void)hipFree(d_stage_);
-        if (pinned_l2_)
-            (void)hipHostFree(pinned_l2_);
     }
 
     size_t vram_capacity() const { return vram_alloc_ ? vram_alloc_->capacity() : 0; }
-    std::shared_ptr<VramAllocator> vram_allocator() const { return vram_alloc_; }
+    std::shared_ptr<SlabAllocator> vram_allocator() const { return vram_alloc_; }
 
     // Lazy bounded pinned L2 host RAM pool (up to pinned_l2_cap_bytes_).
     // Gracefully disables itself if hipHostMalloc fails.
-    std::shared_ptr<VramAllocator> pinned_l2_allocator() {
-        if (pinned_l2_alloc_)
-            return pinned_l2_alloc_;
+    std::shared_ptr<PinnedHostPool> pinned_l2_pool() {
+        if (pinned_l2_pool_)
+            return pinned_l2_pool_;
         if (pinned_l2_cap_bytes_ == 0 || pinned_l2_init_failed_)
             return nullptr;
         void *ptr = nullptr;
@@ -187,26 +186,30 @@ class KvTransfer {
             pinned_l2_cap_bytes_ = 0;
             return nullptr;
         }
-        pinned_l2_ = ptr;
-        pinned_l2_bytes_ = pinned_l2_cap_bytes_;
-        pinned_l2_alloc_ = std::make_shared<VramAllocator>(pinned_l2_bytes_);
-        return pinned_l2_alloc_;
+        auto pool = std::make_shared<PinnedHostPool>();
+        pool->alloc = std::make_shared<SlabAllocator>(pinned_l2_cap_bytes_);
+        pool->backing = std::shared_ptr<void>(ptr, [](void *p) {
+            if (p)
+                (void)hipHostFree(p);
+        });
+        pool->base = static_cast<uint8_t *>(ptr);
+        pool->bytes = pinned_l2_cap_bytes_;
+        pinned_l2_pool_ = pool;
+        return pinned_l2_pool_;
     }
 
-    uint8_t *pinned_l2_ptr(VramSlab slab) const {
-        if (!pinned_l2_ || !slab.valid() || slab.offset > pinned_l2_bytes_ ||
-            slab.bytes > pinned_l2_bytes_ - slab.offset) {
+    uint8_t *pinned_l2_ptr(Slab slab) const {
+        if (!pinned_l2_pool_)
             throw std::invalid_argument("invalid pinned L2 slab");
-        }
-        return static_cast<uint8_t *>(pinned_l2_) + slab.offset;
+        return pinned_l2_pool_->ptr(slab);
     }
 
     bool is_pinned_host(const void *ptr) const {
-        if (!pinned_l2_ || !ptr)
+        if (!pinned_l2_pool_ || !pinned_l2_pool_->base || !ptr)
             return false;
         const auto p = reinterpret_cast<uintptr_t>(ptr);
-        const auto base = reinterpret_cast<uintptr_t>(pinned_l2_);
-        return p >= base && (p - base) < pinned_l2_bytes_;
+        const auto base = reinterpret_cast<uintptr_t>(pinned_l2_pool_->base);
+        return p >= base && (p - base) < pinned_l2_pool_->bytes;
     }
 
     size_t logits_bytes() const { return device_logits_ ? size_t(vocab) * sizeof(float) : 0; }
@@ -807,9 +810,7 @@ class KvTransfer {
 
     size_t pinned_l2_cap_bytes_ = 0;
     bool pinned_l2_init_failed_ = false;
-    void *pinned_l2_ = nullptr;
-    size_t pinned_l2_bytes_ = 0;
-    std::shared_ptr<VramAllocator> pinned_l2_alloc_;
+    std::shared_ptr<PinnedHostPool> pinned_l2_pool_;
 
     void *pinned_[2] = {nullptr, nullptr};
     void *d_stage_ = nullptr;
@@ -826,5 +827,7 @@ class KvTransfer {
     std::atomic<size_t> next_task_{0};
     std::atomic<size_t> done_workers_{0};
 };
+
+static_assert(KvTierPort<KvTransfer>);
 
 } // namespace muse

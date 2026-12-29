@@ -1,8 +1,6 @@
 #pragma once
-#include "bench_input.hpp"
 #include "gemm.hpp"
-#include "gemv_lanes.hpp"
-#include "group_dot.hpp"
+#include "w4_layout.hpp"
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -179,46 +177,6 @@ __global__ void tiled_lm_head_greedy_stage1(const uint32_t *codes, const Params 
         bool upper = upper_val > best;
         block_vals[blockIdx.x] = upper ? upper_val : best;
         block_ids[blockIdx.x] = upper ? upper_id : id;
-    }
-}
-
-// Stage 2: single-workgroup (256 threads) global argmax over `num_blocks` partial winners.
-// Writes a single int32_t token ID (4 bytes D2H!).
-__global__ void greedy_stage2(const float *block_vals, const int32_t *block_ids, int num_blocks,
-                              int32_t *out_id, float *out_val) {
-    int tid = threadIdx.x;
-    float bv = -INFINITY;
-    int32_t bi = INT32_MAX;
-    for (int i = tid; i < num_blocks; i += blockDim.x) {
-        float v = block_vals[i];
-        int32_t id = block_ids[i];
-        if (v > bv || (v == bv && id < bi)) {
-            bv = v;
-            bi = id;
-        }
-    }
-
-    __shared__ float s_val[256];
-    __shared__ int32_t s_id[256];
-    s_val[tid] = bv;
-    s_id[tid] = bi;
-    __syncthreads();
-
-    for (int step = 128; step > 0; step >>= 1) {
-        if (tid < step) {
-            float ov = s_val[tid + step];
-            int32_t oi = s_id[tid + step];
-            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_id[tid])) {
-                s_val[tid] = ov;
-                s_id[tid] = oi;
-            }
-        }
-        __syncthreads();
-    }
-    if (tid == 0) {
-        *out_id = s_id[0];
-        if (out_val)
-            *out_val = s_val[0];
     }
 }
 

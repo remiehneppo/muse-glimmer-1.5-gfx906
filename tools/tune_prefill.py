@@ -215,7 +215,7 @@ def generate_hip_harness() -> str:
 
     return f"""\
 #include "bench_stats.hpp"
-#include "catalog.hpp"
+#include "w4_layout.hpp"
 #include "dispatch_gemm.hpp"
 #include "gemm.hpp"
 #include "hip_bench.hpp"
@@ -588,7 +588,7 @@ void run_variants_for_view(const char *op, const char *layout_name, bool use_rep
         }}
     }};
 
-    if (!check_cpu && want("current_dispatch") && find_shape(1, d.n, d.k)) {{
+    if (!check_cpu && want("current_dispatch") && find_shape(d.n, d.k)) {{
         auto launch_disp = [&]() {{
             if (use_repacked) {{
                 launch_projection<kProjectionRows>(
@@ -661,7 +661,7 @@ void run_shape(const BenchShape &sh, const Options &opts) {{
     Stream stream;
     const unsigned max_m = *std::max_element(opts.ms.begin(), opts.ms.end());
     const bool use_repacked =
-        (opts.layout == "repacked") && (sh.n % kProjectionRows == 0) && find_shape(1, sh.n, sh.k);
+        (opts.layout == "repacked") && (sh.n % kProjectionRows == 0) && find_shape(sh.n, sh.k);
     const char *layout_name = use_repacked ? "repacked" : "row_major";
 
     auto base = make_synthetic(max_m, sh.n, sh.k, 0, 0, 0, opts.seed);

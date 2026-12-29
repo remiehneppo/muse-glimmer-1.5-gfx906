@@ -335,18 +335,6 @@ __global__ void attention_global_q4(const float *q, const KvQ4Group *k_cache,
                                             splits);
 }
 
-template <int HeadsPerBlock>
-__global__ void attention_global_q4_devpos(const float *q, const KvQ4Group *k_cache,
-                                           const KvQ4Group *v_cache, const float *qkvg_for_gate,
-                                           float *out, float *partial_m, float *partial_l,
-                                           float *partial_o, const int32_t *d_pos, int slots,
-                                           int splits) {
-    if (blockIdx.y != 0)
-        return;
-    attention_global_q4_impl<HeadsPerBlock>(q, k_cache, v_cache, qkvg_for_gate, out, partial_m,
-                                            partial_l, partial_o, *d_pos, 0, slots, splits);
-}
-
 #endif // __HIPCC__
 
 } // namespace muse

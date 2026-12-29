@@ -3,6 +3,7 @@
 #include "gemv.hpp"
 #include "hip_bench.hpp"
 #include "lm_head_kernels.hpp"
+#include "sampling_kernels.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

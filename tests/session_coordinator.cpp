@@ -1,0 +1,291 @@
+#include "session_coordinator.hpp"
+#include <cassert>
+#include <cstring>
+#include <sstream>
+
+using namespace muse;
+
+namespace {
+
+struct FakeKvTier {
+    std::vector<uint8_t> global_kv;
+    std::vector<uint8_t> local_kv;
+    std::vector<uint8_t> vram_pool;
+    std::shared_ptr<SlabAllocator> alloc;
+    std::shared_ptr<PinnedHostPool> l2_pool;
+    size_t sync_calls = 0;
+
+    explicit FakeKvTier(size_t vram_bytes = 0, size_t pinned_l2_bytes = 0, int cap = 4096)
+        : global_kv(size_t(cap) * 4u, 0), local_kv(size_t(cap) * 8u, 0) {
+        if (vram_bytes > 0) {
+            vram_pool.assign(vram_bytes, 0);
+            alloc = std::make_shared<SlabAllocator>(vram_bytes);
+        }
+        if (pinned_l2_bytes > 0) {
+            auto buf = std::make_shared<std::vector<uint8_t>>(pinned_l2_bytes, 0);
+            l2_pool = std::make_shared<PinnedHostPool>();
+            l2_pool->alloc = std::make_shared<SlabAllocator>(pinned_l2_bytes);
+            l2_pool->base = buf->data();
+            l2_pool->bytes = pinned_l2_bytes;
+            l2_pool->backing = std::move(buf);
+        }
+    }
+
+    size_t bytes(bool local, int count) const { return size_t(count) * (local ? 8u : 4u); }
+    void copy(bool local, int start, int count, void *host, bool restore) {
+        BlockTransferOp op{local, start, count, host};
+        copy_blocks(std::span<const BlockTransferOp>(&op, 1), restore);
+    }
+    void copy_blocks(std::span<const BlockTransferOp> ops, bool restore) {
+        for (const auto &op : ops) {
+            size_t stride = op.local ? 8u : 4u;
+            auto &buf = op.local ? local_kv : global_kv;
+            size_t off = size_t(op.start) * stride;
+            size_t len = size_t(op.count) * stride;
+            if (restore)
+                std::memcpy(buf.data() + off, op.host, len);
+            else
+                std::memcpy(op.host, buf.data() + off, len);
+        }
+    }
+    size_t vram_capacity() const { return alloc ? alloc->capacity() : 0; }
+    std::shared_ptr<SlabAllocator> vram_allocator() const { return alloc; }
+    void copy_device_blocks(std::span<const DeviceBlockOp> ops, bool restore, bool do_sync = true) {
+        for (const auto &op : ops) {
+            size_t stride = op.local ? 8u : 4u;
+            auto &buf = op.local ? local_kv : global_kv;
+            size_t off = size_t(op.start) * stride;
+            size_t len = size_t(op.count) * stride;
+            if (restore)
+                std::memcpy(buf.data() + off, vram_pool.data() + op.slab.offset, len);
+            else
+                std::memcpy(vram_pool.data() + op.slab.offset, buf.data() + off, len);
+        }
+        if (do_sync)
+            sync();
+    }
+    void demote_vram_to_host(Slab slab, void *host, size_t n) {
+        std::memcpy(host, vram_pool.data() + slab.offset, n);
+    }
+    std::shared_ptr<PinnedHostPool> pinned_l2_pool() { return l2_pool; }
+    size_t logits_bytes() const { return 0; }
+    void copy_logits_device(Slab, bool) {}
+    void demote_logits_to_host(Slab, void *) {}
+    void copy_logits_to_host(float *) {}
+    bool has_assistant() const { return false; }
+    size_t assistant_bytes(int) const { return 0; }
+    void copy_assistant(int, void *, bool) {}
+    void copy_assistant_device(int, Slab, bool, bool = true) {}
+    void sync() { ++sync_calls; }
+};
+static_assert(KvTierPort<FakeKvTier>);
+
+struct FakeServeEngine {
+    Plan plan;
+    PrefixState prefix;
+    PrefixKey key{"rev", "tok", "q4", "grouped", std::nullopt};
+    StartupTiming st{};
+    int resets = 0;
+    int sampler_resets = 0;
+    int rewinds = 0;
+    int snapshots = 0;
+    int restores = 0;
+    int turns = 0;
+    bool allow_rewind = false;
+
+    explicit FakeServeEngine(int cap = 4096, int chunk = 64) : plan(cap, chunk), prefix(plan) {}
+
+    PrefixKey prefix_key() const { return key; }
+    int prefix_position() const { return prefix.position(); }
+    const PrefixState &active_prefix() const { return prefix; }
+    bool has_drafter() const { return false; }
+    bool drafter_aligned() const { return false; }
+    void sync_stream() {}
+    void reset_all() {
+        prefix.reset();
+        ++resets;
+    }
+    void reset_drafter() {}
+    void reset_sampler() { ++sampler_resets; }
+    bool rewind_target_tail(std::span<const int> ids) {
+        if (!allow_rewind || prefix.ids().empty())
+            return false;
+        size_t keep = std::min(prefix.ids().size(), ids.size());
+        if (keep < 2)
+            return false;
+        ++rewinds;
+        return true;
+    }
+    SessionCache::State snapshot_for_cache(FakeKvTier &t) {
+        ++snapshots;
+        const bool l1 = t.vram_capacity() > 0;
+        std::vector<float> logits = l1 ? std::vector<float>{} : std::vector<float>{1.0f, 2.0f};
+        return SessionCache::State{
+            prefix,
+            std::move(logits),
+            123,
+            456,
+            true,
+            0,
+            {},
+            {},
+            prefix.has_logits() ? (l1 ? PayloadResidency::DeviceResident : PayloadResidency::Host)
+                                : PayloadResidency::None,
+            PayloadResidency::None};
+    }
+    void restore_from_cache(const SessionCache::State &state, FakeKvTier &) {
+        ++restores;
+        prefix.restore(state.prefix);
+    }
+    std::vector<int> generate_speculative_turn(std::span<const int>, int, int,
+                                               const SamplerConfig &, const SpeculationOptions &,
+                                               DFlashStats *, RunStats *,
+                                               std::function<void(bool)>,
+                                               std::function<bool(int)>) {
+        assert(false);
+        return {};
+    }
+    std::vector<int> generate_turn(std::span<const int> ids, int limit, const SamplerConfig &,
+                                   RunStats *run_st, std::function<void(bool)> ckpt,
+                                   std::function<bool(int)> emit) {
+        ++turns;
+        int reused = prefix.prepare(key, ids, limit);
+        auto suffix = ids.subspan(size_t(reused));
+        for (size_t off = 0; off < suffix.size(); off += size_t(plan.chunk)) {
+            auto sub = suffix.subspan(off, std::min(size_t(plan.chunk), suffix.size() - off));
+            prefix.forward(sub, [](int, auto) { return true; });
+            if (ckpt)
+                ckpt(off + sub.size() == suffix.size());
+        }
+        std::vector<int> out;
+        for (int i = 0; i < limit; ++i) {
+            int tok = 100 + i;
+            out.push_back(tok);
+            if (emit && !emit(tok))
+                break;
+        }
+        if (run_st) {
+            run_st->prompt_tokens = int(ids.size());
+            run_st->prefill_tokens_run = int(suffix.size());
+            run_st->generated_tokens = int(out.size());
+        }
+        return out;
+    }
+    const StartupTiming &startup_timing() const { return st; }
+};
+static_assert(ServeEnginePort<FakeServeEngine, FakeKvTier>);
+
+void test_jsonl_codec_and_cadence() {
+    SamplerConfig def{0.0f, 0, 1.0f, 906};
+    // '.' is intentionally permitted in --serve identifiers.
+    auto req = parse_serve_request(
+        R"({"workspace_id":"ws.1","session_id":"sess.a_2","request_id":"req-3.0","ids":[1,2,3],"max_tokens":4,"temp":0.5,"seed":77,"stream":true})",
+        16, def);
+    assert(req.workspace_id == "ws.1" && req.session_id == "sess.a_2" &&
+           req.request_id == "req-3.0");
+    assert(req.ids == (std::vector<int>{1, 2, 3}) && req.max_tokens == 4 && req.seeded &&
+           req.sampler.seed == 77 && req.stream);
+
+    auto reject = [&](const std::string &line) {
+        bool threw = false;
+        try {
+            (void)parse_serve_request(line, 16, def);
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        assert(threw);
+    };
+    reject(R"({"workspace_id":"bad/id","ids":[1]})");
+    reject(R"({"ids":[1],"temp":nan})");
+    reject(R"({"ids":[1],"top_p":inf})");
+
+    // CheckpointCadence single source of truth.
+    CheckpointCadence cad{512, true};
+    assert(should_save_checkpoint(512, 64, 1024, 64, false, cad));
+    assert(!should_save_checkpoint(448, 64, 1024, 64, false, cad));
+    assert(should_save_checkpoint(960, 64, 1024, 64, false, cad)); // tail_checkpoint
+    assert(should_save_checkpoint(100, 64, 100, 64, true, cad));   // is_last
+    assert(expired_assistant_prefix(2560, 512, 2048, true, 0, {0, false}) == 512);
+    assert(expired_assistant_prefix(2560, 512, 2048, true, 0, {2048, false}) == 0);
+}
+
+void test_coordinator_lifecycle_cache_and_cancel() {
+    FakeKvTier transfer(16384, 16384);
+    FakeServeEngine engine;
+    ServeCoordinatorConfig cfg;
+    cfg.capacity = 4096;
+    cfg.chunk = 64;
+    cfg.default_max_tokens = 3;
+    cfg.cache_enabled = true;
+    cfg.min_tokens = 64;
+    cfg.cadence = CheckpointCadence{128, false};
+
+    SessionCoordinator coord(engine, transfer,
+                             SessionCache(1 << 20, 4, 64, 64, false, transfer.vram_capacity()),
+                             cfg);
+    std::ostringstream out, err;
+
+    // 1. Blank line ignored.
+    assert(!coord.handle_line("   \t  ", out, err));
+
+    // 2. First turn saves checkpoint on session s1.
+    std::string p1 = R"({"workspace_id":"ws.1","session_id":"s.1","request_id":"r.1","ids":[)";
+    for (int i = 0; i < 128; ++i)
+        p1 += (i ? "," : "") + std::to_string(i + 1);
+    p1 += R"(],"max_tokens":2,"stream":true})";
+    assert(coord.handle_line(p1, out, err));
+    assert(engine.snapshots == 1 && coord.saved_position() == 128);
+    assert(out.str().find("\"request_id\":\"r.1\",\"token\":100") != std::string::npos);
+
+    // 3. Switch to s2 -> saves/resets; switch back to s1 -> restores from L1 cache!
+    out.str("");
+    std::string p2 = R"({"workspace_id":"ws.1","session_id":"s.2","request_id":"r.2","ids":[)";
+    for (int i = 0; i < 64; ++i)
+        p2 += (i ? "," : "") + std::to_string(500 + i);
+    p2 += R"(],"max_tokens":2})";
+    assert(coord.handle_line(p2, out, err));
+    assert(coord.active_session() == "s.2");
+
+    out.str("");
+    assert(coord.handle_line(p1, out, err));
+    assert(engine.restores == 1 && coord.cache().vram_hits() == 1);
+
+    // 4. clear_cache resets active session and clears cache bytes.
+    out.str("");
+    assert(coord.handle_line(R"({"clear_cache":"all"})", out, err));
+    assert(out.str().find("\"ok\":true,\"cache_bytes\":0") != std::string::npos);
+    assert(coord.saved_position() == 0);
+
+    // 5. Cancellation during emit/checkpoint resets state cleanly and emits error JSON.
+    out.str("");
+    err.str("");
+    assert(coord.handle_line(p1, out, err, [] { return true; }));
+    assert(out.str().find("\"error\":\"cancelled\"") != std::string::npos);
+    assert(coord.saved_position() == 0);
+}
+
+void test_coordinator_rewind_without_cache() {
+    FakeKvTier transfer;
+    FakeServeEngine engine;
+    engine.allow_rewind = true;
+    ServeCoordinatorConfig cfg;
+    cfg.capacity = 4096;
+    cfg.chunk = 64;
+    cfg.default_max_tokens = 2;
+    cfg.cache_enabled = false;
+    SessionCoordinator coord(engine, transfer, SessionCache(0, 1, 64, 64), cfg);
+    std::ostringstream out, err;
+    assert(coord.handle_line(R"({"workspace_id":"w","session_id":"s","ids":[1,2,3,4]})", out, err));
+    assert(coord.handle_line(R"({"workspace_id":"w","session_id":"s","ids":[1,2,9,9]})", out, err));
+    assert(engine.rewinds == 1);
+}
+
+} // namespace
+
+int main() {
+    test_jsonl_codec_and_cadence();
+    test_coordinator_lifecycle_cache_and_cancel();
+    test_coordinator_rewind_without_cache();
+    std::cout << "session coordinator tests PASS\n";
+    return 0;
+}

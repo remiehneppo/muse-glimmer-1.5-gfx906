@@ -37,6 +37,17 @@ inline const char *kv_mode_name(KvMode m) {
     return (m == KvMode::GlobalQ4) ? "q4" : "fp16";
 }
 
+// Optional side-allocation budget (DMA staging, DFlash weights/taps, sparse scratch)
+// folded into WorkspacePlan::check_vram without changing default allocations.
+struct ExtraVramBudget {
+    size_t staging_bytes = 0;
+    size_t assistant_bytes = 0;
+    size_t sparse_bytes = 0;
+    size_t total() const {
+        return checked_add(staging_bytes, checked_add(assistant_bytes, sparse_bytes));
+    }
+};
+
 // Deterministic, overflow-checked VRAM planner for weights, FP16/Global-Q4 KV cache, and
 // single-stream scratch buffers. Non-overlapping attention and FFN temporaries share `stage`.
 struct WorkspacePlan {
@@ -62,6 +73,8 @@ struct WorkspacePlan {
 
     size_t weights_bytes = 0;
     size_t kv_cache_vram_bytes = 0;
+    ExtraVramBudget extra_vram{};
+    size_t extra_vram_bytes = 0;
     size_t headroom_bytes = 256ULL << 20;
 
     size_t kv_local_per_layer_kv_bytes = 0;
@@ -72,7 +85,6 @@ struct WorkspacePlan {
 
     // Persistent scratch offsets (within scratch buffer)
     size_t off_x = 0;
-    size_t off_residual = 0;
     size_t off_norm_out = 0;
     size_t off_a8_codes = 0;
     size_t off_a8_sums = 0;
@@ -108,7 +120,8 @@ struct WorkspacePlan {
                                 KvMode kv_mode = KvMode::Fp16,
                                 size_t headroom_bytes = 256ULL << 20,
                                 int batch_slots = 1,
-                                size_t kv_cache_vram_bytes = 0) {
+                                size_t kv_cache_vram_bytes = 0,
+                                ExtraVramBudget extra_vram = {}) {
         if (batch_slots < 1 || batch_slots > 8)
             throw std::invalid_argument("batch_slots must be in [1, 8]");
         WorkspacePlan w;
@@ -119,6 +132,8 @@ struct WorkspacePlan {
         w.kv_mode = kv_mode;
         w.weights_bytes = align_up(weights_bytes, kAlign);
         w.kv_cache_vram_bytes = align_up(kv_cache_vram_bytes, kAlign);
+        w.extra_vram = extra_vram;
+        w.extra_vram_bytes = align_up(extra_vram.total(), kAlign);
         w.headroom_bytes = headroom_bytes;
 
         // Local SWA layers stay FP16; global layers use FP16 (512 B/tok) or Q4 (160 B/tok).
@@ -147,7 +162,6 @@ struct WorkspacePlan {
         };
 
         w.off_x = alloc_scratch(checked_mul(m, kHidden * sizeof(float)));
-        w.off_residual = alloc_scratch(checked_mul(m, kHidden * sizeof(float)));
         w.off_norm_out = alloc_scratch(checked_mul(m, kFfnHidden * sizeof(float)));
         w.off_a8_codes = alloc_scratch(checked_mul(m, kFfnHidden * sizeof(int8_t)));
         w.off_a8_sums = alloc_scratch(checked_mul(m, (kFfnHidden / 256) * sizeof(int32_t)));
@@ -205,9 +219,11 @@ struct WorkspacePlan {
     }
 
     size_t total_allocated_bytes() const {
-        return checked_add(weights_bytes,
-                           checked_add(kv_total_bytes,
-                                       checked_add(kv_cache_vram_bytes, scratch_bytes)));
+        return checked_add(
+            weights_bytes,
+            checked_add(kv_total_bytes,
+                        checked_add(kv_cache_vram_bytes,
+                                    checked_add(extra_vram_bytes, scratch_bytes))));
     }
 
     size_t total_required_bytes() const {
@@ -223,6 +239,9 @@ struct WorkspacePlan {
                 " MiB, kv=" + std::to_string(kv_total_bytes >> 20) +
                 " MiB, vram_cache=" + std::to_string(kv_cache_vram_bytes >> 20) +
                 " MiB, scratch=" + std::to_string(scratch_bytes >> 20) +
+                (extra_vram_bytes > 0
+                     ? " MiB, extra=" + std::to_string(extra_vram_bytes >> 20)
+                     : std::string()) +
                 " MiB, headroom=" + std::to_string(headroom_bytes >> 20) +
                 " MiB, batch_slots=" + std::to_string(batch_slots) + "), available " +
                 std::to_string(free_vram_bytes >> 20) + " MiB");

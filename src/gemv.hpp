@@ -1,7 +1,5 @@
 #pragma once
-#include "bench_input.hpp"
-#include "group_dot.hpp"
-#include "gemv_lanes.hpp"
+#include "w4_layout.hpp"
 #include <hip/hip_runtime.h>
 
 namespace muse {
@@ -11,39 +9,6 @@ __device__ inline int group_dot(uint32_t word, const uint32_t *a) {
     for (int d = 16; d; d /= 2)
         dot += __shfl_down(dot, d, 32);
     return dot;
-}
-
-// All five supported shapes have an even group count and rows divisible by 16.
-template <unsigned Lanes, unsigned Groups>
-__global__ void tiled_gemv(const uint32_t *codes, const Params *params, const uint32_t *a,
-                           const int32_t *sums, float sx, float *out) {
-    constexpr unsigned subgroup = Lanes < 32 ? Lanes : 32;
-    constexpr unsigned width = 32 / subgroup, step = Lanes / subgroup;
-    static_assert(Groups % step == 0);
-    unsigned lane = threadIdx.x % Lanes;
-    unsigned row = blockIdx.x * (blockDim.x / Lanes) + threadIdx.x / Lanes;
-    float total = 0;
-#pragma clang loop unroll(disable)
-    for (unsigned g = 0; g < Groups; g += step) {
-        unsigned group = g + lane / subgroup;
-        unsigned word = g * 32 + lane * width;
-        int dot = packed_dot<Lanes>(codes + row * Groups * 32 + word, a + 2 * word);
-        for (unsigned d = subgroup / 2; d; d /= 2)
-            dot += __shfl_down(dot, d, subgroup);
-        auto p = params[row * Groups + group];
-        float value = (dot + sums[group] * float(p.offset)) * float(p.scale);
-        // Broadcast before branching so that lane 32 participates.
-        float second = 0;
-        if constexpr (step == 2)
-            second = __shfl(value, 32, 64);
-        if (!lane) {
-            total += value;
-            if constexpr (step == 2)
-                total += second;
-        }
-    }
-    if (!lane)
-        out[row] = total * sx;
 }
 
 // Grouped W4A8 GEMV row (four rows per block, 32 lanes per half-wave, 8 cols/lane).

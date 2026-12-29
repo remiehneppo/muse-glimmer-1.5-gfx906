@@ -1,4 +1,5 @@
 #pragma once
+#include "a8.hpp"
 #include "attention.hpp"
 #include <cmath>
 #include <cstdint>
@@ -237,18 +238,6 @@ __global__ void attention_fp16(const float *q, const __half *k_cache, const __ha
                                        splits);
 }
 
-// Device-position M=1 decode variant for HIP Graph capture across steps.
-template <int HeadsPerBlock>
-__global__ void attention_fp16_devpos(const float *q, const __half *k_cache, const __half *v_cache,
-                                      const float *qkvg_for_gate, float *out, float *partial_m,
-                                      float *partial_l, float *partial_o, const int32_t *d_pos,
-                                      int slots, bool local, int splits) {
-    if (blockIdx.y != 0)
-        return;
-    attention_fp16_impl<HeadsPerBlock>(q, k_cache, v_cache, qkvg_for_gate, out, partial_m,
-                                       partial_l, partial_o, *d_pos, 0, slots, local, splits);
-}
-
 // Combine split-K partial softmax states (m, l, o) across `splits` segments and apply sigmoid(gate).
 // Grid: (32, M), Block: one lane per output component.
 // Each wave computes the same maximum and denominator independently.
@@ -343,6 +332,102 @@ __global__ __launch_bounds__(kHeadDim, 1) void attention_splitk_reduce(const flo
     }
     float *dst = out + (size_t(tok) * kNumQHeads + head) * kHeadDim;
     dst[j] = value;
+}
+
+inline void launch_attention_reduce(hipStream_t stream, AttentionReducerKind kind, const float *pm,
+                                    const float *pl, const float *po, const float *qkvg, float *out,
+                                    int m, int splits) {
+    if (kind == AttentionReducerKind::Long) {
+        hipLaunchKernelGGL(attention_splitk_reduce_long, dim3(kNumQHeads, m), kHeadDim, 0, stream,
+                           pm, pl, po, qkvg, out, m, splits);
+    } else if (kind == AttentionReducerKind::Short) {
+        hipLaunchKernelGGL(attention_splitk_reduce, dim3(kNumQHeads, m), kHeadDim, 0, stream, pm,
+                           pl, po, qkvg, out, m, splits);
+    }
+}
+
+// Attention output is exactly 16 groups of 256 values. One wave owns
+// each group and each lane keeps four values across the peak reduction.
+constexpr int kAttentionA8Threads = 1024;
+__device__ inline void store_attention_a8(const float (&v)[4], float *scales, int8_t *codes,
+                                          int32_t *sums) {
+    int t = threadIdx.x;
+    int lane = t % 64;
+    int i = blockIdx.x * kAttentionA8Threads + t;
+    float peak = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+    for (int d = 32; d; d >>= 1)
+        peak = fmaxf(peak, __shfl_down(peak, d, 64));
+    __shared__ float peaks[16];
+    if (!lane)
+        peaks[t / 64] = peak;
+    __syncthreads();
+    peak = lane < 16 ? peaks[lane] : 0.0f;
+#pragma unroll
+    for (int d = 8; d; d >>= 1)
+        peak = fmaxf(peak, __shfl_down(peak, d, 64));
+    float sx = a8_scale(__shfl(peak, 0, 64));
+    if (!t)
+        scales[blockIdx.x] = sx;
+    int8_t q[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        q[j] = a8_code(v[j], sx);
+    int pack;
+    __builtin_memcpy(&pack, q, sizeof(pack));
+    __builtin_memcpy(codes + 4 * i, &pack, sizeof(pack));
+    int sum = __builtin_amdgcn_sdot4(pack, 0x01010101, 0, false);
+#pragma unroll
+    for (int d = 32; d; d >>= 1)
+        sum += __shfl_down(sum, d, 64);
+    if (!lane)
+        sums[i / 64] = sum;
+}
+
+__global__ void attention_a8(const float *x, float *scales, int8_t *codes, int32_t *sums) {
+    int t = threadIdx.x;
+    int i = blockIdx.x * kAttentionA8Threads + t;
+    float v[4];
+    __builtin_memcpy(v, __builtin_assume_aligned(x + 4 * i, 16), sizeof(v));
+    store_attention_a8(v, scales, codes, sums);
+}
+
+// Each half-wave owns one head. Accumulate the splits in the same order
+// as attention_splitk_reduce and quantize without a global FP32 round trip.
+constexpr int kFusedSplits = 4;
+__global__ __launch_bounds__(kAttentionA8Threads) void attention_reduce_a8(
+    const float *partial_m, const float *partial_l, const float *partial_o, const float *qkvg,
+    float *scales, int8_t *codes, int32_t *sums) {
+    constexpr int splits = kFusedSplits;
+    static_assert(kHeadDim == 32 * 4 && kNumQHeads == kAttentionA8Threads / 32);
+    int t = threadIdx.x;
+    int tok = blockIdx.x;
+    int base = (tok * kNumQHeads + t / 32) * splits;
+    int j = (t % 32) * 4;
+    float peak = -INFINITY;
+#pragma unroll
+    for (int s = 0; s < splits; ++s)
+        peak = fmaxf(peak, partial_m[base + s]);
+
+    float v[4] = {};
+    float length = 0;
+#pragma unroll
+    for (int s = 0; s < splits; ++s) {
+        float w = expf(partial_m[base + s] - peak);
+        length += partial_l[base + s] * w;
+        const float *src = partial_o + (base + s) * kHeadDim + j;
+        float part[4];
+        __builtin_memcpy(part, __builtin_assume_aligned(src, 16), sizeof(part));
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+            v[c] += part[c] * w;
+    }
+    float inv = length > 0 ? 1.f / length : 0.f;
+    const float *gate = qkvg + tok * kQkvgCols + kQkvgCols - kNumQHeads * kHeadDim + 4 * t;
+#pragma unroll
+    for (int c = 0; c < 4; ++c)
+        v[c] = (v[c] * inv) * (1.f / (1.f + expf(-gate[c])));
+    store_attention_a8(v, scales, codes, sums);
 }
 
 } // namespace muse

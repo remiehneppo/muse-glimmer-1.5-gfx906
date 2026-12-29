@@ -1,4 +1,6 @@
 #pragma once
+#include "session_coordinator.hpp"
+#include "speculative_scheduler.hpp"
 #include "w4a16_kernels.hpp"
 #include <cfloat>
 #include <cmath>
@@ -22,100 +24,14 @@ inline int dflash_ring_slot(int pos, int window) {
 // elided. Keep the original batch boundaries for W4A16 projections.
 constexpr int dflash_expired_prefix(int suffix, int chunk, int window, bool allow_skip,
                                      int pos = 0, int interval = 0, bool tail_checkpoint = false) {
-    // Chunks begin at the reused prefix, which need not be chunk-aligned.
-    // The extra snapshot observes the ring before the last (possibly short) chunk.
-    if (tail_checkpoint && suffix > chunk)
-        suffix = ((suffix - 1) / chunk) * chunk;
-    if (interval > 0) {
-        // The server saves after the chunk crossing an absolute interval.
-        const int distance = interval - pos % interval;
-        const int64_t boundary = int64_t((distance - 1) / chunk + 1) * chunk;
-        if (boundary < suffix)
-            suffix = int(boundary);
-    }
-    return !allow_skip || suffix <= window ? 0 : (suffix - window) / chunk * chunk;
+    return expired_assistant_prefix(suffix, chunk, window, allow_skip, pos,
+                                    CheckpointCadence{interval, tail_checkpoint});
 }
 
 // Select GQA-4 split-K partition count for assistant bidirectional-in-block attention.
 inline int dflash_attn_splits(int total_keys) {
     return (total_keys <= 128) ? 1 : (total_keys <= 1024) ? 8 : 16;
 }
-
-// EMA adaptive draft block policy: switches between {16, 8, 4} and bypasses the drafter
-// for kBypassSteps standalone 1-token steps when acceptance stays below 0.18 at block=4.
-struct AdaptiveDraftPolicy {
-    static constexpr int kBypassSteps = 8;
-
-    float alpha = 0.35f;
-    float ema = 0.45f;
-    int block_size = 16;
-    int bypass_remaining = 0;
-    int cycles_at_block = 0;
-    int transitions = 0;
-    int bypass_bursts = 0;
-
-    explicit AdaptiveDraftPolicy(int initial_block = 16)
-        : block_size((initial_block == 4 || initial_block == 8 || initial_block == 16)
-                         ? initial_block
-                         : 16) {}
-
-    bool in_bypass() const { return bypass_remaining > 0; }
-    int current_block() const { return block_size; }
-
-    void consume_bypass_step() {
-        if (bypass_remaining <= 0)
-            return;
-        --bypass_remaining;
-        if (bypass_remaining == 0) {
-            block_size = 4;
-            ema = 0.25f;
-            cycles_at_block = 0;
-            ++transitions;
-        }
-    }
-
-    void observe(int accepted_drafts) {
-        if (block_size <= 1)
-            return;
-        float denom = float(block_size - 1);
-        float rate = float(accepted_drafts) / denom;
-        if (rate < 0.0f)
-            rate = 0.0f;
-        if (rate > 1.0f)
-            rate = 1.0f;
-        ema = alpha * rate + (1.0f - alpha) * ema;
-        ++cycles_at_block;
-        if (cycles_at_block < 2)
-            return;
-
-        auto transition_to = [&](int next_block) {
-            float scaled = ema * float(block_size - 1) / float(next_block - 1);
-            ema = (scaled < 1.0f) ? scaled : 1.0f;
-            block_size = next_block;
-            cycles_at_block = 0;
-            ++transitions;
-        };
-
-        if (block_size == 16) {
-            if (ema < 0.20f)
-                transition_to(8);
-        } else if (block_size == 8) {
-            if (ema < 0.24f)
-                transition_to(4);
-            else if (ema >= 0.52f)
-                transition_to(16);
-        } else if (block_size == 4) {
-            if (ema < 0.18f) {
-                bypass_remaining = kBypassSteps;
-                cycles_at_block = 0;
-                ++bypass_bursts;
-                ++transitions;
-            } else if (ema >= 0.55f) {
-                transition_to(8);
-            }
-        }
-    }
-};
 
 #ifdef __HIPCC__
 

@@ -1,6 +1,6 @@
 #pragma once
+#include "w4_layout.hpp"
 #include "wave_attention.hpp"
-#include "group_dot.hpp"
 
 #ifdef __HIPCC__
 namespace muse {

@@ -1,6 +1,7 @@
 #pragma once
 #include "container.hpp"
 #include "hip_bench.hpp"
+#include "session_coordinator.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -24,21 +25,6 @@ namespace muse {
 struct WeightUpload {
     const TensorEntry *entry;
     size_t dev_offset;
-};
-
-struct StartupTiming {
-    double open_ms = 0.0;
-    double read_ms = 0.0;
-    double sha256_ms = 0.0;
-    double h2d_ms = 0.0;
-    double norms_ms = 0.0;
-    double verify_rb_ms = 0.0;
-    double repack_ms = 0.0;
-    double total_ms = 0.0;
-    size_t weight_bytes = 0;
-    size_t tensor_count = 0;
-    bool verify_sha = false;
-    bool direct_io = false;
 };
 
 namespace detail_upload {

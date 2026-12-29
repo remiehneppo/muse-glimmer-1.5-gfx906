@@ -1,6 +1,7 @@
 #include "attention.hpp"
-#include "generation.hpp"
+#include "plan.hpp"
 #include <cassert>
+#include <vector>
 using namespace muse;
 
 template <class F> void reject(F f) {
@@ -85,7 +86,7 @@ void check_adaptive_splits() {
                 }
                 assert(q4.global == (1 << kInvShiftDefault) && q4.global_seg == inv_segment_keys(pos));
             } else {
-                assert(q4.global == (pos >= 65536 && pos < 131072 ? 128 : global));
+                assert(q4.global == global);
                 assert(q4.global_seg == 0);
             }
             assert(attention_splits(pos, 1, false, true) == attention_splits(pos, 1, false));
@@ -123,9 +124,8 @@ void check_adaptive_splits() {
     }
 }
 
-void check_generation() {
+void check_extends() {
     int prompt[] = {200000, eot, 7};
-    Plan p(10, 5);
     int appended[] = {200000, eot, 7, 42};
     int different[] = {200000, 1, 7};
     assert(extends(prompt, {}));
@@ -133,29 +133,80 @@ void check_generation() {
     assert(extends(appended, prompt));
     assert(!extends(prompt, appended));
     assert(!extends(different, prompt));
-    for (int stop : {eos, eot, 13}) {
-        int calls = 0;
-        auto result = generate(p, prompt, 3, [&](std::span<const int> ids) {
-            if (calls == 0)
-                assert(ids.size() == 3 && ids[1] == eot);
-            else
-                assert(ids.size() == 1 && ids[0] == 13);
-            ++calls;
-            return stop;
-        });
-        assert(calls == (stop == 13 ? 3 : 1) && int(result.size()) == calls);
-    }
-    reject([&] {
-        generate(p, prompt, 8, [](auto) {
-            assert(false);
-            return 0;
-        });
-    });
+}
+
+void check_attention_plan() {
+    // SparseConfig validation & budgets
+    SparseConfig sp{128, 4, false, 0};
+    sp.validate(262144, 512, 13);
+    assert(sp.budget(16384) == 128 && sp.blocks_per_split(16384, 512) == 19);
+    assert(sp.enabled(16384, 128, 0) && !sp.enabled(16383, 128, 0) && !sp.enabled(16384, 127, 0));
+    SparseConfig sp_adapt{256, 4, true, 1u << 2};
+    assert(sp_adapt.budget(16384) == 128 && sp_adapt.budget(32768) == 192 &&
+           sp_adapt.budget(65536) == 256);
+    assert(!sp_adapt.enabled(16384, 512, 2) && sp_adapt.enabled(16384, 512, 1));
+    reject([&] { SparseConfig{128, 4, false, 1u << 13}.validate(262144, 512, 13); });
+    reject([&] { SparseConfig{128, 3, false, 0}.validate(262144, 512, 13); });
+    reject([&] { SparseConfig{270, 4, false, 0}.validate(262144, 512, 13); });
+    reject([&] { SparseConfig{128, 4, false, 0}.validate(262145, 512, 13); });
+    reject([&] { SparseConfig{128, 4, false, 0}.validate(262144, 513, 13); });
+
+    // Reducer selection
+    assert(select_attention_reducer(true, 1, true, false) == AttentionReducerKind::None);
+    assert(select_attention_reducer(true, 4, true, false) == AttentionReducerKind::FusedA8);
+    assert(select_attention_reducer(true, 4, true, true) == AttentionReducerKind::Short);
+    assert(select_attention_reducer(true, 256, true, false) == AttentionReducerKind::Long);
+    assert(select_attention_reducer(true, 300, true, false) == AttentionReducerKind::Short);
+    assert(select_attention_reducer(false, 256, true, false) == AttentionReducerKind::Short);
+    assert(select_attention_reducer(false, 4, true, false) == AttentionReducerKind::Short);
+
+    // Verify subdivision straddling compact octave transitions
+    const AttentionPolicy inv_pol{true, true, 9, true};
+    auto s1 = next_attention_step(32765, 8, 0, false, true, 0, inv_pol);
+    assert(s1.offset == 0 && s1.rows == 2 && s1.splits == 512 &&
+           s1.kernel == AttentionKernelKind::Fa2Inv && s1.reducer == AttentionReducerKind::Short);
+    auto s2 = next_attention_step(32765, 8, 2, false, true, 0, inv_pol);
+    assert(s2.offset == 2 && s2.rows == 1 && s2.splits == 256 &&
+           s2.kernel == AttentionKernelKind::Fa2Inv);
+    auto s3 = next_attention_step(32765, 8, 3, false, true, 0, inv_pol);
+    assert(s3.offset == 3 && s3.rows == 5 && s3.splits == 320 &&
+           s3.kernel == AttentionKernelKind::Fa2Inv);
+    auto s4 = next_attention_step(40958, 4, 0, false, true, 0, inv_pol);
+    assert(s4.rows == 2 && s4.splits == 320);
+    auto s5 = next_attention_step(40958, 4, 2, false, true, 0, inv_pol);
+    assert(s5.rows == 2 && s5.splits == 384);
+    assert(next_attention_step(16384, 20, 0, false, true, 0, inv_pol).rows == 16);
+
+    // Sparse prefill selection vs masking/local/verify
+    const AttentionPolicy sp_pol{true, true, kInvShiftDefault, false, false, false, true, sp_adapt};
+    auto sp_step = next_attention_step(16384, 128, 0, false, false, 1, sp_pol);
+    assert(sp_step.kernel == AttentionKernelKind::SparseFa2 && sp_step.rows == 128 &&
+           sp_step.splits == kSparseSplits);
+    assert(next_attention_step(16384, 128, 0, false, false, 2, sp_pol).kernel ==
+           AttentionKernelKind::Prefill);
+    assert(next_attention_step(16384, 128, 0, true, false, 1, sp_pol).kernel ==
+           AttentionKernelKind::Prefill);
+    assert(next_attention_step(16384, 128, 0, false, true, 1, sp_pol).kernel ==
+           AttentionKernelKind::Fa2Inv);
+
+    // Fixed schedule never switches to FA2/Wave
+    const AttentionPolicy fixed_pol{false, true};
+    assert(next_attention_step(16384, 1, 0, false, false, 0, fixed_pol).kernel ==
+           AttentionKernelKind::Ordered);
+    auto fp = next_attention_step(16384, 128, 0, false, false, 0, fixed_pol);
+    assert(fp.kernel == AttentionKernelKind::Prefill && !fp.fast_prefill);
+
+    // Adaptive M=1 selects Fa2Inv for Q4 >= kInvMinPos and Wave otherwise
+    assert(next_attention_step(16384, 1, 0, false, false, 0, inv_pol).kernel ==
+           AttentionKernelKind::Fa2Inv);
+    assert(next_attention_step(8192, 1, 0, false, false, 0, inv_pol).kernel ==
+           AttentionKernelKind::Wave);
 }
 
 int main() {
-    check_generation();
+    check_extends();
     check_adaptive_splits();
+    check_attention_plan();
     for (int u : {1, 5, 64, 511, 512, 1024})
         check_ring(8193, u);
     check_ring(2049, 1);

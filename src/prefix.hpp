@@ -1,5 +1,6 @@
 #pragma once
-#include "generation.hpp"
+#include "plan.hpp"
+#include <vector>
 #include <cmath>
 #include <optional>
 #include <string>

@@ -20,14 +20,6 @@
 #ifdef __HIPCC__
 namespace muse {
 
-constexpr int kSparseKeys = 64;
-constexpr int kSparseMaxBlocks = 4096;
-constexpr int kSparseMaxSel = kSparseListStride - 1;
-constexpr int kSparseRecent = 8;
-constexpr int kSparseSplits = 8;
-constexpr int kSparseMinPos = 16384;
-constexpr int kSparseRowsPerGroup = 4; // TileQ of the 512-thread FA2 kernel
-
 // Block `b` of KV head `kvh`: min and max of every dimension. Layout [kvh][dim][block].
 __global__ __launch_bounds__(kHeadDim) void sparse_block_summary(const KvQ4Group *__restrict__ keys,
                                                                  float *__restrict__ mn,
@@ -98,12 +90,6 @@ __global__ __launch_bounds__(256) void sparse_block_score(const float *__restric
         best = fmaxf(best, acc[h]);
     score[(size_t(kvh) * kSparseMaxGroups + g) * kSparseMaxBlocks + b] = best;
 }
-
-constexpr int sparse_budget(int pos) {
-    return pos < 32768 ? 128 : pos < 65536 ? 192 : 256;
-}
-static_assert(sparse_budget(32767) == 128 && sparse_budget(32768) == 192 &&
-              sparse_budget(65535) == 192 && sparse_budget(65536) == 256);
 
 // One Wave64 per list. Search the ordered FP32 bit patterns for the kth
 // largest score. Each lane owns a consecutive range, so a wave scan breaks
@@ -206,28 +192,18 @@ struct SparseScratch {
     // Only complete 64-key blocks can survive a chunk boundary. Never share
     // summaries across Global layers or restore them from a different session.
     std::vector<int> valid;
+    const SparseConfig config;
     const int topk, rows;
     const bool adaptive;
     const unsigned dense_mask;
-    int budget(int pos) const { return adaptive ? sparse_budget(pos) : topk; }
-    bool enabled(int pos, int m, int layer) const {
-        return pos >= kSparseMinPos && m >= 128 && !(dense_mask & (1u << layer));
-    }
+    int budget(int pos) const { return config.budget(pos); }
+    bool enabled(int pos, int m, int layer) const { return config.enabled(pos, m, layer); }
     SparseScratch(int topk_, int capacity, int chunk, int rows_ = kSparseRowsPerGroup,
                   int layers = 1, bool adaptive_ = false, unsigned dense_mask_ = 0)
-        : valid(layers), topk(adaptive_ ? 256 : topk_), rows(rows_), adaptive(adaptive_),
-          dense_mask(dense_mask_) {
-        if (dense_mask >= (1u << layers))
-            throw std::invalid_argument("--sparse-dense-mask exceeds Global layer count");
-        if (rows != 1 && rows != 2 && rows != 4)
-            throw std::invalid_argument("--sparse-rows must be 1, 2 or 4");
-        // Forced blocks (sink, recent, the chunk and its straddled neighbor) plus top-k must fit.
-        if (topk < 1 || topk > kSparseMaxSel - 3 - kSparseRecent - (chunk + kSparseKeys - 1) / kSparseKeys)
-            throw std::invalid_argument("--sparse-prefill: top-k blocks plus forced blocks exceed 288");
-        if (capacity > kSparseMaxBlocks * kSparseKeys)
-            throw std::invalid_argument("--sparse-prefill supports capacity up to 262144");
-        if (chunk > 512)
-            throw std::invalid_argument("--sparse-prefill supports chunks up to 512 tokens");
+        : valid(layers), config{adaptive_ ? 256 : topk_, rows_, adaptive_, dense_mask_},
+          topk(config.topk), rows(config.rows), adaptive(config.adaptive),
+          dense_mask(config.dense_mask) {
+        config.validate(capacity, chunk, layers);
         const size_t summary = plane * layers * sizeof(float);
         mn.allocate(summary);
         mx.allocate(summary);
@@ -236,10 +212,7 @@ struct SparseScratch {
         list.allocate(size_t(kNumKVHeads) * kSparseMaxGroups * kSparseListStride * sizeof(int32_t));
     }
     // Blocks per split for FA2: an upper bound of the list length divided across the splits.
-    int blocks_per_split(int pos, int m) const {
-        int bound = 2 + kSparseRecent + (m + kSparseKeys - 1) / kSparseKeys + 1 + budget(pos);
-        return (bound + kSparseSplits - 1) / kSparseSplits;
-    }
+    int blocks_per_split(int pos, int m) const { return config.blocks_per_split(pos, m); }
     void truncate(int pos) {
         for (int &n : valid)
             n = std::min(n, pos / kSparseKeys);
@@ -265,23 +238,8 @@ struct SparseScratch {
     void attend(hipStream_t stream, const KvQ4Group *k, const KvQ4Group *v, const float *q,
                 const float *gate, float *out, float *pm, float *pl, float *po,
                 int pos, int slots, int m, bool int8) const {
-        const dim3 grid(kNumKVHeads, (m + rows - 1) / rows, kSparseSplits);
-        auto launch = [&]<int Threads, bool Int8>() {
-            hipLaunchKernelGGL(
-                HIP_KERNEL_NAME(prefill_attention_fa2_s<KvQ4Group, 64, Threads, 8, false, Int8, true>),
-                grid, Threads, 0, stream, q, k, v, gate, out, pm, pl, po, pos, slots, false,
-                kSparseSplits, m, list.as<int32_t>(), blocks_per_split(pos, m));
-        };
-        if (int8 && rows == 4)
-            launch.template operator()<512, true>();
-        else if (int8)
-            throw std::invalid_argument("--qk-int8 requires --sparse-rows 4 for sparse prefill");
-        else if (rows == 1)
-            launch.template operator()<128, false>();
-        else if (rows == 2)
-            launch.template operator()<256, false>();
-        else
-            launch.template operator()<512, false>();
+        launch_sparse_fa2(stream, q, k, v, gate, out, pm, pl, po, pos, slots, m,
+                          list.as<int32_t>(), blocks_per_split(pos, m), rows, int8);
     }
 };
 

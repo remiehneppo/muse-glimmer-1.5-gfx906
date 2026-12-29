@@ -1,6 +1,6 @@
 #pragma once
 #include "norm_case.hpp"
-#include "swiglu_op.hpp"
+#include "swiglu_a8.hpp"
 #include <cstring>
 #include <iomanip>
 

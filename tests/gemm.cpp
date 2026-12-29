@@ -122,37 +122,107 @@ int main() {
     }
     check_gemm_case(3, 8, 768, 16, 2, 5);
 
-    // Dispatch threshold & fallback tests (Grouped-only)
-    for (unsigned n : {8704u, 6656u, 39936u, 202048u}) {
-        unsigned k = (n == 6656u) ? 4096u : 6656u;
-        assert(select_gemm_kernel(1, n, k) == GemmKernel::GemvTuned);
-        assert(select_gemm_kernel(2, n, k) == GemmKernel::SmallM2Lds);
-        assert(select_gemm_kernel(3, n, k) == GemmKernel::SmallM4Lds);
-        assert(select_gemm_kernel(4, n, k) == GemmKernel::SmallM4Lds);
-        assert(select_gemm_kernel(5, n, k) ==
-               ((n >= 39936u) ? GemmKernel::Prefill8x64 : GemmKernel::Prefill8x16));
-        assert(select_gemm_kernel(8, n, k) ==
-               ((n >= 39936u) ? GemmKernel::Prefill8x64 : GemmKernel::Prefill8x16));
-        assert(select_gemm_kernel(12, n, k) ==
-               ((n == 202048u) ? GemmKernel::Prefill16x64 : GemmKernel::Prefill16x16));
-        assert(select_gemm_kernel(16, n, k) ==
-               ((n == 202048u) ? GemmKernel::Prefill16x64 : GemmKernel::Prefill16x16));
-        assert(select_gemm_kernel(17, n, k) == GemmKernel::Prefill32x64);
-        assert(select_gemm_kernel(32, n, k) == GemmKernel::Prefill32x64);
-        assert(select_gemm_kernel(33, n, k) == GemmKernel::Prefill64x64);
-        assert(select_gemm_kernel(64, n, k) == GemmKernel::Prefill64x64);
-        assert(select_gemm_kernel(128, n, k) == GemmKernel::Prefill64x64);
-    }
-    assert(select_gemm_kernel(1, 6656, 19968) == GemmKernel::GemvTuned);
-    assert(select_gemm_kernel(8, 6656, 19968) == GemmKernel::Prefill8x16);
-    assert(select_gemm_kernel(16, 6656, 19968) == GemmKernel::Prefill16x32);
-    assert(select_gemm_kernel(64, 6656, 19968) == GemmKernel::Prefill64x64);
+    // find_shape lookups (no dummy m==1 parameter)
+    assert(find_shape(8704u, 6656u) && find_shape(8704u, 6656u)->op == "qkvg");
+    assert(find_shape(6656u, 4096u) && find_shape(6656u, 4096u)->op == "o");
+    assert(find_shape(39936u, 6656u) && find_shape(39936u, 6656u)->op == "gate_up");
+    assert(find_shape(6656u, 19968u) && find_shape(6656u, 19968u)->op == "down");
+    assert(find_shape(202048u, 6656u) && find_shape(202048u, 6656u)->op == "head");
+    assert(find_shape(1024u, 6656u) == nullptr);
 
-    // Unknown or invalid shapes fall back cleanly to Ref
-    assert(select_gemm_kernel(1, 1024, 6656) == GemmKernel::Ref);
-    assert(select_gemm_kernel(16, 1024, 512) == GemmKernel::Ref);
-    assert(select_gemm_kernel(0, 8704, 6656) == GemmKernel::Ref);
-    assert(select_gemm_kernel(1, 8704, 100) == GemmKernel::Ref);
+    // Verify full coverage and exact kernel schedule for ProjectionPlan (repacked aligned).
+    auto check_coverage = [](const ProjectionPlan &p, unsigned m) {
+        assert(p.valid && p.count >= 1 && p.count <= p.segments.size());
+        unsigned off = 0;
+        for (unsigned i = 0; i < p.count; ++i) {
+            assert(p.segments[i].row_offset == off);
+            assert(p.segments[i].rows > 0);
+            off += p.segments[i].rows;
+        }
+        assert(off == m);
+    };
+
+    for (const auto &sh : shapes) {
+        const unsigned n = sh.n;
+        const unsigned k = sh.k;
+        const unsigned groups = k / 256u;
+        const bool pf8 = (groups == 16u || (groups == 26u && n >= 39936u));
+        const bool two_bar16 = (groups == 26u && n >= 39936u);
+        const ProjectionOp op8 = pf8 ? ProjectionOp::SplitGSmallM8_Pf : ProjectionOp::SplitGSmallM8_NoPf;
+        const ProjectionOp op16 =
+            two_bar16 ? ProjectionOp::SplitGSmallM16_2Bar : ProjectionOp::SplitGSmallM16_1Bar;
+
+        for (unsigned m : {1u, 2u, 3u, 4u, 5u, 8u, 9u, 16u, 17u, 18u, 19u, 32u, 33u, 64u, 65u,
+                           81u, 82u, 96u, 97u, 128u}) {
+            auto p = plan_projection(m, n, k, kProjectionRows, true);
+            check_coverage(p, m);
+            for (unsigned i = 0; i < p.count; ++i)
+                assert(p.segments[i].weight_first);
+            if (m <= 3u) {
+                assert(p.count == 1 && p.segments[0].op == ProjectionOp::InterleavedGemv);
+            } else if (m == 4u) {
+                assert(p.count == 1 && p.segments[0].op == ProjectionOp::SplitGSmallM4_1Bar);
+            } else if (m <= 8u) {
+                assert(p.count == 1 && p.segments[0].op == op8);
+            } else if (m <= 16u) {
+                assert(p.count == 1 && p.segments[0].op == op16);
+            } else if (m == 17u || m == 18u) {
+                assert(p.count == 2);
+                assert(p.segments[0].op == ProjectionOp::Prefill16x32 && p.segments[0].rows == 16u);
+                assert(p.segments[1].op == ProjectionOp::InterleavedGemv &&
+                       p.segments[1].rows == m - 16u);
+            } else if (m <= 32u) {
+                assert(p.count == 1 && p.segments[0].op == ProjectionOp::Prefill32x64);
+            } else if (m <= 63u) {
+                assert(p.count == 1 && p.segments[0].op == ProjectionOp::Prefill64x64);
+            } else if (m == 64u || m == 128u) {
+                assert(p.count == 1 && p.segments[0].op == ProjectionOp::Prefill64x64Full);
+            } else if (m == 65u) {
+                assert(p.count == 2);
+                assert(p.segments[0].op == ProjectionOp::Prefill64x64Full && p.segments[0].rows == 64u);
+                assert(p.segments[1].op == ProjectionOp::InterleavedGemv && p.segments[1].rows == 1u);
+            } else if (m == 81u || m == 82u) {
+                assert(p.count == 3);
+                assert(p.segments[0].op == ProjectionOp::Prefill64x64Full && p.segments[0].rows == 64u);
+                assert(p.segments[1].op == ProjectionOp::Prefill16x32 && p.segments[1].rows == 16u);
+                assert(p.segments[2].op == ProjectionOp::InterleavedGemv &&
+                       p.segments[2].rows == m - 80u);
+            } else if (m == 96u) {
+                assert(p.count == 2);
+                assert(p.segments[0].op == ProjectionOp::Prefill64x64Full && p.segments[0].rows == 64u);
+                assert(p.segments[1].op == ProjectionOp::Prefill32x64 && p.segments[1].rows == 32u);
+            } else if (m == 97u) {
+                assert(p.count == 1 && p.segments[0].op == ProjectionOp::Prefill64x64);
+            }
+        }
+
+        // Unaligned repacked and row-major fallback paths share the exact same fallback table.
+        for (bool repacked : {false, true}) {
+            const unsigned layout = repacked ? kProjectionRows : 1u;
+            const bool aligned = !repacked;
+            auto check_fb = [&](unsigned m, ProjectionOp expected) {
+                auto p = plan_projection(m, n, k, layout, aligned);
+                check_coverage(p, m);
+                assert(p.count == 1 && p.segments[0].op == expected && !p.segments[0].weight_first);
+            };
+            check_fb(1u, ProjectionOp::SmallM2Lds);
+            check_fb(2u, ProjectionOp::SmallM2Lds);
+            check_fb(3u, ProjectionOp::SmallM4Lds);
+            check_fb(4u, ProjectionOp::SmallM4Lds);
+            check_fb(8u, n >= 39936u ? ProjectionOp::Prefill8x64 : ProjectionOp::Prefill8x16);
+            check_fb(16u, n == 202048u                  ? ProjectionOp::Prefill16x64
+                          : (n == 6656u && k == 19968u) ? ProjectionOp::Prefill16x32
+                                                        : ProjectionOp::Prefill16x16);
+            check_fb(32u, ProjectionOp::Prefill32x64);
+            check_fb(64u, ProjectionOp::Prefill64x64);
+        }
+    }
+
+    // Unknown or invalid shapes fall back cleanly to invalid Ref plan.
+    for (auto bad : {plan_projection(1, 1024, 6656), plan_projection(16, 1024, 512),
+                     plan_projection(0, 8704, 6656), plan_projection(1, 8704, 100)}) {
+        assert(!bad.valid && bad.count == 1 && bad.segments[0].op == ProjectionOp::Ref);
+    }
 
     std::cout << "gemm host tests PASS\n";
     return 0;

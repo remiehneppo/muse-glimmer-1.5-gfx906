@@ -826,21 +826,23 @@ void check_invariant(int pos, int m, int shift) {
     Buffer out;
     out.allocate(m * width * sizeof(float));
     auto reduce = [&](int first, int rows, int parts, bool decode) {
-        auto kernel = decode && parts >= 256 ? attention_splitk_reduce_long : attention_splitk_reduce;
-        hipLaunchKernelGGL(kernel, dim3(kNumQHeads, rows), kHeadDim, 0, stream,
-                           pm_a.as<float>(), pl_a.as<float>(), po_a.as<float>(), nullptr,
-                           out.as<float>() + first * width, rows, parts);
+        auto kind = select_attention_reducer(decode, parts, false, false);
+        launch_attention_reduce(stream, kind, pm_a.as<float>(), pl_a.as<float>(), po_a.as<float>(),
+                                nullptr, out.as<float>() + first * width, rows, parts);
     };
     reduce(0, m, splits, false);
     HIP(hipStreamSynchronize(stream));
     auto full = fetch(out, 0, m * width);
-    auto grid = [&](int t) { return compact_inv_splits(pos + t, adaptive_splits(pos + t, true, shift)); };
+    const AttentionPolicy inv_policy{true, true, shift, true};
     for (bool decode : {false, true}) {
         for (int first = 0; first < m;) {
             int rows = 1;
-            while (!decode && first + rows < m && grid(first) == grid(first + rows))
-                ++rows;
-            int parts = grid(first).global;
+            int parts = resolve_attention_splits(pos + first, 1, inv_policy).global;
+            if (!decode) {
+                const auto step = next_attention_step(pos, m, first, false, true, 0, inv_policy);
+                rows = step.rows;
+                parts = step.splits;
+            }
             launch_fa2_inv(stream, d_q.as<float>() + first * width, d_k.as<KvQ4Group>(),
                            d_v.as<KvQ4Group>(), pm_a.as<float>(), pl_a.as<float>(), po_a.as<float>(),
                            pos + first, nullptr, rows, slots, parts, seg);
@@ -1241,8 +1243,8 @@ std::vector<float> bench_inv_variant(const char *label, int pos, hipStream_t str
                            pl, po, 0, pos + 1, false, splits, 1, d_pos, seg);
     };
     auto reduce = [&]() {
-        auto kernel = splits >= 256 ? attention_splitk_reduce_long : attention_splitk_reduce;
-        hipLaunchKernelGGL(kernel, kNumQHeads, kHeadDim, 0, stream, pm, pl, po, gate, out, 1, splits);
+        launch_attention_reduce(stream, select_attention_reducer(true, splits), pm, pl, po, gate,
+                                out, 1, splits);
     };
     auto run = [&]() {
         partial();
@@ -1317,11 +1319,9 @@ void bench_decode(int pos, bool sweep = false) {
                                          d_v.as<KvQ4Group>(), d_pm.as<float>(), d_pl.as<float>(),
                                          d_po.as<float>(), pos, d_pos.as<int32_t>(), slots, false,
                                          ref_splits);
-        auto kernel = ref_splits >= 256 && ref_splits % 64 == 0 ? attention_splitk_reduce_long
-                                                               : attention_splitk_reduce;
-        hipLaunchKernelGGL(kernel, kNumQHeads, kHeadDim, 0, stream, d_pm.as<float>(),
-                           d_pl.as<float>(), d_po.as<float>(), d_g.as<float>(), d_out.as<float>(), 1,
-                           ref_splits);
+        launch_attention_reduce(stream, select_attention_reducer(true, ref_splits),
+                                d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(),
+                                d_g.as<float>(), d_out.as<float>(), 1, ref_splits);
     };
     ref_run();
     HIP(hipStreamSynchronize(stream));

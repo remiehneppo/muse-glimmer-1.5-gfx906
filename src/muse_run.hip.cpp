@@ -26,24 +26,6 @@ KvMode parse_kv_mode(const std::string &s) {
     throw std::invalid_argument("unknown kv-mode: " + s);
 }
 
-std::vector<int> parse_ids(const std::string &s) {
-    std::vector<int> ids;
-    std::stringstream ss(s);
-    std::string item;
-    while (std::getline(ss, item, ',')) {
-        if (item.empty())
-            continue;
-        size_t idx = 0;
-        int v = std::stoi(item, &idx);
-        if (idx != item.size())
-            throw std::invalid_argument("invalid token ID: " + item);
-        ids.push_back(v);
-    }
-    if (ids.empty())
-        throw std::invalid_argument("empty token ID list");
-    return ids;
-}
-
 std::vector<std::pair<std::string, std::vector<int>>>
 parse_named_prompts(const std::string &spec) {
     std::vector<std::pair<std::string, std::vector<int>>> out;
@@ -87,38 +69,6 @@ void write_bin(const std::filesystem::path &p, const std::vector<float> &v) {
         throw std::runtime_error("failed writing " + p.string());
 }
 
-// The internal protocol is a flat object with numeric fields, safe identifiers
-// and one ID array. A quoted value equal to a key is not a field name.
-size_t json_value_pos(const std::string &line, const char *key) {
-    auto pat = std::string("\"") + key + "\"";
-    for (size_t pos = 0; (pos = line.find(pat, pos)) != std::string::npos;) {
-        pos += pat.size();
-        auto colon = line.find_first_not_of(" \t\r", pos);
-        if (colon != std::string::npos && line[colon] == ':')
-            return line.find_first_not_of(" \t\r", colon + 1);
-    }
-    return std::string::npos;
-}
-std::vector<int> extract_json_int_array(const std::string &line, const char *key) {
-    auto lb = json_value_pos(line, key);
-    auto rb = line.find(']', lb);
-    if (rb == std::string::npos || line[lb] != '[')
-        throw std::invalid_argument("missing or invalid token array");
-    return parse_ids(line.substr(lb + 1, rb - lb - 1));
-}
-bool extract_json_number_str(const std::string &line, const char *key, std::string &out) {
-    auto s = json_value_pos(line, key);
-    if (s == std::string::npos)
-        return false;
-    size_t e = s;
-    while (e < line.size() && line[e] != ',' && line[e] != '}' && line[e] != ' ' && line[e] != '\t')
-        ++e;
-    if (e <= s)
-        return false;
-    out = line.substr(s, e - s);
-    return true;
-}
-
 std::vector<int> make_repeated_prompt(const std::vector<int> &seed_ids, size_t target_len) {
     std::vector<int> out;
     out.reserve(target_len);
@@ -132,19 +82,6 @@ std::vector<int> make_repeated_prompt(const std::vector<int> &seed_ids, size_t t
         ++i;
     }
     return out;
-}
-
-std::string format_startup_json(const StartupTiming &st) {
-    std::ostringstream os;
-    os << std::fixed << std::setprecision(2) << ",\"startup\":{\"open_ms\":" << st.open_ms
-       << ",\"read_ms\":" << st.read_ms << ",\"sha256_ms\":" << st.sha256_ms
-       << ",\"h2d_ms\":" << st.h2d_ms << ",\"norms_ms\":" << st.norms_ms
-       << ",\"verify_rb_ms\":" << st.verify_rb_ms << ",\"repack_ms\":" << st.repack_ms
-       << ",\"total_ms\":" << st.total_ms << ",\"weight_bytes\":" << st.weight_bytes
-       << ",\"tensor_count\":" << st.tensor_count
-       << ",\"verify_sha\":" << (st.verify_sha ? "true" : "false")
-       << ",\"direct_io\":" << (st.direct_io ? "true" : "false") << "}";
-    return os.str();
 }
 
 std::vector<std::tuple<std::string, int, std::vector<int>>>
@@ -175,49 +112,6 @@ parse_prompts_file(const std::string &path) {
     if (out.empty())
         throw std::invalid_argument("empty --eval-prompts-file: " + path);
     return out;
-}
-
-void print_bench_json(std::ostream &os, const std::string &mode_str, int capacity, int chunk,
-                      const RunStats &stats, const std::vector<int> &out_ids, const std::string& extra = {}) {
-    os << std::fixed << std::setprecision(2)
-       << "{\"mode\":\"" << mode_str << "\",\"capacity\":" << capacity
-       << ",\"chunk\":" << chunk << ",\"prompt_tokens\":" << stats.prompt_tokens
-       << ",\"prefill_tokens_run\":" << stats.prefill_tokens_run
-       << ",\"generated_tokens\":" << stats.generated_tokens
-       << ",\"cold_start_ms\":" << stats.cold_start_ms
-       << ",\"ttft_ms\":" << stats.ttft_ms
-       << ",\"prefill_tok_s\":" << stats.prefill_tok_s
-       << ",\"decode_ms\":" << stats.decode_ms
-       << ",\"decode_tok_s\":" << stats.decode_tok_s
-       << ",\"decode_p50_ms\":" << stats.decode_p50_ms
-       << ",\"decode_p95_ms\":" << stats.decode_p95_ms
-       << ",\"graph_captures\":" << stats.graph_captures
-       << ",\"graph_replays\":" << stats.graph_replays
-       << ",\"launches_per_decode_step\":" << stats.launches_per_decode_step
-       << ",\"peak_vram_mib\":" << (stats.peak_vram_bytes >> 20)
-       << ",\"total_vram_mib\":" << (stats.total_vram_bytes >> 20) << extra
-       << ",\"out_ids\":[";
-    for (size_t i = 0; i < out_ids.size(); ++i) {
-        if (i)
-            os << ",";
-        os << out_ids[i];
-    }
-    os << "]}\n";
-}
-
-std::string speculation_json(const DFlashStats &st) {
-    std::ostringstream os;
-    os << ",\"lookup_hits\":" << st.lookup_hits
-       << ",\"lookup_accepted\":" << st.lookup_accepted
-       << ",\"calibration_cycles\":" << st.calibration_cycles
-       << ",\"calibration_ms\":" << st.calibration_ms
-       << ",\"block_cycles\":{\"4\":" << st.block_cycles[0] << ",\"8\":" << st.block_cycles[1]
-       << ",\"16\":" << st.block_cycles[2] << "}"
-       << ",\"lookup_ms\":" << st.lookup_ms
-       << ",\"verify_ms\":" << st.target_verify_ms
-       << ",\"draft_source\":\"" << st.source() << "\""
-       << ",\"ms_per_emitted_token\":" << st.decode_ms / std::max(1, st.generated_tokens - 1);
-    return os.str();
 }
 
 void print_dflash_stats_json(std::ostream &os, const DFlashStats &st, std::optional<bool> greedy_exact) {
@@ -1311,8 +1205,7 @@ int main(int argc, char **argv) {
             const bool cache_enabled = (ram_mib > 0 || vram_mib > 0);
             const size_t pinned_l2_cap =
                 std::min(size_t(ram_mib) << 20, size_t(2ULL << 30));
-            SessionCache cache(size_t(ram_mib) << 20, max_sessions, block_tokens, min_tokens, lz4,
-                               size_t(vram_mib) << 20);
+            // Declare transfer before coordinator so SessionCache destroys before KvTransfer.
             auto transfer = engine.transfer(pinned_l2_cap);
             std::unique_ptr<DFlashDrafter> drafter;
             if (!assistant_path.empty()) {
@@ -1323,217 +1216,80 @@ int main(int argc, char **argv) {
                 drafter->set_graph_enabled(!no_graph);
                 transfer.attach_assistant(drafter->kv_cache_dev(), drafter->kv_cache_bytes());
             }
-            const bool serve_draft_adaptive = draft_block_set ? draft_adaptive : true;
-            const int serve_draft_block = draft_block_set ? draft_block : 16;
-            auto reset_all = [&] {
-                engine.reset();
-                if (drafter)
-                    drafter->reset();
-            };
-            std::string line, active_ws, active_session;
-            int saved = 0;
-            using Clock = std::chrono::steady_clock;
-            auto elapsed = [](auto start) {
-                return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-            };
-            while (std::getline(std::cin, line)) {
-                if (line.find_first_not_of(" \t\r") == std::string::npos)
-                    continue;
-                cancelled = 0;
-                try {
-                    auto field = [&](const char *key, std::string fallback) {
-                        std::string raw;
-                        if (!extract_json_number_str(line, key, raw))
-                            return fallback;
-                        if (raw.size() < 3 || raw.size() > 130 || raw.front() != '"' ||
-                            raw.back() != '"')
-                            throw std::invalid_argument("invalid identifier");
-                        auto value = raw.substr(1, raw.size() - 2);
-                        for (unsigned char c : value)
-                            if (!std::isalnum(c) && c != '-' && c != '_' && c != '.')
-                                throw std::invalid_argument("invalid identifier");
-                        return value;
-                    };
-                    auto ws = field("workspace_id", "default");
-                    auto session = field("session_id", "default");
-                    auto request = field("request_id", "");
-                    auto clear = field("clear_cache", "");
-                    std::string val;
-                    bool stream = extract_json_number_str(line, "stream", val) && val == "true";
-                    bool reset = extract_json_number_str(line, "reset", val) && val == "true";
-                    if (!clear.empty() || reset) {
-                        if (clear == "all")
-                            cache.clear();
-                        else if (clear == "workspace")
-                            cache.clear(ws);
-                        else if (clear.empty() || clear == "session")
-                            cache.clear(ws, session);
-                        else
-                            throw std::invalid_argument("unknown clear scope");
-                        if (clear == "all" ||
-                            (ws == active_ws && (clear == "workspace" || session == active_session))) {
-                            reset_all();
-                            saved = 0;
-                        }
-                        if (!clear.empty()) {
-                            std::cout << "{\"ok\":true,\"cache_bytes\":" << cache.used() << "}"
-                                      << std::endl;
-                            continue;
-                        }
-                    }
-                    auto req_ids = extract_json_int_array(line, "ids");
-                    int req_max = max_tokens;
-                    if (extract_json_number_str(line, "max_tokens", val))
-                        req_max = std::stoi(val);
-                    Plan(capacity, chunk).validate(0, req_ids, req_max);
-                    SamplerConfig req_sampler = sampler;
-                    if (extract_json_number_str(line, "temp", val))
-                        req_sampler.temperature = std::stof(val);
-                    if (extract_json_number_str(line, "top_k", val))
-                        req_sampler.top_k = std::stoi(val);
-                    if (extract_json_number_str(line, "top_p", val))
-                        req_sampler.top_p = std::stof(val);
-                    bool seeded = extract_json_number_str(line, "seed", val);
-                    if (seeded)
-                        req_sampler.seed = std::stoull(val);
-                    if (!std::isfinite(req_sampler.temperature) || !std::isfinite(req_sampler.top_p))
-                        throw std::invalid_argument("nonfinite sampling parameter");
-
-                    double save_ms = 0, restore_ms = 0;
-                    auto key = engine.prefix_key();
-                    auto save = [&] {
-                        int n = engine.prefix_position();
-                        if (!cache_enabled || n < min_tokens || n == saved)
-                            return;
-                        // Forward enqueues HIP work asynchronously. Attribute the wait to prefill.
-                        HIP(hipStreamSynchronize(engine.stream_handle()));
-                        auto start = Clock::now();
-                        cache.save(active_ws, active_session, key,
-                                   engine.snapshot(drafter.get(), &transfer), transfer);
-                        saved = n;
-                        save_ms += elapsed(start);
-                    };
-                    auto start = Clock::now();
-                    const auto &current = engine.active_prefix();
-                    bool compatible = ws == active_ws && session == active_session &&
-                                      extends(req_ids, current.ids()) &&
-                                      (req_ids.size() != current.ids().size() || current.has_logits());
-                    // A single local agent can revise the final prompt chunk in place.
-                    // Restored snapshots and speculative KV have different lifetimes.
-                    if (!compatible && !reset && !cache_enabled && !drafter &&
-                        ws == active_ws && session == active_session)
-                        compatible = engine.rewind_target_tail(req_ids);
-                    if (compatible && cache_enabled && current.position() < int(req_ids.size()))
-                        compatible = cache.matched(ws, key, req_ids) <= current.position();
-                    if (!compatible || reset) {
-                        save();
-                        reset_all();
-                        saved = 0;
-                        if (cache_enabled && !reset) {
-                            auto begin = Clock::now();
-                            try {
-                                auto hit = cache.restore(ws, key, req_ids, transfer, session);
-                                if (hit) {
-                                    engine.restore_snapshot(*hit, drafter.get(), &transfer);
-                                    saved = engine.prefix_position();
-                                }
-                            } catch (const std::exception &e) {
-                                std::cerr << "KV restore failed: " << e.what() << '\n';
-                                reset_all();
-                            }
-                            restore_ms = elapsed(begin);
-                        }
-                    }
-                    active_ws = ws;
-                    active_session = session;
-                    if (seeded && (cache_enabled || !request.empty()))
-                        engine.reset_sampler();
-                    auto setup_ms = elapsed(start);
-                    auto checkpoint_cb = [&](bool last) {
-                        if (cancelled)
-                            throw std::runtime_error("cancelled");
-                        int n = engine.prefix_position();
-                        if (last || (tail_checkpoint && int(req_ids.size()) - n <= chunk) ||
-                            n / checkpoint_tokens >
-                                (n - engine.active_prefix().schedule().back()) / checkpoint_tokens)
-                            save();
-                    };
-                    auto emit_cb = [&](int token) {
-                        if (stream)
-                            std::cout << "{\"request_id\":\"" << request << "\",\"token\":" << token
-                                      << "}" << std::endl;
-                        return !cancelled;
-                    };
-                    const bool req_greedy =
-                        (req_sampler.temperature <= 0.0f || req_sampler.top_k == 1);
-                    const int needed_chunk = serve_draft_adaptive ? 16 : serve_draft_block;
-                    const bool use_dflash =
-                        drafter && req_greedy && chunk >= needed_chunk &&
-                        (engine.prefix_position() == 0 ||
-                         drafter->ctx_len() == engine.prefix_position());
-                    RunStats st{};
-                    DFlashStats df_st{};
-                    std::vector<int> out_ids;
-                    const bool speculate = use_dflash ||
-                        (prompt_lookup && !drafter && req_greedy && chunk >= needed_chunk);
-                    if (speculate) {
-                        out_ids = engine.generate_speculative(
-                            drafter.get(), req_ids, req_max, serve_draft_block, req_sampler,
-                            speculation, &df_st, &st, checkpoint_cb, emit_cb);
-                    } else {
-                        if (drafter)
-                            drafter->reset();
-                        out_ids = engine.generate_tokens(req_ids, req_max, req_sampler, &st,
-                                                         checkpoint_cb, emit_cb);
-                    }
-                    st.ttft_ms += setup_ms;
-                    double suffix_ms = std::max(0., st.ttft_ms - save_ms - restore_ms);
-                    std::ostringstream extra;
-                    if (cache_enabled || stream || !request.empty())
-                        extra << ",\"request_id\":\"" << request
-                              << "\",\"cache_bytes\":" << cache.used()
-                              << ",\"vram_cache_bytes\":" << cache.vram_used()
-                              << ",\"vram_hits\":" << cache.vram_hits()
-                              << ",\"ram_hits\":" << cache.ram_hits()
-                              << ",\"vram_demotions\":" << cache.demotions()
-                              << ",\"evictions\":" << cache.evictions() << ",\"save_ms\":" << save_ms
-                              << ",\"suffix_ms\":" << suffix_ms << ",\"restore_ms\":" << restore_ms
-                              << ",\"cached_tokens\":" << st.prompt_tokens - st.prefill_tokens_run;
-                    if (!speculate) {
-                        df_st.decode_ms = st.decode_ms;
-                        df_st.generated_tokens = st.generated_tokens;
-                    }
-                    if (prompt_lookup || cost_policy || agent_checkpoints || profile_draft)
-                        extra << speculation_json(df_st)
-                              << ",\"recomputed_tokens\":" << st.prefill_tokens_run
-                              << ",\"checkpoint_restore_ms\":" << restore_ms;
-                    if (profile_draft && use_dflash)
-                        extra << ",\"draft_fwd_ms\":" << df_st.draft_fwd_ms
-                              << ",\"draft_head_ms\":" << df_st.draft_head_ms
-                              << ",\"draft_selector_ms\":" << df_st.draft_selector_ms
-                              << ",\"rollback_ms\":" << df_st.rollback_ms
-                              << ",\"prefill_commit_ms\":" << df_st.prefill_commit_ms
-                              << ",\"decode_commit_ms\":" << df_st.draft_commit_ms - df_st.prefill_commit_ms;
-                    if (use_dflash)
-                        extra << ",\"dflash\":true,\"dflash_cycles\":" << df_st.cycles
-                              << ",\"dflash_accept_rate\":" << df_st.accept_rate
-                              << ",\"dflash_mean_tokens_per_cycle\":"
-                              << df_st.mean_tokens_per_cycle
-                              << ",\"dflash_block_transitions\":" << df_st.block_transitions
-                              << ",\"dflash_bypass_steps\":" << df_st.bypass_steps
-                              << ",\"dflash_skipped_prefill_tokens\":" << df_st.skipped_prefill_tokens;
-                    if (startup_breakdown)
-                        extra << format_startup_json(engine.startup_timing());
-                    print_bench_json(std::cout, mode_str, capacity, chunk, st, out_ids, extra.str());
-                    std::cout.flush();
-                } catch (const std::exception &e) {
-                    reset_all();
-                    saved = 0;
-                    std::cerr << "request failed: " << e.what() << '\n';
-                    std::cout << "{\"error\":\""
-                              << (cancelled ? "cancelled" : "invalid request or generation failure")
-                              << "\"}" << std::endl;
+            struct MuseServeEngineAdapter {
+                MuseEngine &eng;
+                DFlashDrafter *draft;
+                PrefixKey prefix_key() const { return eng.prefix_key(); }
+                int prefix_position() const { return eng.prefix_position(); }
+                const PrefixState &active_prefix() const { return eng.active_prefix(); }
+                bool has_drafter() const { return draft != nullptr; }
+                bool drafter_aligned() const {
+                    return draft && draft->ctx_len() == eng.prefix_position();
                 }
+                void sync_stream() { HIP(hipStreamSynchronize(eng.stream_handle())); }
+                void reset_all() {
+                    eng.reset();
+                    if (draft)
+                        draft->reset();
+                }
+                void reset_drafter() {
+                    if (draft)
+                        draft->reset();
+                }
+                void reset_sampler() { eng.reset_sampler(); }
+                bool rewind_target_tail(std::span<const int> ids) {
+                    return eng.rewind_target_tail(ids);
+                }
+                SessionCache::State snapshot_for_cache(KvTransfer &t) {
+                    return eng.snapshot(draft, &t);
+                }
+                void restore_from_cache(const SessionCache::State &state, KvTransfer &t) {
+                    eng.restore_snapshot(state, draft, &t);
+                }
+                std::vector<int> generate_speculative_turn(
+                    std::span<const int> ids, int limit, int block, const SamplerConfig &sc,
+                    const SpeculationOptions &opts, DFlashStats *df_st, RunStats *run_st,
+                    std::function<void(bool)> ckpt, std::function<bool(int)> emit) {
+                    return eng.generate_speculative(draft, ids, limit, block, sc, opts, df_st,
+                                                    run_st, std::move(ckpt), std::move(emit));
+                }
+                std::vector<int> generate_turn(std::span<const int> ids, int limit,
+                                               const SamplerConfig &sc, RunStats *run_st,
+                                               std::function<void(bool)> ckpt,
+                                               std::function<bool(int)> emit) {
+                    return eng.generate_tokens(ids, limit, sc, run_st, std::move(ckpt),
+                                               std::move(emit));
+                }
+                const StartupTiming &startup_timing() const { return eng.startup_timing(); }
+            };
+            MuseServeEngineAdapter adapter{engine, drafter.get()};
+            ServeCoordinatorConfig cfg;
+            cfg.mode_str = mode_str;
+            cfg.capacity = capacity;
+            cfg.chunk = chunk;
+            cfg.default_max_tokens = max_tokens;
+            cfg.default_sampler = sampler;
+            cfg.cache_enabled = cache_enabled;
+            cfg.min_tokens = min_tokens;
+            cfg.cadence = CheckpointCadence{checkpoint_tokens, tail_checkpoint};
+            cfg.serve_draft_adaptive = draft_block_set ? draft_adaptive : true;
+            cfg.serve_draft_block = draft_block_set ? draft_block : 16;
+            cfg.prompt_lookup = prompt_lookup;
+            cfg.cost_policy = cost_policy;
+            cfg.agent_checkpoints = agent_checkpoints;
+            cfg.profile_draft = profile_draft;
+            cfg.startup_breakdown = startup_breakdown;
+            cfg.speculation = speculation;
+            SessionCoordinator coordinator(
+                adapter, transfer,
+                SessionCache(size_t(ram_mib) << 20, max_sessions, block_tokens, min_tokens, lz4,
+                             size_t(vram_mib) << 20),
+                cfg);
+            std::string line;
+            while (std::getline(std::cin, line)) {
+                cancelled = 0;
+                coordinator.handle_line(line, std::cout, std::cerr,
+                                        [&] { return cancelled != 0; });
             }
             return 0;
         }

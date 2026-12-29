@@ -1,5 +1,5 @@
 #pragma once
-#include "bench_input.hpp"
+#include "w4_layout.hpp"
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -125,63 +125,6 @@ __device__ __forceinline__ F16x2 deq_fast_f16_pair(uint32_t w, unsigned shift, F
     uint32_t pair = ((w >> shift) & 0x000F000Fu) | 0x64006400u;
     F16x2 q = __builtin_bit_cast(F16x2, pair) + F16x2{_Float16(-1024.0f), _Float16(-1024.0f)};
     return q * sc2 + off_sc2;
-}
-
-// Repack a chunk of `kProjectionRows` (128-row) tiles from row-major [rows, groups]
-// to tile-interleaved weight_group<kProjectionRows>(row, groups, g).
-__global__ __launch_bounds__(256)
-void repack_w4a16_tiles_kernel(const uint4 *__restrict__ codes, const Params *__restrict__ params,
-                               uint4 *__restrict__ packed_codes,
-                               Params *__restrict__ packed_params, unsigned groups) {
-    unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned i = t / 8u;
-    unsigned j = weight_group<kProjectionRows>(i / groups, groups, i % groups);
-    packed_codes[j * 8u + (t & 7u)] = codes[t];
-    if ((t & 7u) == 0u)
-        packed_params[j] = params[i];
-}
-
-// Repack an entire [n, k] W4 matrix in VRAM in-place using a temporary device buffer.
-// Requires n % kProjectionRows == 0 and k % 256 == 0.
-inline hipError_t repack_w4a16_projection(hipStream_t stream, uint32_t *codes, Params *params,
-                                          unsigned n, unsigned k, void *scratch,
-                                          size_t scratch_bytes) {
-    if ((n % kProjectionRows) != 0u || (k % 256u) != 0u)
-        return hipErrorInvalidValue;
-    unsigned groups = k / 256u;
-    unsigned total_tiles = n / kProjectionRows;
-    size_t tile_code_bytes = size_t(kProjectionRows) * groups * 128u;
-    size_t tile_param_bytes = size_t(kProjectionRows) * groups * sizeof(Params);
-    size_t tile_total_bytes = ((tile_code_bytes + 255u) & ~size_t(255u)) +
-                              ((tile_param_bytes + 255u) & ~size_t(255u));
-    unsigned max_tiles = unsigned(scratch_bytes / tile_total_bytes);
-    if (max_tiles == 0u)
-        return hipErrorInvalidValue;
-    size_t code_buf_bytes = size_t(max_tiles) * tile_code_bytes;
-    size_t code_buf_aligned = (code_buf_bytes + 255u) & ~size_t(255u);
-    auto *tmp_codes = static_cast<uint8_t *>(scratch);
-    auto *tmp_params = reinterpret_cast<Params *>(tmp_codes + code_buf_aligned);
-
-    for (unsigned t0 = 0; t0 < total_tiles; t0 += max_tiles) {
-        unsigned cnt = (total_tiles - t0 < max_tiles) ? (total_tiles - t0) : max_tiles;
-        size_t row_off = size_t(t0) * kProjectionRows;
-        size_t grp_off = row_off * groups;
-        uint32_t *c_ptr = codes + grp_off * 32u;
-        Params *p_ptr = params + grp_off;
-        unsigned blocks = (cnt * kProjectionRows * groups) / 32u;
-        hipLaunchKernelGGL(repack_w4a16_tiles_kernel, dim3(blocks), dim3(256), 0, stream,
-                           reinterpret_cast<const uint4 *>(c_ptr), p_ptr,
-                           reinterpret_cast<uint4 *>(tmp_codes), tmp_params, groups);
-        hipError_t err = hipMemcpyAsync(c_ptr, tmp_codes, size_t(cnt) * tile_code_bytes,
-                                        hipMemcpyDeviceToDevice, stream);
-        if (err != hipSuccess)
-            return err;
-        err = hipMemcpyAsync(p_ptr, tmp_params, size_t(cnt) * tile_param_bytes,
-                             hipMemcpyDeviceToDevice, stream);
-        if (err != hipSuccess)
-            return err;
-    }
-    return hipSuccess;
 }
 
 __device__ __forceinline__ uint16_t f32_to_bf16_rtne(float v) {

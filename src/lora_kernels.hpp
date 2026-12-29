@@ -4,8 +4,8 @@
 #include <stdexcept>
 
 #ifdef __HIPCC__
-#include "bench_input.hpp"
 #include "lm_head_kernels.hpp"
+#include "w4_layout.hpp"
 #endif
 
 namespace muse {

@@ -15,9 +15,6 @@ template <int Lanes> __device__ __forceinline__ float prefill_score(float x) {
 }
 
 constexpr int kHeadsPerKV = kNumQHeads / kNumKVHeads;
-// Sparse prefill block lists: [count, block ids...] per (KV head, causal query group).
-constexpr int kSparseListStride = 289;
-constexpr int kSparseMaxGroups = 512;
 
 template <typename KV>
 __device__ inline float read_attention_kv(const KV *p, int row, int d) {
@@ -750,6 +747,32 @@ inline void launch_fa2_inv(hipStream_t stream, const float *q, const KvQ4Group *
                        dim3(kNumKVHeads, (m + 3) / 4, splits), 512, 0, stream, q, k, v,
                        static_cast<const float *>(nullptr), static_cast<float *>(nullptr), pm, pl,
                        po, pos, slots, false, splits, m, device_pos, seg_keys);
+}
+
+// Typed C++ launcher isolating sparse block-list forwarding to prefill_attention_fa2_s
+// without altering the __global__ parameter list or gfx906 ISA.
+inline void launch_sparse_fa2(hipStream_t stream, const float *q, const KvQ4Group *k,
+                              const KvQ4Group *v, const float *gate, float *out, float *pm,
+                              float *pl, float *po, int pos, int slots, int m,
+                              const int32_t *sparse_block_list, int blocks_per_split,
+                              int rows_per_group, bool qk_int8) {
+    const dim3 grid(kNumKVHeads, (m + rows_per_group - 1) / rows_per_group, kSparseSplits);
+    auto launch = [&]<int Threads, bool Int8>() {
+        hipLaunchKernelGGL(
+            HIP_KERNEL_NAME(prefill_attention_fa2_s<KvQ4Group, 64, Threads, 8, false, Int8, true>),
+            grid, Threads, 0, stream, q, k, v, gate, out, pm, pl, po, pos, slots, false,
+            kSparseSplits, m, sparse_block_list, blocks_per_split);
+    };
+    if (qk_int8 && rows_per_group == 4)
+        launch.template operator()<512, true>();
+    else if (qk_int8)
+        throw std::invalid_argument("--qk-int8 requires --sparse-rows 4 for sparse prefill");
+    else if (rows_per_group == 1)
+        launch.template operator()<128, false>();
+    else if (rows_per_group == 2)
+        launch.template operator()<256, false>();
+    else
+        launch.template operator()<512, false>();
 }
 } // namespace muse
 #endif
