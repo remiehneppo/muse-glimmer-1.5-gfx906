@@ -90,6 +90,7 @@ from .dashboard import (  # noqa: F401
     DashboardTelemetry,
     read_dashboard_html,
 )
+from .inference_log import configure_logging, event
 from .model_dir import model_dir
 from .sampling import add_sampling_args
 from .serve_backend import (  # noqa: F401
@@ -114,7 +115,6 @@ from .serve_backend import (  # noqa: F401
 )
 from .vision import expand_patches, image_payload
 
-logger = logging.getLogger("muse.server")
 DEFAULT_MAX_RESPONSES = 1024
 
 
@@ -533,6 +533,7 @@ def create_app(
         if cl is not None:
             try:
                 if int(cl) > max_body_bytes:
+                    event("body_too_large", level=logging.WARNING, bytes=int(cl))
                     return _openai_error_response(
                         413,
                         f"request body exceeds {max_body_bytes} bytes",
@@ -547,14 +548,21 @@ def create_app(
         ):
             queued = getattr(backend, "_queued_requests", 0)
             if isinstance(queued, int) and queued >= max_queued_requests:
+                event("queue_full", level=logging.WARNING, endpoint=request.url.path, queued=queued)
                 return _openai_error_response(
                     429,
                     "gateway queue is full; retry later",
                     "rate_limit_error",
                     code="queue_full",
                 )
-        return await call_next(request)
+        response = await call_next(request)
+        if request.url.path in ("/v1/chat/completions", "/v1/responses"):
+            event("http_response", endpoint=request.url.path, status=response.status_code,
+                  request_id=response.headers.get("x-request-id"),
+                  level=logging.WARNING if response.status_code >= 400 else logging.DEBUG)
+        return response
 
+    app.state.shutdown_requested = lambda: False
     app.state.backend = backend
     app.state.response_store = store
     app.state.auth = key_auth
@@ -704,6 +712,8 @@ def create_app(
                 status_code=503,
                 headers=sec_headers,
             )
+        if key_auth.allow_anonymous and not key_auth._keys:
+            content = content.replace('data-auth="required"', 'data-auth="anonymous"', 1)
         return HTMLResponse(content=content, headers=sec_headers)
 
     def _filter_dashboard_snapshot(
@@ -763,12 +773,16 @@ def create_app(
         async def _gen():
             nonlocal dashboard_stream_count
             try:
-                while True:
+                # Uvicorn drains connections before lifespan shutdown. An open
+                # dashboard may never send http.disconnect during that drain.
+                while not app.state.shutdown_requested():
                     if await request.is_disconnected():
                         return
                     payload = await asyncio.to_thread(
                         dashboard_telemetry.snapshot, backend, len(store), model_name
                     )
+                    if app.state.shutdown_requested():
+                        return
                     yield _sse_event(
                         "snapshot", _filter_dashboard_snapshot(payload, workspace_id)
                     )
@@ -1676,6 +1690,7 @@ def make_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--warmup", action="store_true")
     parser.add_argument("--no-graph", action="store_true")
     parser.add_argument("--adaptive-split-k", action="store_true")
+    parser.add_argument("--adapters-dir", type=Path, default=model_dir() / "adapters")
     parser.add_argument("--adapter", default=None)
     parser.add_argument("--adapter-strength", type=float, default=None)
     parser.add_argument("--prompt-lookup", action="store_true")
@@ -1700,13 +1715,25 @@ def make_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--cancel-timeout", type=float, default=10.0)
     parser.add_argument("--lazy-start", action="store_true")
+    parser.add_argument("--trace", action="store_true", help="Time every GPU layer (bypasses HIP Graph)")
+    parser.add_argument("--trace-flag", type=Path, help="Trace requests while this file exists")
+    parser.add_argument("--log-file", type=Path, help="Rotating inference JSONL log (default stderr)")
+    parser.add_argument("--log-level", choices=("debug", "info", "warning", "error"), default="info")
     return parser
 
 
-def main(argv: list[str] | None = None) -> None:
+def _gateway_server(app: FastAPI, host: str, port: int):
     import uvicorn
 
+    config = uvicorn.Config(app, host=host, port=port, timeout_graceful_shutdown=10)
+    gateway = uvicorn.Server(config)
+    app.state.shutdown_requested = lambda: gateway.should_exit
+    return gateway
+
+
+def main(argv: list[str] | None = None) -> None:
     args = make_arg_parser().parse_args(argv)
+    configure_logging(args.log_file, args.log_level)
     keys = load_api_keys(
         args.api_keys_file,
         args.api_key,
@@ -1732,6 +1759,8 @@ def main(argv: list[str] | None = None) -> None:
     )
     config = EngineConfig(
         binary=args.binary,
+        trace=args.trace,
+        trace_flag=args.trace_flag,
         model=args.model,
         vision=args.vision,
         vision_a8=args.vision_a8,
@@ -1755,6 +1784,7 @@ def main(argv: list[str] | None = None) -> None:
         warmup=args.warmup,
         no_graph=args.no_graph,
         adaptive_split_k=args.adaptive_split_k,
+        adapters_dir=args.adapters_dir,
         adapter=args.adapter,
         adapter_strength=args.adapter_strength,
         assistant=args.assistant,
@@ -1775,7 +1805,7 @@ def main(argv: list[str] | None = None) -> None:
         lazy_start=args.lazy_start,
         cors_origins=args.cors_origin or None,
     )
-    uvicorn.run(app, host=args.host, port=args.port)
+    _gateway_server(app, args.host, args.port).run()
 
 
 if __name__ == "__main__":

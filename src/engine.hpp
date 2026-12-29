@@ -1,6 +1,7 @@
 #pragma once
 #include "container.hpp"
 #include "vision.hpp"
+#include "layer_trace.hpp"
 #include "device.hpp"
 #include "dflash.hpp"
 #include "dispatch_gemm.hpp"
@@ -751,7 +752,7 @@ public:
     bool forward_chunk(int pos, std::span<const int> ids, bool all_logits = false,
                        TraceData *trace = nullptr, uint16_t *d_taps_out = nullptr,
                        int32_t *d_verify_preds_out = nullptr, bool ids_on_device = false,
-                       int device_m = 0) {
+                       int device_m = 0, const char *phase = "prefill") {
         const auto sv = scratch_views();
         int32_t *d_ids = sv.ids;
         int m = 0;
@@ -830,6 +831,7 @@ public:
         if (sparse_)
             sparse_->truncate(pos);
 
+        LayerTrace timing(stream_.handle, verify ? "verify" : phase, pos, m, WorkspacePlan::kLayers);
         // 2. 52 transformer blocks
         for (int i = 0; i < int(WorkspacePlan::kLayers); ++i) {
             const auto &lw = layers_[size_t(i)];
@@ -1032,7 +1034,9 @@ public:
                                    unsigned(WorkspacePlan::kHidden), tap_idx,
                                    unsigned(DFlashDrafter::kNumTaps), d_taps_out);
             }
+            timing.completed(i);
         }
+        timing.finish();
 
         // 3. Final norm (uncentered, eps=1e-5) + LM head + output multiplier/softcap
         int lm_m = all_logits ? m : 1;
@@ -1379,7 +1383,7 @@ public:
 
     template <typename OpRunner>
     void run_decode_step(AttentionSplits splits, const SamplerConfig &sampler,
-                         bool can_use_fused_greedy, OpRunner &&run) const {
+                         bool can_use_fused_greedy, OpRunner &&run, int pos = -1) const {
         const auto sv = scratch_views();
         run(DecodeOp::Embed, 1, [&] {
             if (lora_ != nullptr && lora_->has_embed()) {
@@ -1394,8 +1398,13 @@ public:
             }
         });
 
-        for (int i = 0; i < int(WorkspacePlan::kLayers); ++i)
+        // Launch counting and graph capture use pos=-1 and must not record events.
+        LayerTrace timing(stream_.handle, "decode", pos, 1, WorkspacePlan::kLayers);
+        for (int i = 0; i < int(WorkspacePlan::kLayers); ++i) {
             run_decode_layer(i, splits, sv, run);
+            timing.completed(i);
+        }
+        timing.finish();
 
         if (can_use_fused_greedy) {
             run(DecodeOp::LmHead, 2, [&] {
@@ -1461,16 +1470,15 @@ public:
     }
 
     // Enqueue 1 full M=1 decode step + GPU sampling + epilogue using only device-resident buffers.
-    // Must contain zero host allocations, zero host-device copies, and zero stream synchronizations
-    // so it is safely capturable into a HIP Graph.
+    // Graph capture always uses pos=-1, excluding all tracing and host synchronization.
     void enqueue_decode_step(AttentionSplits splits, const SamplerConfig &sampler,
-                             bool can_use_fused_greedy) {
+                             bool can_use_fused_greedy, int pos = -1) {
         int launches = 0;
         run_decode_step(splits, sampler, can_use_fused_greedy,
                         [&](DecodeOp, int count, auto &&fn) {
                             launches += count;
                             fn();
-                        });
+                        }, pos);
         last_decode_launches_ = launches;
     }
 
@@ -1497,7 +1505,7 @@ public:
                            lora_sha256_,
                            lora_scale_};
 
-        if (hip_graph_enabled_ && !hip_graph_failed_) {
+        if (hip_graph_enabled_ && !hip_graph_failed_ && !InferenceTrace::current) {
             if (!decode_graph_.valid() || decode_graph_key_ != key) {
                 invalidate_graph();
                 if (!decode_graph_.capture(stream_.handle, [&]() {
@@ -1520,7 +1528,7 @@ public:
             return !can_fused_greedy;
         }
 
-        enqueue_decode_step(splits, sampler, can_fused_greedy);
+        enqueue_decode_step(splits, sampler, can_fused_greedy, pos);
         return !can_fused_greedy;
     }
 
@@ -1699,7 +1707,8 @@ public:
                 auto s0 = std::chrono::steady_clock::now();
                 prefix_.forward(std::span<const int>(&token, 1),
                                 [&](int pos, std::span<const int> ids) {
-                                    return forward_chunk(pos, ids, false, nullptr);
+                                    return forward_chunk(pos, ids, false, nullptr, nullptr, nullptr,
+                                                         false, 0, "decode");
                                 });
                 token = sample_token(sampler);
                 auto s1 = std::chrono::steady_clock::now();
@@ -2190,7 +2199,7 @@ public:
                     engine.prefix_.forward(std::span<const int>(&anchor, 1),
                                            [&](int pos, std::span<const int> ids) {
                                                return engine.forward_chunk(pos, ids, false, nullptr,
-                                                                           tap_dst);
+                                                                           tap_dst, nullptr, false, 0, "decode");
                                            });
                     return engine.sample_token(sampler);
                 }

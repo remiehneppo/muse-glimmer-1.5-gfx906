@@ -91,6 +91,7 @@ struct FakeServeEngine {
     int snapshots = 0;
     int restores = 0;
     int turns = 0;
+    std::string traced_request;
     bool image_active = false;
     int image_turns = 0;
     void prepare_vision(std::span<const int>, const std::vector<uint8_t> &rgb) {
@@ -158,6 +159,8 @@ struct FakeServeEngine {
                                    RunStats *run_st, std::function<void(bool)> ckpt,
                                    std::function<bool(int)> emit) {
         ++turns;
+        if (InferenceTrace::current)
+            traced_request = InferenceTrace::current->request_id;
         int reused = prefix.prepare(key, ids, limit);
         auto suffix = ids.subspan(size_t(reused));
         for (size_t off = 0; off < suffix.size(); off += size_t(plan.chunk)) {
@@ -252,7 +255,10 @@ void test_coordinator_lifecycle_cache_and_cancel() {
     for (int i = 0; i < 128; ++i)
         p1 += (i ? "," : "") + std::to_string(i + 1);
     p1 += R"(],"max_tokens":2,"stream":true})";
-    assert(coord.handle_line(p1, out, err));
+    auto traced = p1.substr(0, p1.size() - 1) + R"(,"trace_layers":true})";
+    assert(coord.handle_line(traced, out, err));
+    assert(engine.traced_request == "r.1" && !InferenceTrace::current);
+    engine.traced_request.clear();
     assert(engine.snapshots == 1 && coord.saved_position() == 128);
     assert(out.str().find("\"request_id\":\"r.1\",\"token\":100") != std::string::npos);
 
@@ -261,6 +267,7 @@ void test_coordinator_lifecycle_cache_and_cancel() {
         std::string image = p1.substr(0, p1.size() - 1) + R"(,"rgb":"0)" + c +
                             std::string(448 * 448 * 6 - 2, '0') + R"("})";
         assert(coord.handle_line(image, out, err));
+        assert(engine.traced_request.empty());
         assert(engine.prefix_position() == 0 && !engine.image_active);
         assert(engine.snapshots == 1 && engine.restores == 0);
     }

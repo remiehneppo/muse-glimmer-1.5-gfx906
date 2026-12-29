@@ -102,6 +102,8 @@ Theo [khuyến nghị của Meta](https://dev.meta.ai/docs/muse-glimmer/settings
 
 Để dùng DFlash-2 khi đã nạp assistant, đặt `temperature=0` trong request hoặc khởi động server với `--temp 0`. Với sampling mặc định, server sinh bằng target. Khi chạy trực tiếp một lượt với `--assistant` hoặc `--prompt-lookup`, đo bằng `--bench` hoặc chạy đối chứng greedy, CLI vẫn mặc định dùng `--temp 0`.
 
+Xem [log inference và trace từng layer](INFERENCE_LOGGING.md) để bật đo GPU theo request và phân tích p50/p95.
+
 Cả `muse-run` và [chat.py](../tools/chat.py) mặc định chạy **`--mode grouped --kv-mode q4`** (`--kv-mode fp16` vẫn khả dụng nếu cần):
 
 ~~~sh

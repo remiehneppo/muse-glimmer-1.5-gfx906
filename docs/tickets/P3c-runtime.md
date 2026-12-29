@@ -47,6 +47,7 @@ Bằng chứng: 26/12/2026 · MI50 32 GiB · Đưa `off_decode_pos`, `off_decode
 
 Phụ thuộc: P3c-02, P3c-03
 
+- [x] Thêm [trace thời gian từng layer](../INFERENCE_LOGGING.md) theo request, kiểm tra bật/tắt giữa các lượt và giữ đường HIP Graph khi không trace.
 - [x] Từ timeline, ghi quyết định có cần capture decode shape cố định hay không.
 - [x] Nếu thử capture, kiểm đổi shape, buffer, prefix, replay và fallback. Nếu bỏ qua, ghi bằng chứng chi phí launch thấp.
 - [x] So chất lượng, TTFT và latency khi có thử nghiệm. Ghi đường mặc định và lý do chọn.

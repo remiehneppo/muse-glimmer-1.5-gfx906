@@ -163,6 +163,7 @@ int main(int argc, char **argv) {
         int draft_block = 16;
         bool draft_adaptive = false;
         bool tail_checkpoint = false;
+        bool trace_layers = false;
         bool profile_draft = false;
         bool prompt_lookup = false, cost_policy = false, agent_checkpoints = false;
         bool draft_block_set = false;
@@ -239,6 +240,8 @@ int main(int argc, char **argv) {
                 tail_checkpoint = true;
             else if (arg == "--agent-checkpoints")
                 agent_checkpoints = true;
+            else if (arg == "--trace")
+                trace_layers = true;
             else if (arg == "--profile-draft")
                 profile_draft = true;
             else if (arg == "--draft-policy") {
@@ -1297,6 +1300,7 @@ int main(int argc, char **argv) {
             cfg.prompt_lookup = prompt_lookup;
             cfg.cost_policy = cost_policy;
             cfg.agent_checkpoints = agent_checkpoints;
+            cfg.trace_layers = trace_layers;
             cfg.profile_draft = profile_draft;
             cfg.startup_breakdown = startup_breakdown;
             cfg.speculation = speculation;
@@ -1313,6 +1317,7 @@ int main(int argc, char **argv) {
             }
             return 0;
         }
+        InferenceTrace cli_trace(trace_layers, "cli");
         RunStats stats{};
         std::vector<int> out_ids;
         if (!dump_dflash_dir.empty() || test_dflash || bench_dflash || !assistant_path.empty()) {

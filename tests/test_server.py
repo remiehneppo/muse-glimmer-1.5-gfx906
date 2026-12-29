@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import signal
 import sys
 import tempfile
 import textwrap
@@ -169,6 +170,10 @@ FAKE_MUSE_RUN_SCRIPT = textwrap.dedent(
         req = json.loads(line)
         cancel_flag = False
         rid = req["request_id"]
+        if req.get("trace_layers"):
+            print(json.dumps({"event":"layers", "request_id":rid, "phase":"decode",
+                              "pos":42, "rows":1, "layers":[{"layer":0, "gpu_us":12.5}]},
+                             separators=(",", ":")), file=sys.stderr, flush=True)
         if log_path:
             with open(log_path + ".requests.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps(req) + "\\n")
@@ -818,10 +823,11 @@ class ServerIntegrationTests(unittest.TestCase):
         if not official.is_file():
             official = self.root / "fake.jinja"
             official.write_text("{{ messages|tojson }}<|start|>assistant")
+        self.template = server.MetaAtemTemplate(official)
         self.app = server.create_app(
             backend=self.backend,
             tokenizer=FakeTokenizer(),
-            chat_template=server.MetaAtemTemplate(official),
+            chat_template=self.template,
             auth=self.auth,
             response_store=server.ResponseStore(max_entries=16),
             model_name="muse-test",
@@ -1853,6 +1859,17 @@ class ServerIntegrationTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_dashboard_anonymous_mode(self) -> None:
+        app = server.create_app(
+            backend=self.backend,
+            tokenizer=FakeTokenizer(),
+            chat_template=self.template,
+            auth=server.ApiKeyAuth(allow_anonymous=True),
+        )
+        with TestClient(app) as client:
+            self.assertIn('data-auth="anonymous"', client.get("/dashboard").text)
+            self.assertEqual(client.get("/dashboard/api/state").status_code, 200)
+
     def test_dashboard_html_state_and_sse_stream(self) -> None:
         with TestClient(self.app) as client:
             for route in ("/", "/dashboard"):
@@ -1860,11 +1877,15 @@ class ServerIntegrationTests(unittest.TestCase):
                 self.assertEqual(page.status_code, 200)
                 self.assertIn("text/html", page.headers["content-type"])
                 self.assertIn("Muse MI50", page.text)
+                self.assertIn('data-auth="required"', page.text)
+                self.assertIn('rel="icon"', page.text)
+                self.assertNotIn("key-alpha", page.text)
                 self.assertNotIn("https://cdn", page.text)
                 self.assertNotIn("http://cdn", page.text)
 
             # Dashboard API requires authentication when API keys are configured
             self.assertEqual(client.get("/dashboard/api/state").status_code, 401)
+            self.assertEqual(client.get("/dashboard/api/stream").status_code, 401)
 
             initial = client.get("/dashboard/api/state", headers=self.headers_a)
             self.assertEqual(initial.status_code, 200)
@@ -1908,13 +1929,16 @@ class ServerIntegrationTests(unittest.TestCase):
             self.assertNotIn("pid", after_b["health"])
 
             # Verify /dashboard/api/stream emits a valid snapshot SSE event via ASGI
-            async def _read_first_sse() -> tuple[int, dict[str, str], str]:
+            async def _read_first_sse(shutdown=False) -> tuple[int, dict[str, str], str]:
+                gateway = server._gateway_server(self.app, "127.0.0.1", 0) if shutdown else None
                 status_code = 0
                 headers: dict[str, str] = {}
                 chunks: list[bytes] = []
                 got_chunk = asyncio.Event()
 
                 async def receive() -> dict[str, Any]:
+                    if gateway:
+                        await asyncio.Future()  # The browser keeps its SSE connection open.
                     await got_chunk.wait()
                     return {"type": "http.disconnect"}
 
@@ -1929,6 +1953,8 @@ class ServerIntegrationTests(unittest.TestCase):
                     elif message["type"] == "http.response.body":
                         body = message.get("body", b"")
                         if body:
+                            if gateway and not chunks:
+                                gateway.handle_exit(signal.SIGINT, None)
                             chunks.append(body)
                             got_chunk.set()
 
@@ -1957,6 +1983,11 @@ class ServerIntegrationTests(unittest.TestCase):
             snap = json.loads(events[0][1])
             self.assertEqual(snap["metrics"]["requests_total"], 1)
 
+            # Ctrl+C must end the response even without an http.disconnect.
+            st, _, stream = asyncio.run(_read_first_sse(shutdown=True))
+            self.assertEqual(st, 200)
+            self.assertEqual(len(_parse_sse_lines(stream)), 1)
+
 
 @unittest.skipUnless(
     SERVER_DEPS_AVAILABLE, "server deps (fastapi, httpx, jinja2) not installed"
@@ -1977,6 +2008,46 @@ class MuseServeSubprocessTests(unittest.TestCase):
         self.model_marker.write_bytes(b"mock")
         self.tok = FakeTokenizer()
 
+    def test_live_layer_trace_and_structured_logging(self) -> None:
+        from tools.inference_log import JsonFormatter
+
+        flag = self.root / "trace.enabled"
+        backend = server.MuseServeBackend(server.EngineConfig(
+            binary=self.fake_bin, model=self.model_marker, trace_flag=flag,
+        ))
+
+        async def run() -> None:
+            try:
+                for i in range(3):
+                    if i == 1:
+                        flag.touch()
+                    if i == 2:
+                        flag.unlink()
+                    async for _ in backend.stream_generate(
+                        ids=self.tok.encode("PRIVATE_SENTINEL").ids, max_tokens=32,
+                        temp=0, top_k=0, top_p=1, seed=906, request_id=f"turn_{i}",
+                        session_id="sess", workspace_id="ws",
+                    ):
+                        pass
+            finally:
+                backend.stop()
+
+        with self.assertLogs("muse.inference", level="INFO") as logs:
+            asyncio.run(run())
+        lines = [JsonFormatter().format(r) for r in logs.records]
+        self.assertNotIn("PRIVATE_SENTINEL", "".join(lines))
+        self.assertNotIn("out_ids", "".join(lines))
+        events = [json.loads(line) for line in lines]
+        starts = [e for e in events if e["event"] == "request_start"]
+        self.assertEqual([e["trace"] for e in starts], [False, True, False])
+        self.assertEqual(len({e["pid"] for e in starts}), 1)
+        layers = [e for e in events if e["event"] == "layers"]
+        self.assertEqual([e["request_id"] for e in layers], ["turn_1"])
+        self.assertEqual(layers[0]["layers"][0]["gpu_us"], 12.5)
+        ends = [e for e in events if e["event"] == "request_end"]
+        self.assertEqual(len(ends), 3)
+        self.assertIn("ttft_ms", ends[0])
+
     def test_subprocess_argv_forwarding_and_streaming(self) -> None:
         assistant_path = self.root / "assistant.mi50"
         assistant_path.write_bytes(b"mock")
@@ -1984,6 +2055,7 @@ class MuseServeSubprocessTests(unittest.TestCase):
             binary=self.fake_bin,
             model=self.model_marker,
             assistant=assistant_path,
+            adapters_dir=self.root / "adapters",
             adapter="meepen",
             draft_block="adaptive",
             kv_cache_ram_mib=16384,
@@ -2022,6 +2094,7 @@ class MuseServeSubprocessTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--kv-cache-ram-mib") + 1], "16384")
         self.assertEqual(argv[argv.index("--kv-cache-max-sessions") + 1], "32")
         self.assertEqual(argv[argv.index("--chunk") + 1], "512")
+        self.assertEqual(argv[argv.index("--adapters-dir") + 1], str(self.root / "adapters"))
         self.assertEqual(argv[argv.index("--adapter") + 1], "meepen")
         self.assertEqual(argv[argv.index("--assistant") + 1], str(assistant_path))
         self.assertEqual(argv[argv.index("--draft-block") + 1], "adaptive")

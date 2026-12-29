@@ -1,8 +1,9 @@
 <!doctype html>
-<html lang="vi" data-theme="dark">
+<html data-auth="required" lang="vi" data-theme="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2317191e'/%3E%3Cpath d='M7 24V8l9 10 9-10v16' fill='none' stroke='%2371e6bb' stroke-width='3'/%3E%3C/svg%3E" />
   <title>Muse MI50 · Giám sát suy luận</title>
   <style>
     :root {
@@ -1174,7 +1175,7 @@
               <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1"/>
             </svg>
           </button>
-          <button type="button" id="openPingBtn" class="ctrl-btn primary">Kiểm tra nhanh</button>
+          <button type="button" id="openPingBtn" class="ctrl-btn primary">API key / Kiểm tra</button>
         </div>
       </header>
 
@@ -1568,7 +1569,7 @@
   <!-- Quick Ping & API Key Dialog -->
   <dialog id="pingDialog" aria-label="Kiểm tra nhanh API">
     <div class="dialog-head">
-      <h2>Kiểm tra nhanh OpenAI API</h2>
+      <h2>Kết nối dashboard</h2>
       <button type="button" id="closePing" class="ctrl-btn icon-only" aria-label="Đóng hộp thoại">
         <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
           <path d="M3 3l10 10M13 3 3 13"/>
@@ -1578,7 +1579,11 @@
     <div class="dialog-body">
       <div class="field">
         <label for="apiKeyInput">Bearer API Key (lưu trong bộ nhớ phiên trình duyệt, để trống nếu chạy --allow-anonymous)</label>
-        <input id="apiKeyInput" class="input" type="password" placeholder="sk-... hoặc dummy" autocomplete="off" />
+        <input id="apiKeyInput" class="input" type="password" placeholder="Nhập API key" autocomplete="off" />
+      </div>
+      <div class="field">
+        <button type="button" class="ctrl-btn primary" id="connectBtn">Kết nối</button>
+        <span id="authMessage" role="status"></span>
       </div>
       <div class="field">
         <label for="pingPrompt">Nội dung thử nghiệm (/v1/chat/completions, max_tokens=32)</label>
@@ -2309,53 +2314,67 @@
         if (!ok && message) $("errorText").textContent = message;
       }
 
-      function dashboardAuthHeaders() {
-        const key = $("apiKeyInput").value.trim();
+      const keySlot = "muse.dashboard.apiKey";
+      const requiresKey = document.documentElement.dataset.auth === "required";
+      let activeKey = "";
+      try { activeKey = sessionStorage.getItem(keySlot) || ""; } catch {}
+      $("apiKeyInput").value = activeKey;
+
+      function dashboardAuthHeaders(key = activeKey) {
         return key ? { Authorization: `Bearer ${key}` } : {};
+      }
+
+      function requestKey(message) {
+        state.es?.abort();
+        state.es = null;
+        activeKey = "";
+        try { sessionStorage.removeItem(keySlot); } catch {}
+        setConnected(false, message);
+        $("authMessage").textContent = message;
+        if (!$("pingDialog").open) $("pingDialog").showModal();
+        $("apiKeyInput").focus();
       }
 
       function shellSingleQuote(s) {
         return "'" + String(s).replace(/'/g, "'\\''") + "'";
       }
 
-      async function fetchSnapshot() {
+      async function fetchSnapshot(key = activeKey, closeDialog = false) {
+        if (requiresKey && !key) return requestKey("Nhập API key để xem dashboard.");
+        if ($("connectBtn").disabled) return;
+        $("connectBtn").disabled = true;
+        state.es?.abort();
+        state.es = null;
         try {
           const res = await fetch("/dashboard/api/state", {
             cache: "no-store",
-            headers: dashboardAuthHeaders(),
+            headers: dashboardAuthHeaders(key),
           });
+          if (res.status === 401) return requestKey("API key không hợp lệ. Hãy nhập lại.");
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const data = await res.json();
+          activeKey = key;
+          try { sessionStorage.setItem(keySlot, key); } catch {}
+          $("authMessage").textContent = "";
+          if (closeDialog) $("pingDialog").close();
           setConnected(true);
           renderDashboard(data);
+          connectStream();
         } catch (err) {
-          setConnected(false, `Không thể tải trạng thái gateway (${err.message}).`);
+          const message = `Không thể tải trạng thái gateway (${err.message}).`;
+          setConnected(false, message);
+          $("authMessage").textContent = message;
+        } finally {
+          $("connectBtn").disabled = false;
         }
       }
 
       function connectStream() {
-        if (state.es) {
-          if (typeof state.es.abort === "function") state.es.abort();
-          else if (typeof state.es.close === "function") state.es.close();
-          state.es = null;
-        }
+        state.es?.abort();
+        state.es = null;
         if (!state.streaming) return;
+        if (requiresKey && !activeKey) return requestKey("Nhập API key để xem dashboard.");
         const headers = dashboardAuthHeaders();
-        if (!headers.Authorization) {
-          const es = new EventSource("/dashboard/api/stream");
-          state.es = es;
-          es.addEventListener("snapshot", (ev) => {
-            try {
-              const data = JSON.parse(ev.data);
-              setConnected(true);
-              renderDashboard(data);
-            } catch {}
-          });
-          es.onerror = () => {
-            setConnected(false, "Mất kết nối luồng SSE tới gateway. Đang tự động kết nối lại...");
-          };
-          return;
-        }
         const ctrl = new AbortController();
         state.es = ctrl;
         (async () => {
@@ -2364,13 +2383,15 @@
               headers,
               signal: ctrl.signal,
             });
+            if (ctrl.signal.aborted) return;
+            if (res.status === 401) return requestKey("API key hết hiệu lực. Hãy nhập lại.");
             if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
             const reader = res.body.getReader();
             const decoder = new TextDecoder();
             let buf = "";
             while (!ctrl.signal.aborted) {
               const { value, done } = await reader.read();
-              if (done) break;
+              if (done) throw new Error("SSE disconnected");
               buf += decoder.decode(value, { stream: true });
               let sep;
               while ((sep = buf.indexOf("\n\n")) !== -1) {
@@ -2423,8 +2444,7 @@
         state.streaming = !state.streaming;
         $("streamToggle").setAttribute("aria-pressed", String(state.streaming));
         $("streamLabel").textContent = state.streaming ? "Trực tiếp" : "Tạm dừng";
-        if (state.streaming) connectStream();
-        else if (state.es) { state.es.close(); state.es = null; }
+        connectStream();
       });
       $("themeToggle").addEventListener("click", () => {
         const cur = document.documentElement.getAttribute("data-theme") || "dark";
@@ -2432,7 +2452,6 @@
       });
       $("retryBtn").addEventListener("click", () => {
         fetchSnapshot();
-        connectStream();
       });
       $("mobileMenuBtn").addEventListener("click", () => {
         $("sidebar").classList.add("open");
@@ -2459,13 +2478,15 @@
         $("pingResult").hidden = true;
         $("pingDialog").showModal();
       });
+      $("connectBtn").addEventListener("click", () => fetchSnapshot($("apiKeyInput").value.trim(), true));
+      $("apiKeyInput").addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") $("connectBtn").click();
+      });
       $("closePing").addEventListener("click", () => $("pingDialog").close());
       $("cancelActiveBtn").addEventListener("click", async () => {
         const reqId = $("cancelActiveBtn").dataset.reqId;
         if (!reqId) return;
-        const headers = {};
-        const key = $("apiKeyInput").value.trim();
-        headers["Authorization"] = `Bearer ${key || "dummy"}`;
+        const headers = dashboardAuthHeaders();
         try {
           await fetch(`/v1/requests/${encodeURIComponent(reqId)}/cancel`, { method: "POST", headers });
           fetchSnapshot();
@@ -2515,7 +2536,7 @@
           const txt = (((json.choices || [])[0] || {}).message || {}).content || "";
           const cached = (((json.usage || {}).prompt_tokens_details) || {}).cached_tokens || 0;
           out.textContent = `OK (${elapsed} ms · cached=${cached} tok)\n\n${txt}`;
-          fetchSnapshot();
+          if (key === activeKey) fetchSnapshot();
         } catch (err) {
           out.textContent = `Lỗi kết nối: ${err.message}`;
         }
@@ -2523,7 +2544,6 @@
 
       initTheme();
       fetchSnapshot();
-      connectStream();
       window.addEventListener("resize", () => {
         if (state.data && state.view === "overview") renderCharts(state.data);
       });

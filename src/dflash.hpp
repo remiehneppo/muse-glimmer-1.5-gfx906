@@ -3,6 +3,7 @@
 #include "device.hpp"
 #include "dflash_kernels.hpp"
 #include "hip_bench.hpp"
+#include "layer_trace.hpp"
 #include "hip_graph_slot.hpp"
 #include "weight_upload.hpp"
 #include <algorithm>
@@ -265,6 +266,7 @@ public:
             hipLaunchKernelGGL(dflash_rmsnorm_bf16_kernel, dim3(batch), dim3(256), 0, stream, d_h_,
                                hidden_norm_, unsigned(kHidden), kRmsEps, d_ctx_h_);
             constexpr size_t kGroupsHidden = kHidden / 256;
+            LayerTrace timing(stream, "draft_commit", ctx_len_, batch, kNumLayers);
             for (int i = 0; i < kNumLayers; ++i) {
                 const auto &L = layers_[i];
                 const uint32_t *kv_codes = L.qkv_codes + size_t(kQDim) * kGroupsHidden * 32u;
@@ -279,7 +281,9 @@ public:
                 hipLaunchKernelGGL(dflash_commit_v_ring_bf16_kernel, dim3(kKvHeads, batch),
                                    dim3(64), 0, stream, d_qkv_ + kKvDim, unsigned(kKvHeads),
                                    ctx_len_, kWindow, L.v_ring, unsigned(2 * kKvDim));
+                timing.completed(i);
             }
+            timing.finish();
             ctx_len_ += batch;
         }
 
@@ -319,7 +323,7 @@ public:
                 HIP(hipEventRecord(events->ev_sel.handle, stream));
         };
 
-        if (graph_enabled_ && !graph_failed_) {
+        if (graph_enabled_ && !graph_failed_ && !InferenceTrace::current) {
             GraphSlot &slot = graphs_[bidx][sidx];
             if (!events) {
                 if (!slot.full.valid() && !capture_graph(stream, slot.full, [&]() {
@@ -567,6 +571,7 @@ private:
             on_embed();
 
         float attn_scale = 1.0f / std::sqrt(float(kHeadDim));
+        LayerTrace timing(stream, "draft", ctx_len_, block_size, kNumLayers);
         for (int i = 0; i < kNumLayers; ++i) {
             const auto &L = layers_[i];
             hipLaunchKernelGGL(dflash_rmsnorm_bf16_kernel, dim3(block_size), dim3(256), 0, stream,
@@ -633,7 +638,9 @@ private:
 
             if constexpr (!std::is_same_v<std::decay_t<LayerHook>, std::nullptr_t>)
                 on_layer(i);
+            timing.completed(i);
         }
+        timing.finish();
 
         hipLaunchKernelGGL(dflash_rmsnorm_bf16_kernel, dim3(block_size), dim3(256), 0, stream, d_h_,
                            final_norm_, unsigned(kHidden), kRmsEps, d_h_norm_);

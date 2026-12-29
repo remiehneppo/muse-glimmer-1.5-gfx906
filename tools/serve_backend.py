@@ -18,10 +18,9 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from .atem import BackendError, ValidationError, validate_safe_id
+from .inference_log import event
 from .model_dir import model_dir
 from .sampling import TEMPERATURE, TOP_K, TOP_P
-
-logger = logging.getLogger("muse.server")
 
 DEFAULT_MODEL_NAME = "muse-glimmer-1.5-30b"
 DEFAULT_KV_CACHE_RAM_MIB = 16384
@@ -52,6 +51,7 @@ class EngineConfig:
     warmup: bool = False
     no_graph: bool = False
     adaptive_split_k: bool = False
+    adapters_dir: Path = model_dir() / "adapters"
     adapter: str | None = None
     adapter_strength: float | None = None
     assistant: Path | None = None
@@ -64,6 +64,15 @@ class EngineConfig:
     vision: Path | None = None
     vision_a8: bool = False
     vision_max_tokens: int = 1024
+    trace: bool = False
+    trace_flag: Path | None = None
+
+    def tracing(self) -> bool:
+        try:
+            return self.trace or (self.trace_flag is not None and self.trace_flag.is_file())
+        except OSError as exc:
+            event("trace_flag_error", level=logging.WARNING, errno=exc.errno)
+            return False
 
     def __post_init__(self) -> None:
         if not 1 <= self.vision_max_tokens <= 4096:
@@ -118,7 +127,7 @@ class EngineConfig:
         if self.adaptive_split_k:
             cmd.append("--adaptive-split-k")
         if self.adapter is not None:
-            cmd.extend(["--adapter", self.adapter])
+            cmd.extend(["--adapters-dir", str(self.adapters_dir), "--adapter", self.adapter])
         if self.adapter_strength is not None:
             cmd.extend(["--adapter-strength", str(self.adapter_strength)])
         if self.assistant is not None:
@@ -637,7 +646,6 @@ class MuseServeBackend:
         self.config = config
         self.metrics = MetricsSnapshot()
         self._proc: subprocess.Popen[str] | None = None
-        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=100)
         self._stderr_thread: threading.Thread | None = None
         self._reader_thread: threading.Thread | None = None
         self._lock = asyncio.Lock()
@@ -670,7 +678,6 @@ class MuseServeBackend:
             env.pop("HSA_OVERRIDE_GFX_VERSION", None)
             env.pop("MUSE_API_KEYS", None)
             cmd = self.config.build_command()
-            self._stderr_tail.clear()
             self._proc = subprocess.Popen(
                 cmd,
                 env=env,
@@ -692,12 +699,34 @@ class MuseServeBackend:
                 name="muse-run-stderr",
             )
             self._stderr_thread.start()
+            event("engine_start", pid=proc.pid, restart=is_restart,
+                  capacity=self.config.capacity, chunk=self.config.chunk,
+                  kv_mode=self.config.kv_mode, adapter=self.config.adapter,
+                  assistant=bool(self.config.assistant), vision=bool(self.config.vision))
 
     def _drain_stderr(self, proc: subprocess.Popen[str]) -> None:
         if proc.stderr is None:
             return
         for line in proc.stderr:
-            self._stderr_tail.append(line.rstrip("\n"))
+            if line.startswith('{"event":"layers'):
+                try:
+                    record = json.loads(line)
+                    name = record["event"]
+                    fields = {k: record[k] for k in ("request_id", "phase", "pos", "rows")}
+                    if name == "layers":
+                        fields["layers"] = record["layers"]
+                    elif name in ("layers_start", "layers_aborted"):
+                        fields.update(count=record["count"], submitted=record["submitted"])
+                    else:
+                        raise ValueError("unknown trace event")
+                    event(name, pid=proc.pid, **fields)
+                except (KeyError, ValueError, TypeError):
+                    event("invalid_layer_trace", level=logging.WARNING, pid=proc.pid)
+                continue
+            message = line.strip()[:1024]
+            if message:
+                event("engine_stderr", level=logging.WARNING, pid=proc.pid,
+                      request_id=self._active_request_id, message=message)
 
     def is_alive(self) -> bool:
         with self._proc_lock:
@@ -731,6 +760,7 @@ class MuseServeBackend:
                     proc.wait(timeout=2.0)
 
         self._close_pipes(proc)
+        event("engine_stop", pid=proc.pid, returncode=proc.returncode)
 
     def _close_pipes(self, proc: subprocess.Popen[str]) -> None:
         if self._reader_thread is not None:
@@ -770,6 +800,7 @@ class MuseServeBackend:
             if workspace_id is not None and w_ws != workspace_id:
                 return False
             ev.set()
+            event("cancel", request_id=request_id, phase="queued")
             return True
         if self._active_request_id != request_id:
             return False
@@ -784,6 +815,7 @@ class MuseServeBackend:
         sent = self._send_sigusr1(proc)
         if sent:
             self._cancel_sent_for = request_id
+            event("cancel", request_id=request_id, phase="running")
         return sent
 
     def _record_final_stats(self, stats: dict[str, Any], prompt_fallback: int) -> None:
@@ -821,7 +853,27 @@ class MuseServeBackend:
         }
 
     def _record_request_entry(self, **kwargs: Any) -> None:
-        self.recent_requests.appendleft(build_request_entry(**kwargs))
+        entry = build_request_entry(**kwargs)
+        self.recent_requests.appendleft(entry)
+        # Do not log raw IPC payloads, token IDs, user content or credentials.
+        stats = kwargs.get("stats") or {}
+        fields = {k: v for k, v in entry.items() if k not in ("timestamp", "error_message")}
+        for key in (
+            "json_encode_ms", "pipe_write_ms", "cold_start_ms", "graph_captures",
+            "graph_replays", "launches_per_decode_step", "peak_vram_mib", "decode_ms",
+            "cache_bytes", "vram_cache_bytes", "evictions", "dflash_cycles",
+            "dflash_accept_rate", "dflash_mean_tokens_per_cycle",
+        ):
+            if key in stats:
+                fields[key] = stats[key]
+        active = self._active_request_meta
+        if active and active["request_id"] == entry["request_id"]:
+            fields["engine_wall_ms"] = round((time.perf_counter() - active["started_at"]) * 1000, 3)
+        event(
+            "request_end",
+            level=logging.ERROR if entry["status"] == "error" else logging.INFO,
+            **fields,
+        )
 
     def _force_kill_unlocked(self) -> None:
         with self._proc_lock:
@@ -891,6 +943,8 @@ class MuseServeBackend:
         self.metrics.requests_total += 1
         self._queued_requests += 1
         self._queued_waiters[request_id] = (workspace_id, client_cancelled)
+        event("queued", request_id=request_id, endpoint=endpoint, prompt_tokens=len(ids),
+              queued=self._queued_requests, tokenizer_ms=round(tokenizer_ms, 3))
 
         async def _runner() -> None:
             acquired = False
@@ -926,9 +980,14 @@ class MuseServeBackend:
                     proc = self._proc
                 if proc is None or proc.stdin is None or proc.stdout is None:
                     raise BackendError("muse-run --serve failed to start")
+                tracing = self.config.tracing()
                 proc_started = True
                 protocol_synced = False
-
+                if tracing:
+                    payload["trace_layers"] = True
+                event("request_start", request_id=request_id, pid=proc.pid,
+                      queue_ms=round(queue_ms, 3), max_tokens=max_tokens, trace=tracing,
+                      temperature=temp, top_k=top_k, top_p=top_p, seed=seed, image=bool(rgb))
                 self._active_request_id = request_id
                 self._active_workspace_id = workspace_id
                 self._cancel_sent_for = None
@@ -978,7 +1037,7 @@ class MuseServeBackend:
                             stripped = line.strip()
                             if not stripped.startswith("{"):
                                 if stripped:
-                                    logger.debug("muse-run stdout: %s", stripped)
+                                    event("unexpected_stdout", level=logging.WARNING, pid=proc.pid)
                                 continue
                             try:
                                 obj = json.loads(stripped)
@@ -1054,12 +1113,9 @@ class MuseServeBackend:
                             return
 
                     if kind == "eof":
-                        err_tail = "\n".join(self._stderr_tail)
                         await asyncio.to_thread(self._force_kill_unlocked)
                         protocol_synced = True
                         msg = "muse-run --serve exited unexpectedly"
-                        if err_tail:
-                            logger.error("%s: %s", msg, err_tail)
                         raise BackendError(msg)
                     if kind == "error":
                         await asyncio.to_thread(self._force_kill_unlocked)
@@ -1170,11 +1226,15 @@ class MuseServeBackend:
                             if meta["first_token_at"] is None:
                                 meta["first_token_at"] = time.perf_counter()
                                 meta["phase"] = "decoding"
+                                event("first_token", request_id=request_id,
+                                      elapsed_ms=round((meta["first_token_at"] - queued_at) * 1000, 3))
                             meta["generated_tokens"] += 1
                         if not client_cancelled.is_set():
                             out_q.put_nowait(("token", int(obj["token"])))
             except BackendError as exc:
                 self.metrics.requests_failed += 1
+                event("request_error", level=logging.ERROR, request_id=request_id,
+                      error_type=type(exc).__name__, message=str(exc)[:512])
                 if not recorded:
                     self._record_request_entry(
                         request_id=request_id,
@@ -1192,6 +1252,8 @@ class MuseServeBackend:
                 out_q.put_nowait(("error", exc))
             except (OSError, ValueError, TypeError, RuntimeError, KeyError) as exc:
                 self.metrics.requests_failed += 1
+                event("request_error", level=logging.ERROR, request_id=request_id,
+                      error_type=type(exc).__name__, message=str(exc)[:512])
                 if not recorded:
                     self._record_request_entry(
                         request_id=request_id,

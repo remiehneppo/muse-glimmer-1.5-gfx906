@@ -1,5 +1,6 @@
 #pragma once
 #include "plan.hpp"
+#include "inference_trace.hpp"
 #include "vision_layout.hpp"
 #include "prefix.hpp"
 #include "session_cache.hpp"
@@ -249,6 +250,7 @@ struct ServeRequest {
     std::string session_id = "default";
     std::string request_id;
     std::string clear_cache;
+    bool trace_layers = false;
     bool stream = false;
     bool reset = false;
     std::vector<int> ids;
@@ -271,6 +273,7 @@ inline ServeRequest parse_serve_request(const std::string &line, int default_max
     req.request_id = field("request_id", "");
     req.clear_cache = field("clear_cache", "");
     std::string val;
+    req.trace_layers = extract_json_number_str(line, "trace_layers", val) && val == "true";
     req.stream = extract_json_number_str(line, "stream", val) && val == "true";
     req.reset = extract_json_number_str(line, "reset", val) && val == "true";
     if (!req.clear_cache.empty())
@@ -414,6 +417,7 @@ struct ServeCoordinatorConfig {
     bool prompt_lookup = false;
     bool cost_policy = false;
     bool agent_checkpoints = false;
+    bool trace_layers = false;
     bool profile_draft = false;
     bool startup_breakdown = false;
     SpeculationOptions speculation{};
@@ -447,6 +451,7 @@ class SessionCoordinator {
         try {
             const ServeRequest req =
                 parse_serve_request(line, cfg_.default_max_tokens, cfg_.default_sampler);
+            InferenceTrace trace(cfg_.trace_layers || req.trace_layers, req.request_id);
             if (!req.clear_cache.empty()) {
                 if (req.clear_cache == "all")
                     cache_.clear();

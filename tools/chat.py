@@ -45,6 +45,8 @@ def run_interactive(args, tok: Tokenizer, env: dict):
     ]
     if args.adaptive_split_k:
         cmd.append("--adaptive-split-k")
+    if args.trace:
+        cmd.append("--trace")
     if args.no_graph:
         cmd.append("--no-graph")
 
@@ -53,7 +55,7 @@ def run_interactive(args, tok: Tokenizer, env: dict):
         env=env,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=None if args.trace else subprocess.PIPE,
         text=True,
         bufsize=1,
     )
@@ -155,6 +157,7 @@ def main():
     parser.add_argument("--chunk", type=int, default=128)
     parser.add_argument("--no-bos", action="store_true")
     parser.add_argument("--no-graph", action="store_true")
+    parser.add_argument("--trace", action="store_true", help="Write layer timings to stderr")
     parser.add_argument(
         "--adaptive-split-k", action="store_true",
         help="Parallelize single-token attention. Floating-point reordering may change output tokens.",
@@ -207,9 +210,11 @@ def main():
     ]
     if args.adaptive_split_k:
         cmd.append("--adaptive-split-k")
+    if args.trace:
+        cmd.append("--trace")
     if args.no_graph:
         cmd.append("--no-graph")
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
+    proc = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, text=True, check=True)
     res = json.loads(proc.stdout.strip().splitlines()[-1])
     out_ids = res["out_ids"]
     text = tok.decode(out_ids, skip_special_tokens=True)

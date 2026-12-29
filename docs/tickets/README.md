@@ -13,7 +13,7 @@ Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối đ
 | [P2c · Small-M và prefill](P2c-gemm.md) | 5/5 | 15/15 | — |
 | [P3a · Graph target và attention](P3a-graph.md) | 9/9 | 27/27 | — |
 | [P3b · Sinh token và đối chứng](P3b-generation.md) | 8/8 | 25/25 | — |
-| [P3c · Phiên và điều phối](P3c-runtime.md) | 4/4 | 13/13 | — |
+| [P3c · Phiên và điều phối](P3c-runtime.md) | 4/4 | 14/14 | — |
 | [P4 · KV global và context dài](P4-kv-cache.md) | 5/5 | 15/15 | — |
 | [P5 · DFlash-2 tùy chọn](P5-dflash.md) | 8/8 | 24/24 | — |
 | [P6 · Persistent kernel có điều kiện](P6-persistent.md) | 1/2 | 3/6 | — |
@@ -29,7 +29,7 @@ Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối đ
 | [P17 · Tối ưu prefill và decode context dài trên MI50](P17-long-context.md) | 8/8 | 21/21 | — |
 | [P18 · Tối ưu độ trễ cho coding agent](P18-agent.md) | 8/8 | 16/16 | — |
 | [P19 · Giảm thời gian chờ khi sửa prompt](P19-agent.md) | 2/6 | 4/12 | [P19-02](P19-agent.md#p19-02), [P19-03](P19-agent.md#p19-03) |
-| **Target P0–P4** | **58/58** | **176/176** | |
+| **Target P0–P4** | **58/58** | **177/177** | |
 | **Tùy chọn P5–P7** | **14/15** | **42/45** | |
 | **Tối ưu MI50 P8–P19** | **36/69** | **112/184** | |
 

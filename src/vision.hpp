@@ -1,5 +1,6 @@
 #pragma once
 #include "container.hpp"
+#include "layer_trace.hpp"
 #include "device.hpp"
 #include "vision_a8.hpp"
 #include "vision_layout.hpp"
@@ -269,6 +270,7 @@ class Encoder {
         auto pos = get(base+"patch_embedder.position_embedding_table.weight",DtypeBF16,{1024,D});
         add_position<<<N,256,0,stream>>>(x,reinterpret_cast<const uint16_t *>(pos),order,width,height);
         ln(base+"ln_pre",x);
+        LayerTrace timing(stream, "vision", 0, N, 50);
         for (int layer = 0; layer < 50; ++layer) {
             fused = a8 && layer >= first_a8;
             auto p = base+"layers."+std::to_string(layer)+".";
@@ -291,7 +293,9 @@ class Encoder {
             ln(p+"norm2",tmp);
             linear(p+"mlp.fc1",4,N,D,8960,tmp,wide,false,true);
             linear(p+"mlp.fc2",8,N,8960,D,wide,x,true);
+            timing.completed(layer);
         }
+        timing.finish();
         ln(base+"ln_post",tmp);
         merge<<<A/256,256,0,stream>>>(tmp,x,order+N,frame.cols);
         linear("model.vision_adapter.fc1",16,M,D*4,4096,x,tmp,false,true);
