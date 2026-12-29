@@ -147,18 +147,47 @@ constexpr int expired_assistant_prefix(int suffix, int chunk, int win, bool allo
 }
 
 // --- JSONL request/response codec (host-testable) ---
+inline int parse_strict_int(const std::string &val, const char *label) {
+    if (val.empty())
+        throw std::invalid_argument(std::string("invalid ") + label);
+    size_t idx = 0;
+    int v = std::stoi(val, &idx);
+    if (idx != val.size())
+        throw std::invalid_argument(std::string("invalid ") + label + ": " + val);
+    return v;
+}
+
+inline float parse_strict_float(const std::string &val, const char *label) {
+    if (val.empty())
+        throw std::invalid_argument(std::string("invalid ") + label);
+    size_t idx = 0;
+    float v = std::stof(val, &idx);
+    if (idx != val.size())
+        throw std::invalid_argument(std::string("invalid ") + label + ": " + val);
+    return v;
+}
+
+inline uint64_t parse_strict_u64(const std::string &val, const char *label) {
+    if (val.empty() || val.front() == '-' || val.front() == '+')
+        throw std::invalid_argument(std::string("invalid ") + label + ": " + val);
+    size_t idx = 0;
+    uint64_t v = std::stoull(val, &idx);
+    if (idx != val.size())
+        throw std::invalid_argument(std::string("invalid ") + label + ": " + val);
+    return v;
+}
+
 inline std::vector<int> parse_ids(const std::string &s) {
     std::vector<int> ids;
     std::stringstream ss(s);
     std::string item;
     while (std::getline(ss, item, ',')) {
-        if (item.empty())
+        const auto first = item.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos)
             continue;
-        size_t idx = 0;
-        int v = std::stoi(item, &idx);
-        if (idx != item.size())
-            throw std::invalid_argument("invalid token ID: " + item);
-        ids.push_back(v);
+        const auto last = item.find_last_not_of(" \t\r\n");
+        auto trimmed = item.substr(first, last - first + 1);
+        ids.push_back(parse_strict_int(trimmed, "token ID"));
     }
     if (ids.empty())
         throw std::invalid_argument("empty token ID list");
@@ -193,7 +222,8 @@ inline bool extract_json_number_str(const std::string &line, const char *key, st
     if (s == std::string::npos)
         return false;
     size_t e = s;
-    while (e < line.size() && line[e] != ',' && line[e] != '}' && line[e] != ' ' && line[e] != '\t')
+    while (e < line.size() && line[e] != ',' && line[e] != '}' && line[e] != ' ' &&
+           line[e] != '\t' && line[e] != '\r' && line[e] != '\n')
         ++e;
     if (e <= s)
         return false;
@@ -246,17 +276,17 @@ inline ServeRequest parse_serve_request(const std::string &line, int default_max
     req.ids = extract_json_int_array(line, "ids");
     req.max_tokens = default_max_tokens;
     if (extract_json_number_str(line, "max_tokens", val))
-        req.max_tokens = std::stoi(val);
+        req.max_tokens = parse_strict_int(val, "max_tokens");
     req.sampler = default_sampler;
     if (extract_json_number_str(line, "temp", val))
-        req.sampler.temperature = std::stof(val);
+        req.sampler.temperature = parse_strict_float(val, "temp");
     if (extract_json_number_str(line, "top_k", val))
-        req.sampler.top_k = std::stoi(val);
+        req.sampler.top_k = parse_strict_int(val, "top_k");
     if (extract_json_number_str(line, "top_p", val))
-        req.sampler.top_p = std::stof(val);
+        req.sampler.top_p = parse_strict_float(val, "top_p");
     req.seeded = extract_json_number_str(line, "seed", val);
     if (req.seeded)
-        req.sampler.seed = std::stoull(val);
+        req.sampler.seed = parse_strict_u64(val, "seed");
     if (!std::isfinite(req.sampler.temperature) || !std::isfinite(req.sampler.top_p))
         throw std::invalid_argument("nonfinite sampling parameter");
     return req;
@@ -388,15 +418,16 @@ class SessionCoordinator {
         auto elapsed = [](auto start) {
             return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         };
+        bool touched_engine = false;
         try {
             const ServeRequest req =
                 parse_serve_request(line, cfg_.default_max_tokens, cfg_.default_sampler);
-            if (!req.clear_cache.empty() || req.reset) {
+            if (!req.clear_cache.empty()) {
                 if (req.clear_cache == "all")
                     cache_.clear();
                 else if (req.clear_cache == "workspace")
                     cache_.clear(req.workspace_id);
-                else if (req.clear_cache.empty() || req.clear_cache == "session")
+                else if (req.clear_cache == "session")
                     cache_.clear(req.workspace_id, req.session_id);
                 else
                     throw std::invalid_argument("unknown clear scope");
@@ -406,12 +437,25 @@ class SessionCoordinator {
                     engine_.reset_all();
                     saved_ = 0;
                 }
-                if (!req.clear_cache.empty()) {
-                    out << "{\"ok\":true,\"cache_bytes\":" << cache_.used() << "}" << std::endl;
-                    return true;
-                }
+                out << "{\"ok\":true,\"cache_bytes\":" << cache_.used() << "}" << std::endl;
+                return true;
+            }
+            if (req.max_tokens < 1)
+                throw std::invalid_argument("max_tokens must be >= 1");
+            if (!std::isfinite(req.sampler.temperature) || req.sampler.temperature < 0.0f ||
+                req.sampler.top_k < 0 || !std::isfinite(req.sampler.top_p) ||
+                req.sampler.top_p <= 0.0f || req.sampler.top_p > 1.0f) {
+                throw std::invalid_argument("invalid sampling parameter");
             }
             Plan(cfg_.capacity, cfg_.chunk).validate(0, req.ids, req.max_tokens);
+            touched_engine = true;
+            if (req.reset) {
+                cache_.clear(req.workspace_id, req.session_id);
+                if (req.workspace_id == active_ws_ && req.session_id == active_session_) {
+                    engine_.reset_all();
+                    saved_ = 0;
+                }
+            }
 
             double save_ms = 0, restore_ms = 0;
             const auto key = engine_.prefix_key();
@@ -499,8 +543,11 @@ class SessionCoordinator {
                 (cfg_.prompt_lookup && !engine_.has_drafter() && req_greedy &&
                  cfg_.chunk >= needed_chunk);
             if (speculate) {
+                SpeculationOptions spec_opts = cfg_.speculation;
+                spec_opts.checkpoint_tokens = cfg_.cache_enabled ? cfg_.cadence.interval : 0;
+                spec_opts.tail_checkpoint = cfg_.cache_enabled && cfg_.cadence.tail_checkpoint;
                 out_ids = engine_.generate_speculative_turn(
-                    req.ids, req.max_tokens, cfg_.serve_draft_block, req.sampler, cfg_.speculation,
+                    req.ids, req.max_tokens, cfg_.serve_draft_block, req.sampler, spec_opts,
                     &df_st, &st, checkpoint_cb, emit_cb);
             } else {
                 if (engine_.has_drafter())
@@ -555,8 +602,10 @@ class SessionCoordinator {
             out.flush();
             return true;
         } catch (const std::exception &e) {
-            engine_.reset_all();
-            saved_ = 0;
+            if (touched_engine) {
+                engine_.reset_all();
+                saved_ = 0;
+            }
             err << "request failed: " << e.what() << '\n';
             out << "{\"error\":\""
                 << (cancelled() ? "cancelled" : "invalid request or generation failure") << "\"}"

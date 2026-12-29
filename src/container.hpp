@@ -260,6 +260,8 @@ public:
         c.revision_ = revision;
         c.data_offset_ = data_offset;
         c.file_size_ = file_size;
+        if (uint64_t(tensor_count) * kContainerEntryFixedSize > dir.size())
+            throw std::runtime_error("container tensor count exceeds directory size");
         c.entries_.reserve(tensor_count);
 
         size_t cursor = 0;

@@ -133,6 +133,19 @@ int main() {
     write_bytes(tmp, trunc);
     expect_throw([&] { (void)Container::open(tmp.string()); });
 
+    // Oversized tensor_count (DoS OOM guard before reserve())
+    {
+        auto dos = valid;
+        dos[24] = 0xff;
+        dos[25] = 0xff;
+        dos[26] = 0xff;
+        dos[27] = 0xff;
+        auto h = sha256(dos.data(), kContainerHeaderSize - 32);
+        std::memcpy(dos.data() + 136, h.data(), 32);
+        write_bytes(tmp, dos);
+        expect_throw([&] { (void)Container::open(tmp.string()); });
+    }
+
     std::filesystem::remove(tmp);
     std::cout << "container host tests PASS\n";
     return 0;

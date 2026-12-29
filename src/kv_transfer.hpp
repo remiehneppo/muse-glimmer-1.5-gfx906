@@ -511,6 +511,7 @@ class KvTransfer {
                                    stream_, static_cast<uint4 *>(assistant_kv_),
                                    static_cast<uint4 *>(d_stage_), kAssistantPlaneBytes >> 4,
                                    kept_u4);
+                HIP(hipGetLastError());
                 HIP(hipStreamSynchronize(stream_));
             } else {
                 hipLaunchKernelGGL(HIP_KERNEL_NAME(assistant_pack_unpack_planes_kernel<false>),
@@ -518,6 +519,7 @@ class KvTransfer {
                                    stream_, static_cast<uint4 *>(assistant_kv_),
                                    static_cast<uint4 *>(d_stage_), kAssistantPlaneBytes >> 4,
                                    kept_u4);
+                HIP(hipGetLastError());
                 copy_flat_device_host(static_cast<uint8_t *>(d_stage_),
                                       static_cast<uint8_t *>(host), total_bytes, false, true);
             }
@@ -565,6 +567,7 @@ class KvTransfer {
                                        reinterpret_cast<uint4 *>(flat), kAssistantPlaneBytes >> 4,
                                        kept_u4);
                 }
+                HIP(hipGetLastError());
             }
             if (sync)
                 HIP(hipStreamSynchronize(stream_));
@@ -638,12 +641,13 @@ class KvTransfer {
                                grid, dim3(256), 0, stream_, dev_u4, flat_u4, dev_stride_b >> 4,
                                slots, batch);
         }
+        HIP(hipGetLastError());
     }
 
     // 2 MiB DDIO-sized pinned double-buffered host<->device copy for pageable buffers.
     void copy_flat_device_host(uint8_t *dev_ptr, uint8_t *host_ptr, size_t total_bytes,
                                bool restore, bool final_sync) {
-        ensure_staging(kPinnedChunkBytes);
+        ensure_host_staging();
         const size_t chunk_cap = kDdioChunkBytes;
         int slot = 0;
         bool in_flight[2] = {false, false};
@@ -699,17 +703,21 @@ class KvTransfer {
         }
     }
 
-    void ensure_staging(size_t total_bytes) {
-        const size_t want = (std::min(total_bytes, kMaxStagingBytes) + 4095u) & ~size_t(4095u);
-        if (want <= stage_bytes_)
-            return;
-        HIP(hipStreamSynchronize(stream_));
+    void ensure_host_staging() {
         for (int i = 0; i < 2; ++i) {
             if (!dma_done_[i])
                 HIP(hipEventCreateWithFlags(&dma_done_[i], hipEventDisableTiming));
             if (!pinned_[i])
                 HIP(hipHostMalloc(&pinned_[i], kDdioChunkBytes, hipHostMallocDefault));
         }
+    }
+
+    void ensure_staging(size_t total_bytes) {
+        const size_t want = (std::min(total_bytes, kMaxStagingBytes) + 4095u) & ~size_t(4095u);
+        ensure_host_staging();
+        if (want <= stage_bytes_)
+            return;
+        HIP(hipStreamSynchronize(stream_));
         if (d_stage_) {
             void *old = d_stage_;
             d_stage_ = nullptr;

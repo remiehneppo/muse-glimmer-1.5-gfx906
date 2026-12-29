@@ -123,4 +123,23 @@ int main() {
     seed_ring(4095);
     ring.forward(std::span(history).subspan(4095, 2), write);
     assert(!ring.rewind_last_chunk(base, edit));
+
+    // SWA ring_watermark_ rejects over-deep rollback and chained rewind, while restored ring allows it.
+    Plan capped(8192, 128);
+    assert(capped.capacity > capped.ring);
+    PrefixState wm(capped);
+    std::vector<int> long_ids(2500);
+    std::iota(long_ids.begin(), long_ids.end(), 1);
+    wm.prepare(base, long_ids);
+    for (int i = 0; i < 2500; i += 128)
+        wm.forward(std::span(long_ids).subspan(i, std::min(128, 2500 - i)), write);
+    bool threw = false;
+    try {
+        wm.rollback(2500 - (capped.ring - window) - 1);
+    } catch (const std::invalid_argument &) {
+        threw = true;
+    }
+    assert(threw);
+    wm.rollback_restored_ring(2000);
+    assert(wm.position() == 2000);
 }

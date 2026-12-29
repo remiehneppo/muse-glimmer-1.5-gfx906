@@ -37,13 +37,16 @@ void audit_sparse_layer(hipStream_t stream, int layer, int pos, int m, int slots
             // Mean top-k softmax mass of selector bounds, excluding forced
             // blocks. This is a proxy, not the actual attention probability.
             double mass = 0;
-            const int groups = m / rows;
+            const int groups = (m + rows - 1) / rows;
             for (int h = 0; h < kNumKVHeads; ++h) {
                 auto scores = copy(sp.score.as<float>() + h * kSparseMaxGroups * kSparseMaxBlocks,
                                    size_t(groups) * kSparseMaxBlocks);
                 for (int g = 0; g < groups; ++g) {
+                    const int n_blocks = pos / kSparseKeys - kSparseRecent;
+                    if (n_blocks <= 1)
+                        continue;
                     auto base = scores.begin() + g * kSparseMaxBlocks;
-                    auto end = base + pos / kSparseKeys - kSparseRecent;
+                    auto end = base + n_blocks;
                     std::sort(base + 1, end, std::greater<float>());
                     double total = 0, kept = 0;
                     for (auto it = base + 1; it != end; ++it) {
@@ -52,7 +55,8 @@ void audit_sparse_layer(hipStream_t stream, int layer, int pos, int m, int slots
                         if (it - base <= k)
                             kept += weight;
                     }
-                    mass += kept / total;
+                    if (total > 0)
+                        mass += kept / total;
                 }
             }
             if (!(norm > 0) || !std::isfinite(norm + err + mass))

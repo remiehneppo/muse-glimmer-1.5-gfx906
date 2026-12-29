@@ -11,6 +11,7 @@
 #include <exception>
 #include <fcntl.h>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -137,7 +138,7 @@ inline const uint8_t *pread_tensor_chunk(int fd, uint8_t *aligned_buf, size_t bu
         throw std::runtime_error("O_DIRECT upload buffer too small for tensor: " + tensor_name);
 
     size_t got = 0;
-    while (got < read_len) {
+    while (got < need) {
         ssize_t r = ::pread(fd, aligned_buf + got, read_len - got,
                             static_cast<off_t>(aligned_off + got));
         if (r < 0) {
@@ -146,11 +147,8 @@ inline const uint8_t *pread_tensor_chunk(int fd, uint8_t *aligned_buf, size_t bu
             throw std::runtime_error("O_DIRECT pread failed for tensor " + tensor_name + ": " +
                                      std::strerror(errno));
         }
-        if (r == 0) {
-            if (got >= need)
-                break; // EOF inside trailing alignment padding
+        if (r == 0)
             throw std::runtime_error("unexpected EOF (O_DIRECT) reading tensor: " + tensor_name);
-        }
         got += size_t(r);
     }
     return aligned_buf + lead;
@@ -198,13 +196,15 @@ inline void upload_weights(const Container &cnt, const std::vector<WeightUpload>
             void *data = nullptr;
             bool pending = false;
             Slot() { HIP(hipHostMalloc(&data, kBufCap, hipHostMallocDefault)); }
+            Slot(const Slot &) = delete;
+            Slot &operator=(const Slot &) = delete;
             ~Slot() {
                 if (pending)
                     (void)hipEventSynchronize(done.handle);
                 (void)hipHostFree(data);
             }
         };
-        std::vector<Slot> slots(num_workers);
+        auto slots = std::make_unique<Slot[]>(num_workers);
 
         // LPT (largest tensors first) when hashing; ascending file offset for sequential NVMe.
         std::vector<size_t> order(weight_items.size());
@@ -252,7 +252,9 @@ inline void upload_weights(const Container &cnt, const std::vector<WeightUpload>
                         const bool is_first = (item_idx == 0);
                         const bool is_last = (item_idx + 1 == weight_items.size());
 
-                        detail_upload::FastSha256 digest;
+                        std::optional<detail_upload::FastSha256> digest;
+                        if (verify_tensor_sha)
+                            digest.emplace();
                         for (size_t off = 0; off < nb; off += kChunkBytes) {
                             if (failed.load(std::memory_order_acquire))
                                 break;
@@ -271,7 +273,7 @@ inline void upload_weights(const Container &cnt, const std::vector<WeightUpload>
 
                             if (verify_tensor_sha) {
                                 auto t_s = Clock::now();
-                                digest.update(bytes, len);
+                                digest->update(bytes, len);
                                 local_sha += ms_since(t_s);
                             }
                             if (is_first && off == 0) {
@@ -298,7 +300,7 @@ inline void upload_weights(const Container &cnt, const std::vector<WeightUpload>
                         }
                         if (verify_tensor_sha && !failed.load(std::memory_order_acquire)) {
                             auto t_s = Clock::now();
-                            auto got = digest.finish();
+                            auto got = digest->finish();
                             local_sha += ms_since(t_s);
                             if (got != it.entry->sha256)
                                 throw std::runtime_error("tensor SHA-256 mismatch: " +
@@ -319,8 +321,8 @@ inline void upload_weights(const Container &cnt, const std::vector<WeightUpload>
         auto t_sync = Clock::now();
         HIP(hipStreamSynchronize(stream));
         double sync_ms = ms_since(t_sync);
-        for (auto &s : slots)
-            s.pending = false;
+        for (size_t i = 0; i < num_workers; ++i)
+            slots[i].pending = false;
 
         if (timing) {
             double sum_r = 0.0, sum_s = 0.0, sum_h = 0.0;

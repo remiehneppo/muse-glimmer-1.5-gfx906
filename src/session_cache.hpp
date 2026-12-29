@@ -187,7 +187,9 @@ class SessionCache {
 
     void maybe_compress_block(Block &b) {
 #ifdef MUSE_LZ4
-        if (compress && !b.compressed && !b.in_pinned_l2() && b.data.size() > 128) {
+        constexpr size_t kLz4MaxInput = 0x7E000000u;
+        if (compress && !b.compressed && !b.in_pinned_l2() && b.data.size() > 128 &&
+            b.data.size() <= kLz4MaxInput) {
             int nbytes = int(b.data.size());
             std::vector<uint8_t> tmp(nbytes - nbytes / 20);
             int packed = LZ4_compress_default(reinterpret_cast<const char *>(b.data.data()),
@@ -225,6 +227,31 @@ class SessionCache {
         return false;
     }
 
+    static size_t aligned_payload_bytes(size_t raw) {
+        constexpr size_t mask = SlabAllocator::kAlign - 1;
+        if (raw > (size_t(-1) - mask))
+            return raw;
+        return (raw + mask) & ~mask;
+    }
+
+    bool evict_l2_until(size_t required_ram, const Checkpoint *pinned_cp,
+                        const Checkpoint *skip_cp = nullptr) {
+        while (used_ + required_ram > budget) {
+            bool evicted = false;
+            for (auto it = entries.end(); it != entries.begin();) {
+                --it;
+                if (&*it == pinned_cp || &*it == skip_cp)
+                    continue;
+                remove(it, true);
+                evicted = true;
+                break;
+            }
+            if (!evicted)
+                break;
+        }
+        return used_ + required_ram <= budget;
+    }
+
     // Ensure a Slab of `need_bytes` can be allocated from `alloc`, demoting oldest L1
     // blocks/logits/assistant rings to L2 Host RAM (or evicting LRU entries if L2 cannot fit them).
     template <KvTierPort Transfer>
@@ -251,63 +278,92 @@ class SessionCache {
                 }
                 if (it->logits_in_vram()) {
                     const size_t raw = t.logits_bytes();
-                    if (used_ + extra_ram_reserved + raw <= budget) {
-                        std::vector<float> tmp(raw / sizeof(float));
-                        t.demote_logits_to_host(it->logits_vram, tmp.data());
-                        const size_t old_meta = it->metadata;
-                        it->state.logits = std::move(tmp);
-                        it->state.logits_residency = PayloadResidency::Host;
-                        it->metadata += it->state.logits.capacity() * sizeof(float);
-                        used_ += (it->metadata - old_meta);
-                        it->logits_vram_alloc->free(it->logits_vram);
-                        it->logits_vram = {};
-                        it->logits_vram_alloc.reset();
-                        ++demotions_;
+                    if (!evict_l2_until(extra_ram_reserved + raw, pinned_cp, &*it)) {
+                        remove(it, true);
                         progressed = true;
-                        if (alloc->alloc(need_bytes, out))
-                            return true;
-                        continue;
+                        break;
                     }
+                    std::vector<float> tmp(raw / sizeof(float));
+                    t.demote_logits_to_host(it->logits_vram, tmp.data());
+                    const size_t old_meta = it->metadata;
+                    it->state.logits = std::move(tmp);
+                    it->state.logits_residency = PayloadResidency::Host;
+                    it->metadata += it->state.logits.capacity() * sizeof(float);
+                    used_ += (it->metadata - old_meta);
+                    it->logits_vram_alloc->free(it->logits_vram);
+                    it->logits_vram = {};
+                    it->logits_vram_alloc.reset();
+                    ++demotions_;
+                    progressed = true;
+                    if (alloc->alloc(need_bytes, out))
+                        return true;
                 }
                 if (it->assistant_in_vram()) {
                     const size_t raw = it->assistant_raw_bytes;
-                    if (used_ + extra_ram_reserved + raw <= budget) {
-                        std::vector<uint8_t> tmp(raw);
-                        t.demote_vram_to_host(it->assistant_vram, tmp.data(), raw);
-                        const size_t old_meta = it->metadata;
-                        it->state.assistant_kv = std::move(tmp);
-                        it->state.assistant_residency = PayloadResidency::Host;
-                        it->metadata += it->state.assistant_kv.capacity();
-                        used_ += (it->metadata - old_meta);
-                        it->assistant_vram_alloc->free(it->assistant_vram);
-                        it->assistant_vram = {};
-                        it->assistant_vram_alloc.reset();
-                        it->assistant_raw_bytes = 0;
-                        ++demotions_;
+                    if (!evict_l2_until(extra_ram_reserved + raw, pinned_cp, &*it)) {
+                        remove(it, true);
                         progressed = true;
-                        if (alloc->alloc(need_bytes, out))
-                            return true;
-                        continue;
+                        break;
                     }
+                    std::vector<uint8_t> tmp(raw);
+                    t.demote_vram_to_host(it->assistant_vram, tmp.data(), raw);
+                    const size_t old_meta = it->metadata;
+                    it->state.assistant_kv = std::move(tmp);
+                    it->state.assistant_residency = PayloadResidency::Host;
+                    it->metadata += it->state.assistant_kv.capacity();
+                    used_ += (it->metadata - old_meta);
+                    it->assistant_vram_alloc->free(it->assistant_vram);
+                    it->assistant_vram = {};
+                    it->assistant_vram_alloc.reset();
+                    it->assistant_raw_bytes = 0;
+                    ++demotions_;
+                    progressed = true;
+                    if (alloc->alloc(need_bytes, out))
+                        return true;
                 }
+                bool removed_it = false;
                 for (auto &b : it->blocks) {
                     if (!b || !b->in_vram() || ptr_in_list(pinned_blocks, b.get()))
                         continue;
                     const size_t raw = b->raw_bytes;
                     const size_t old_cap = b->host_payload_cap();
-                    while (used_ + extra_ram_reserved + raw > budget && !entries.empty()) {
-                        auto victim = std::prev(entries.end());
-                        if (&*victim == pinned_cp || &*victim == &*it)
-                            break;
-                        remove(victim, true);
-                    }
-                    if (used_ + extra_ram_reserved + raw > budget) {
+                    const size_t need_host = aligned_payload_bytes(raw);
+                    if (!evict_l2_until(extra_ram_reserved + need_host, pinned_cp, &*it)) {
                         remove(it, true);
                         progressed = true;
+                        removed_it = true;
                         break;
                     }
-                    (void)alloc_host_storage(*b, t);
-                    t.demote_vram_to_host(b->vram, b->host_ptr(), raw);
+                    struct StagedHost {
+                        Slab pinned{};
+                        std::shared_ptr<PinnedHostPool> pool;
+                        std::vector<uint8_t> vec;
+                        ~StagedHost() {
+                            if (pinned.valid() && pool && pool->alloc)
+                                pool->alloc->free(pinned);
+                        }
+                        uint8_t *ptr() {
+                            return (pinned.valid() && pool) ? pool->ptr(pinned) : vec.data();
+                        }
+                    } staged;
+                    if (!compress) {
+                        auto pool = t.pinned_l2_pool();
+                        Slab pslab{};
+                        if (pool && pool->alloc && pool->alloc->alloc(raw, pslab)) {
+                            staged.pinned = pslab;
+                            staged.pool = std::move(pool);
+                        }
+                    }
+                    if (!staged.pinned.valid())
+                        staged.vec.resize(raw);
+                    t.demote_vram_to_host(b->vram, staged.ptr(), raw);
+                    if (staged.pinned.valid()) {
+                        b->pinned_l2 = staged.pinned;
+                        b->pinned_l2_pool = std::move(staged.pool);
+                        staged.pinned = {};
+                    } else {
+                        b->data = std::move(staged.vec);
+                    }
                     maybe_compress_block(*b);
                     b->vram_alloc->free(b->vram);
                     b->vram = {};
@@ -318,7 +374,7 @@ class SessionCache {
                     if (alloc->alloc(need_bytes, out))
                         return true;
                 }
-                if (progressed)
+                if (removed_it || progressed)
                     break;
             }
             if (alloc->alloc(need_bytes, out))
@@ -397,8 +453,8 @@ class SessionCache {
             want_logits_vram = logits_need > 0;
         }
 
-        const size_t total_kv_need =
-            t.bytes(false, n) + t.bytes(true, n - local_start) + assistant_need + logits_need;
+        const size_t base_kv_need = t.bytes(false, n) + t.bytes(true, n - local_start);
+        const size_t total_kv_need = base_kv_need + assistant_need + logits_need;
         const size_t meta_overhead = cp.metadata + slots * (sizeof(Block) + 96);
         if (eff_vram_cap == 0) {
             if (meta_overhead > budget || meta_overhead + total_kv_need > budget)
@@ -406,7 +462,7 @@ class SessionCache {
         } else {
             if (budget > 0 && meta_overhead > budget)
                 return;
-            if (total_kv_need > budget + eff_vram_cap)
+            if (base_kv_need > budget + eff_vram_cap)
                 return;
         }
 
@@ -423,7 +479,10 @@ class SessionCache {
                 if (b->start != std::max(index * block_tokens, b->local ? local_start : 0) ||
                     b->start + b->count != std::min(n, (index + 1) * block_tokens))
                     continue;
-                cp.blocks[b->local ? globals + index - local_start / block_tokens : index] = b;
+                const size_t slot =
+                    b->local ? globals + index - local_start / block_tokens : index;
+                if (!cp.blocks[slot] || (!cp.blocks[slot]->in_vram() && b->in_vram()))
+                    cp.blocks[slot] = b;
             }
         }
 
@@ -450,14 +509,26 @@ class SessionCache {
         if (eff_vram_cap == 0) {
             size_t new_payload = 0;
             for (auto &b : new_blocks)
-                new_payload += b->raw_bytes;
+                new_payload += aligned_payload_bytes(b->raw_bytes);
             if (added_ram + new_payload > budget)
                 return;
-            while (used_ + added_ram + new_payload > budget)
+            while (used_ + added_ram + new_payload > budget && !entries.empty())
                 remove(std::prev(entries.end()), true);
+            if (used_ + added_ram + new_payload > budget) {
+                for (auto &pb : cp.blocks)
+                    if (pb && pb.use_count() == 1 && pb->published)
+                        used_ -= pb->ram_charge();
+                return;
+            }
         } else if (budget > 0) {
             while (used_ + added_ram > budget && !entries.empty())
                 remove(std::prev(entries.end()), true);
+            if (used_ + added_ram > budget) {
+                for (auto &pb : cp.blocks)
+                    if (pb && pb.use_count() == 1 && pb->published)
+                        used_ -= pb->ram_charge();
+                return;
+            }
         }
 
         std::vector<BlockTransferOp> ram_ops;
@@ -478,8 +549,9 @@ class SessionCache {
                         vram_ops.push_back(DeviceBlockOp{b->local, b->start, b->count, slab});
                         vram_blocks.push_back(b);
                     } else {
+                        const size_t need_host = aligned_payload_bytes(b->raw_bytes);
                         if (budget == 0 ||
-                            used_ + added_ram + pending_ram_bytes + b->raw_bytes > budget) {
+                            !evict_l2_until(added_ram + pending_ram_bytes + need_host, &cp)) {
                             for (auto &pb : cp.blocks)
                                 if (pb && pb.use_count() == 1 && pb->published)
                                     used_ -= pb->ram_charge();
@@ -519,11 +591,11 @@ class SessionCache {
             if (want_logits_vram) {
                 Slab lslab{};
                 if (alloc_vram_with_demote(logits_need, lslab, t, cp.blocks, &cp, added_ram)) {
-                    t.copy_logits_device(lslab, false);
                     cp.logits_vram = lslab;
                     cp.logits_vram_alloc = t.vram_allocator();
+                    t.copy_logits_device(lslab, false);
                     cp.state.logits_residency = PayloadResidency::DeviceResident;
-                } else if (budget > 0 && used_ + added_ram + logits_need <= budget) {
+                } else if (budget > 0 && evict_l2_until(added_ram + logits_need, &cp)) {
                     cp.state.logits.resize(logits_need / sizeof(float));
                     t.copy_logits_to_host(cp.state.logits.data());
                     cp.state.logits_residency = PayloadResidency::Host;
@@ -538,12 +610,12 @@ class SessionCache {
             if (want_assistant_vram) {
                 Slab aslab{};
                 if (alloc_vram_with_demote(assistant_need, aslab, t, cp.blocks, &cp, added_ram)) {
-                    t.copy_assistant_device(cp.state.assistant_ctx_len, aslab, false, true);
                     cp.assistant_vram = aslab;
                     cp.assistant_vram_alloc = t.vram_allocator();
                     cp.assistant_raw_bytes = assistant_need;
+                    t.copy_assistant_device(cp.state.assistant_ctx_len, aslab, false, true);
                     cp.state.assistant_residency = PayloadResidency::DeviceResident;
-                } else if (budget > 0 && used_ + added_ram + assistant_need <= budget) {
+                } else if (budget > 0 && evict_l2_until(added_ram + assistant_need, &cp)) {
                     cp.state.assistant_kv.resize(assistant_need);
                     t.copy_assistant(cp.state.assistant_ctx_len, cp.state.assistant_kv.data(),
                                      false);
@@ -694,6 +766,12 @@ class SessionCache {
             if (async_gpu_pending)
                 t.sync();
         } catch (...) {
+            if (async_gpu_pending) {
+                try {
+                    t.sync();
+                } catch (...) {
+                }
+            }
             remove(it);
             throw;
         }

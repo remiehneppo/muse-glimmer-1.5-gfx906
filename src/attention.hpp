@@ -199,8 +199,8 @@ struct AttentionBatchStep {
 constexpr AttentionBatchStep next_attention_step(int pos, int total_m, int first, bool local,
                                                  bool verify, int global_layer_idx,
                                                  const AttentionPolicy &policy) {
-    if (first == 0 && !local && !verify && policy.global_q4 && policy.sparse_enabled &&
-        policy.sparse.enabled(pos, total_m, global_layer_idx)) {
+    if (first == 0 && !local && !verify && policy.adaptive && policy.global_q4 &&
+        policy.sparse_enabled && policy.sparse.enabled(pos, total_m, global_layer_idx)) {
         return {0,
                 total_m,
                 kSparseSplits,

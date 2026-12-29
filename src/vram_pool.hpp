@@ -75,13 +75,15 @@ class SlabAllocator {
             (slab.offset & (kAlign - 1)) != 0 || (slab.bytes & (kAlign - 1)) != 0) {
             throw std::invalid_argument("invalid Slab passed to SlabAllocator::free");
         }
-        if (slab.bytes > used_)
-            throw std::invalid_argument("SlabAllocator double-free or underflow");
-        used_ -= slab.bytes;
-
         size_t off = slab.offset;
         size_t len = slab.bytes;
         auto it = free_by_off_.lower_bound(off);
+        if (it != free_by_off_.end() && off + len > it->first)
+            throw std::invalid_argument("SlabAllocator overlapping or double free");
+        if (it != free_by_off_.begin() && std::prev(it)->first + std::prev(it)->second > off)
+            throw std::invalid_argument("SlabAllocator overlapping or double free");
+        used_ -= slab.bytes;
+
         if (it != free_by_off_.begin()) {
             auto prev = std::prev(it);
             if (prev->first + prev->second == off) {

@@ -142,7 +142,8 @@ class PromptLookup {
             int n = lengths[i];
             if (end < n + 3)
                 continue;
-            for (int p = prev[i][end - 1]; p; p = prev[i][p - 1]) {
+            int steps = 0;
+            for (int p = prev[i][end - 1]; p && steps < 128; p = prev[i][p - 1], ++steps) {
                 if (end - p >= 3 && std::equal(ids.end() - n, ids.end(), ids.begin() + p - n))
                     return std::span(ids).subspan(p, std::min(15, end - p));
             }

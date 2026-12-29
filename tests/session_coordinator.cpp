@@ -280,12 +280,53 @@ void test_coordinator_rewind_without_cache() {
     assert(engine.rewinds == 1);
 }
 
+void test_coordinator_validation_preserves_kv_and_strict_json() {
+    // Strict JSONL parsing checks
+    auto ids_ws = parse_ids(" 1, 2 , 3 ");
+    assert((ids_ws == std::vector<int>{1, 2, 3}));
+    auto expect_bad = [](const std::string &line) {
+        bool threw = false;
+        try {
+            (void)parse_serve_request(line, 16, SamplerConfig{});
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        assert(threw);
+    };
+    expect_bad(R"({"ids":[1,2],"max_tokens":10abc})");
+    expect_bad(R"({"ids":[1,2],"seed":-1})");
+    expect_bad(R"({"ids":[1,2],"temp":0.5xyz})");
+
+    // Invalid max_tokens or sampler must NOT reset active KV.
+    FakeKvTier transfer;
+    FakeServeEngine engine;
+    ServeCoordinatorConfig cfg;
+    cfg.capacity = 4096;
+    cfg.chunk = 64;
+    cfg.default_max_tokens = 2;
+    cfg.cache_enabled = false;
+    SessionCoordinator coord(engine, transfer, SessionCache(0, 1, 64, 64), cfg);
+    std::ostringstream out, err;
+    assert(coord.handle_line(R"({"workspace_id":"w","session_id":"s","ids":[1,2,3,4]})", out, err));
+    const int pos_after = engine.prefix_position();
+    assert(pos_after >= 4);
+    out.str("");
+    assert(coord.handle_line(R"({"workspace_id":"w","session_id":"s","ids":[1,2,3,4],"max_tokens":0})", out, err));
+    assert(out.str().find("\"error\"") != std::string::npos);
+    assert(engine.prefix_position() == pos_after);
+    out.str("");
+    assert(coord.handle_line(R"({"workspace_id":"w","session_id":"s","ids":[1,2,3,4],"temp":-1})", out, err));
+    assert(out.str().find("\"error\"") != std::string::npos);
+    assert(engine.prefix_position() == pos_after);
+}
+
 } // namespace
 
 int main() {
     test_jsonl_codec_and_cadence();
     test_coordinator_lifecycle_cache_and_cancel();
     test_coordinator_rewind_without_cache();
+    test_coordinator_validation_preserves_kv_and_strict_json();
     std::cout << "session coordinator tests PASS\n";
     return 0;
 }

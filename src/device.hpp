@@ -57,7 +57,13 @@ struct Buffer {
         if (ptr)
             (void)hipFree(ptr);
     }
-    void allocate(size_t n) { HIP(hipMalloc(&ptr, n)); }
+    void allocate(size_t n) {
+        if (ptr) {
+            (void)hipFree(ptr);
+            ptr = nullptr;
+        }
+        HIP(hipMalloc(&ptr, n));
+    }
     template <class T> T *as() const { return static_cast<T *>(ptr); }
 };
 

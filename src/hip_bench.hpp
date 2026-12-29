@@ -6,11 +6,15 @@ namespace muse {
 struct Stream {
     hipStream_t handle{};
     Stream() { HIP(hipStreamCreateWithFlags(&handle, hipStreamNonBlocking)); }
+    Stream(const Stream &) = delete;
+    Stream &operator=(const Stream &) = delete;
     ~Stream() { (void)hipStreamDestroy(handle); }
 };
 struct Event {
     hipEvent_t handle{};
     Event() { HIP(hipEventCreate(&handle)); }
+    Event(const Event &) = delete;
+    Event &operator=(const Event &) = delete;
     ~Event() { (void)hipEventDestroy(handle); }
 };
 

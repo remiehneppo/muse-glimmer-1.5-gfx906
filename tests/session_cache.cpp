@@ -900,6 +900,95 @@ void test_vram_pool_demote_promote_and_clear() {
     }
 }
 
+void test_regressions_slab_overlap_demote_and_l2_edge() {
+    // 1. Mid-usage double-free and overlapping free must throw without corrupting used().
+    {
+        SlabAllocator alloc(1024);
+        Slab a{}, b{};
+        assert(alloc.alloc(256, a));
+        assert(alloc.alloc(256, b));
+        assert(alloc.used() == 512);
+        alloc.free(a);
+        assert(alloc.used() == 256);
+        bool threw = false;
+        try {
+            alloc.free(a); // used_ (256) >= a.bytes (256), previously slipped through!
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        assert(threw && alloc.used() == 256);
+        threw = false;
+        try {
+            alloc.free(Slab{128, 256}); // overlaps free [0, 256) and live b [256, 512)
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        assert(threw && alloc.used() == 256);
+        alloc.free(b);
+        assert(alloc.used() == 0);
+    }
+
+    // 2. fail_demote_after must not underflow used_ or leave host+VRAM attached on block.
+    const PrefixKey key{"model", "tok", "q4", "grouped", std::nullopt};
+    {
+        FakeKvTierAdapter t(768);
+        SessionCache cache(1 << 20, 8, 64, 1, false, t.vram_capacity());
+        t.populate(64, 0x12u);
+        cache.save("ws", "a", key, make_state(key, make_ids(64, 0), {64}, 1, 1), t);
+        const size_t used_before = cache.used();
+        t.fail_demote_after = 0;
+        t.populate(64, 0x34u);
+        bool threw = false;
+        try {
+            cache.save("ws", "b", key, make_state(key, make_ids(64, 200), {64}, 2, 2), t);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        assert(threw);
+        assert(cache.used() == used_before);
+        t.fail_demote_after = -1;
+        cache.clear();
+        assert(cache.used() == 0 && cache.vram_used() == 0);
+    }
+
+    // 3. L1 logits eviction under tight L2 budget must not livelock.
+    {
+        FakeKvTierAdapter t(1024);
+        t.logits_byte_count = 256;
+        SessionCache probe(1 << 20, 8, 64, 1, false, t.vram_capacity());
+        t.populate(64, 0x55u);
+        probe.save("ws", "a", key,
+                   make_state(key, make_ids(64, 0), {64}, 1, 1, {}, true, PayloadResidency::DeviceResident), t);
+        const size_t tight_budget = probe.used() + 128; // fits metadata, not demoted logits (256 B)
+        probe.clear();
+
+        SessionCache cache(tight_budget, 8, 64, 1, false, t.vram_capacity());
+        cache.save("ws", "a", key,
+                   make_state(key, make_ids(64, 0), {64}, 1, 1, {}, true, PayloadResidency::DeviceResident), t);
+        t.populate(64, 0x66u);
+        cache.save("ws", "b", key, make_state(key, make_ids(64, 200), {64}, 2, 2), t);
+        assert(cache.evictions() >= 1);
+        assert(cache.used() <= tight_budget);
+        cache.clear();
+        assert(cache.used() == 0 && cache.vram_used() == 0);
+    }
+
+    // 4. L2-only shared-block edge budget never dereferences entries.end() or exceeds budget.
+    {
+        FakeKvTierAdapter t;
+        t.populate(128, 0x77u);
+        SessionCache probe(1 << 20, 4, 64, 1);
+        probe.save("ws", "s1", key, make_state(key, make_ids(64, 0), {64}, 1, 1), t);
+        const size_t one_cp = probe.used();
+        SessionCache cache(one_cp + 64, 4, 64, 1);
+        cache.save("ws", "s1", key, make_state(key, make_ids(64, 0), {64}, 1, 1), t);
+        cache.save("ws", "s2", key, make_state(key, make_ids(128, 0), {64, 64}, 2, 2), t);
+        assert(cache.used() <= one_cp + 64);
+        cache.clear();
+        assert(cache.used() == 0);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -916,5 +1005,6 @@ int main() {
     test_logits_host_fallback();
     test_pinned_l2_promotion_and_deferred_sync();
     test_vram_pool_demote_promote_and_clear();
+    test_regressions_slab_overlap_demote_and_l2_edge();
     return 0;
 }

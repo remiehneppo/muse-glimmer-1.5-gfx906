@@ -34,6 +34,7 @@ class PrefixState {
     Plan plan;
     std::optional<PrefixKey> key;
     std::vector<int> history, chunks;
+    size_t ring_watermark_ = 0;
     bool logits = false;
 
   public:
@@ -45,6 +46,7 @@ class PrefixState {
             throw std::invalid_argument("incompatible snapshot");
         history = saved.history;
         chunks = saved.chunks;
+        ring_watermark_ = history.size();
         key = saved.key;
         logits = saved.logits;
     }
@@ -55,11 +57,29 @@ class PrefixState {
         key.reset();
         history.clear();
         chunks.clear();
+        ring_watermark_ = 0;
         logits = false;
     }
     void rollback(size_t new_len) {
         if (new_len > history.size())
             throw std::invalid_argument("prefix rollback exceeds history size");
+        if (plan.capacity > plan.ring && ring_watermark_ > new_len &&
+            ring_watermark_ - new_len > size_t(plan.ring - window)) {
+            throw std::invalid_argument("prefix rollback exceeds SWA ring retention");
+        }
+        rollback_unchecked(new_len);
+    }
+
+    // Use only immediately after restoring SWA ring backup slots up to `new_len`.
+    void rollback_restored_ring(size_t new_len) {
+        if (new_len > history.size())
+            throw std::invalid_argument("prefix rollback exceeds history size");
+        rollback_unchecked(new_len);
+        ring_watermark_ = new_len;
+    }
+
+  private:
+    void rollback_unchecked(size_t new_len) {
         size_t remaining = history.size() - new_len;
         while (remaining) {
             int remove = std::min<int>(remaining, chunks.back());
@@ -72,6 +92,7 @@ class PrefixState {
         logits = false;
     }
 
+  public:
     // Only for live, continuous target KV. The ring has window + chunk
     // slots (or the entire capacity), so the preceding SWA window survives
     // the last chunk. Never chain rewinds without forwarding the new suffix.
@@ -81,6 +102,10 @@ class PrefixState {
             return false;
         int full = (position() - 1) / plan.chunk;
         int keep = full * plan.chunk;
+        if (plan.capacity > plan.ring && ring_watermark_ > size_t(keep) &&
+            ring_watermark_ - size_t(keep) > size_t(plan.ring - window)) {
+            return false;
+        }
         if (prompt.size() <= size_t(keep) ||
             !std::all_of(chunks.begin(), chunks.begin() + full,
                          [&](int n) { return n == plan.chunk; }) ||
@@ -115,6 +140,7 @@ class PrefixState {
             logits = write(position(), ids);
             history.insert(history.end(), ids.begin(), ids.end());
             chunks.push_back(int(ids.size()));
+            ring_watermark_ = std::max(ring_watermark_, history.size());
         } catch (...) {
             reset();
             throw;
