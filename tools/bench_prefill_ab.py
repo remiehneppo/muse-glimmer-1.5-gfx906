@@ -51,6 +51,8 @@ def main():
                 "512",
                 "--adaptive-split-k",
                 "--serve",
+                "--temp",
+                "0",
                 "--warmup",
             ]
             proc = stack.enter_context(

@@ -18,6 +18,8 @@ def native(binary, model, runs, adaptive):
         "--chunk",
         "512",
         "--serve",
+        "--temp",
+        "0",
         "--warmup",
     ]
     if adaptive:

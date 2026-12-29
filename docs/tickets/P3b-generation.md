@@ -34,6 +34,7 @@ Bằng chứng: 26/12/2026 · MI50 32 GiB · [muse-lm-head](../results/p3b-lm-he
 
 Phụ thuộc: P3b-01
 
+- [x] Đồng bộ mặc định sampling của CLI và gateway với `generation_config.json` của Meta (temperature 1.0, top-k 64, top-p 0.95). Kiểm tra ghi đè greedy ở cả hai API trong `test_meta_sampling_defaults_and_greedy_override`.
 - [x] Giữ RNG trên GPU. Áp temperature, top-k và top-p theo cấu hình hỗ trợ. Dùng đủ logits khi cần.
 - [x] So tập ứng viên, xác suất chuẩn hóa và lựa chọn với cùng số ngẫu nhiên. Kiểm k=1, cấu hình sai và reset seed.
 - [x] Kiểm tái lập cùng seed, so phân phối trên nhiều mẫu với ngưỡng thống kê định trước và báo rõ mode chưa hỗ trợ.

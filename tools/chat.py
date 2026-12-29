@@ -11,8 +11,10 @@ from tokenizers import Tokenizer
 
 if __package__:
     from .model_dir import model_dir
+    from .sampling import add_sampling_args
 else:
     from model_dir import model_dir
+    from sampling import add_sampling_args
 
 
 def run_interactive(args, tok: Tokenizer, env: dict):
@@ -147,9 +149,7 @@ def main():
         "--kv-mode", choices=("fp16", "q4"), default="q4"
     )
     parser.add_argument("--max-tokens", type=int, default=64)
-    parser.add_argument("--temp", type=float, default=0.0)
-    parser.add_argument("--top-k", type=int, default=0)
-    parser.add_argument("--top-p", type=float, default=1.0)
+    add_sampling_args(parser)
     parser.add_argument("--seed", type=int, default=906)
     parser.add_argument("--capacity", type=int, default=8192)
     parser.add_argument("--chunk", type=int, default=128)

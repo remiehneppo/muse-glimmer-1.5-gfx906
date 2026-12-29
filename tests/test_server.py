@@ -832,6 +832,25 @@ class ServerIntegrationTests(unittest.TestCase):
     def _read_logged_requests(self) -> list[dict[str, Any]]:
         return list(self.backend.recorded_requests)
 
+    def test_meta_sampling_defaults_and_greedy_override(self) -> None:
+        args = server.make_arg_parser().parse_args([])
+        self.assertEqual((args.temp, args.top_k, args.top_p), (1.0, 64, 0.95))
+        with TestClient(self.app) as client:
+            for path, body in [
+                ("chat/completions", {"messages": [{"role": "user", "content": "hello"}]}),
+                ("responses", {"input": "hello"}),
+            ]:
+                for overrides, expected in [
+                    ({}, (1.0, 64, 0.95)),
+                    ({"temperature": 0, "top_k": 0, "top_p": 1}, (0, 0, 1)),
+                ]:
+                    resp = client.post(
+                        f"/v1/{path}", headers=self.headers_a, json={**body, **overrides}
+                    )
+                    self.assertEqual(resp.status_code, 200, resp.text)
+                    req = self._read_logged_requests()[-1]
+                    self.assertEqual((req["temp"], req["top_k"], req["top_p"]), expected)
+
     def test_vision_gateway(self) -> None:
         import base64
         import io

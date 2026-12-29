@@ -33,6 +33,8 @@ def main():
         "--kv-mode",
         args.kv_mode,
         "--serve",
+        "--temp",
+        "0",
         "--warmup",
     ]
     if not args.baseline:

@@ -98,6 +98,10 @@ python -m tools.reference .local/target .local/fixtures/vi --kernel build-ref/li
 
 ## Chạy suy luận 52 lớp trên MI50 (`muse-run` và `chat.py`)
 
+Theo [khuyến nghị của Meta](https://dev.meta.ai/docs/muse-glimmer/settings), `muse-run` khi sinh văn bản thông thường, `muse-run --serve`, `tools.chat` và `tools.server` mặc định dùng `--temp 1.0 --top-k 64 --top-p 0.95`. Hai API nhận `temperature`, `top_k` và `top_p` theo từng request. Giao thức JSONL của `muse-run --serve` dùng khóa `temp` thay cho `temperature`.
+
+Để dùng DFlash-2 khi đã nạp assistant, đặt `temperature=0` trong request hoặc khởi động server với `--temp 0`. Với sampling mặc định, server sinh bằng target. Khi chạy trực tiếp một lượt với `--assistant` hoặc `--prompt-lookup`, đo bằng `--bench` hoặc chạy đối chứng greedy, CLI vẫn mặc định dùng `--temp 0`.
+
 Cả `muse-run` và [chat.py](../tools/chat.py) mặc định chạy **`--mode grouped --kv-mode q4`** (`--kv-mode fp16` vẫn khả dụng nếu cần):
 
 ~~~sh

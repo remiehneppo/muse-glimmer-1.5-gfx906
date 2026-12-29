@@ -524,7 +524,7 @@ def _run_needle_eval(args: argparse.Namespace) -> dict[str, Any]:
                 length, depth, needle_ids, query_ids, filler_ids=filler_ids
             )
             payloads.append(
-                json.dumps({"reset": True, "ids": prompt, "max_tokens": args.needle_max_tokens})
+                json.dumps({"reset": True, "ids": prompt, "temp": 0, "max_tokens": args.needle_max_tokens})
             )
             meta_cases.append({"length": length, "depth": depth, "needle_pos": pos})
 

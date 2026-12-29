@@ -91,6 +91,7 @@ from .dashboard import (  # noqa: F401
     read_dashboard_html,
 )
 from .model_dir import model_dir
+from .sampling import add_sampling_args
 from .serve_backend import (  # noqa: F401
     COUNTER_METRICS,
     DEFAULT_KV_CACHE_MAX_SESSIONS,
@@ -1636,9 +1637,7 @@ def make_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--capacity", type=int, default=8192)
     parser.add_argument("--chunk", type=int, default=512)
     parser.add_argument("--max-tokens", type=int, default=512)
-    parser.add_argument("--temp", type=float, default=0.0)
-    parser.add_argument("--top-k", type=int, default=0)
-    parser.add_argument("--top-p", type=float, default=1.0)
+    add_sampling_args(parser)
     parser.add_argument("--seed", type=int, default=906)
     parser.add_argument(
         "--kv-cache-ram-mib",

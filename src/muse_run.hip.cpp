@@ -171,9 +171,9 @@ int main(int argc, char **argv) {
         int chunk = 128;
         int probe_pos = -1;
         bool probe_prefill = false, probe_generation = false;
-        float temp = 0.0f;
-        int top_k = 0;
-        float top_p = 1.0f;
+        std::optional<float> requested_temp;
+        int top_k = 64;
+        float top_p = 0.95f;
         float adapter_strength = 1.0f;
         uint64_t seed = 906;
         bool verify_chunking = false;
@@ -287,7 +287,7 @@ int main(int argc, char **argv) {
             else if (arg == "--probe-pos")
                 probe_pos = std::stoi(need("--probe-pos"));
             else if (arg == "--temp")
-                temp = std::stof(need("--temp"));
+                requested_temp = std::stof(need("--temp"));
             else if (arg == "--top-k")
                 top_k = std::stoi(need("--top-k"));
             else if (arg == "--top-p")
@@ -436,6 +436,11 @@ int main(int argc, char **argv) {
             throw std::invalid_argument("only --mode grouped is supported (ADR-0001)");
         KvMode kv_mode = parse_kv_mode(kv_mode_str);
         std::vector<int> ids = ids_str.empty() ? std::vector<int>{200000} : parse_ids(ids_str);
+        // Keep reference runs and explicit one-shot speculative decoding greedy.
+        // In serve mode the coordinator selects the drafter per request.
+        const bool greedy_default = bench || bench_lora || !eval_lora_dir.empty() ||
+                                    probe_generation || (!serve && (!assistant_path.empty() || prompt_lookup));
+        const float temp = requested_temp.value_or(greedy_default ? 0.0f : 1.0f);
         if (probe_generation && (serve || probe_prefill || verify_cache_tokens || temp != 0 ||
                                  max_tokens < 2 || probe_pos < DFlashDrafter::kWindow ||
                                  probe_pos > capacity - max_tokens || ids.size() < DFlashDrafter::kWindow ||

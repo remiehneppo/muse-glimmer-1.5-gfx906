@@ -19,6 +19,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from .atem import BackendError, ValidationError, validate_safe_id
 from .model_dir import model_dir
+from .sampling import TEMPERATURE, TOP_K, TOP_P
 
 logger = logging.getLogger("muse.server")
 
@@ -37,9 +38,9 @@ class EngineConfig:
     capacity: int = 8192
     chunk: int = 512
     max_tokens: int = 512
-    temp: float = 0.0
-    top_k: int = 0
-    top_p: float = 1.0
+    temp: float = TEMPERATURE
+    top_k: int = TOP_K
+    top_p: float = TOP_P
     seed: int = 906
     kv_cache_ram_mib: int = DEFAULT_KV_CACHE_RAM_MIB
     kv_cache_vram_mib: int = DEFAULT_KV_CACHE_VRAM_MIB
