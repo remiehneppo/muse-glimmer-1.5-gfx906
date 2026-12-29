@@ -101,6 +101,18 @@ class Mi50TelemetryTests(unittest.TestCase):
         self.assertFalse(bad_summary["ecc_ok"])
         self.assertEqual(bad_summary["ecc_delta"]["umc_err_count"]["ce"], 1)
 
+        # Missing/empty ECC snapshots must fail closed.
+        self.assertFalse(tel.compute_ecc_delta({}, {})[1])
+        self.assertFalse(tel.compute_ecc_delta(before, {})[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev = self._build_mock_sysfs(root)
+            for p in (dev / "ras").glob("*"):
+                p.unlink()
+            snap_empty = tel.inspect_device(sysfs_root=root)
+            self.assertFalse(snap_empty["ecc_available"])
+            self.assertFalse(snap_empty["ecc_clean"])
+
     def test_cli_inspect_and_ecc_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

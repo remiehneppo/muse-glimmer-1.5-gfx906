@@ -15,29 +15,48 @@ class VerifyOptimizationGatesTests(unittest.TestCase):
         self.assertEqual(vog.occupancy_waves_per_cu(129), 4)
 
     def test_audit_isa_dir_pass_and_violations(self):
-        good_meta = """
-        .name: kernel_a
-        .wavefront_size: 64
-        .private_segment_fixed_size: 0
-        .group_segment_fixed_size: 8192
-        .vgpr_count: 64
-        .sgpr_count: 24
-        .name: kernel_b
-        .wavefront_size: 64
-        .private_segment_fixed_size: 0
-        .group_segment_fixed_size: 16384
-        .vgpr_count: 84
-        .sgpr_count: 32
-        """
-        bad_meta = """
-        .name: kernel_spill
-        .wavefront_size: 32
-        .private_segment_fixed_size: 16
-        .vgpr_count: 130
-        """
+        # Alphabetical YAML order matching real `llvm-readelf -hn` output.
+        good_meta = """amdhsa.kernels:
+  - .args:
+      - .offset: 0
+    .group_segment_fixed_size: 8192
+    .name: kernel_a
+    .private_segment_fixed_size: 0
+    .sgpr_count: 24
+    .uses_dynamic_stack: false
+    .vgpr_count: 64
+    .vgpr_spill_count: 0
+    .wavefront_size: 64
+  - .args:
+      - .offset: 0
+    .group_segment_fixed_size: 16384
+    .name: kernel_b
+    .private_segment_fixed_size: 0
+    .sgpr_count: 32
+    .uses_dynamic_stack: false
+    .vgpr_count: 84
+    .vgpr_spill_count: 0
+    .wavefront_size: 64
+"""
+        bad_meta = """amdhsa.kernels:
+  - .args:
+      - .offset: 0
+    .group_segment_fixed_size: 0
+    .name: kernel_spill
+    .private_segment_fixed_size: 16
+    .uses_dynamic_stack: true
+    .vgpr_count: 130
+    .vgpr_spill_count: 4
+    .wavefront_size: 32
+"""
         with tempfile.TemporaryDirectory() as tmp:
             isa_dir = Path(tmp)
             (isa_dir / "gemm.metadata").write_text(good_meta)
+            parsed = vog.parse_isa_metadata(good_meta, unit="gemm")
+            self.assertEqual(parsed[0]["name"], "kernel_a")
+            self.assertEqual(parsed[0]["group_segment_fixed_size"], 8192)
+            self.assertEqual(parsed[1]["name"], "kernel_b")
+            self.assertEqual(parsed[1]["group_segment_fixed_size"], 16384)
             report = vog.audit_isa_dir(isa_dir)
             self.assertTrue(report["ok"])
             self.assertEqual(report["kernels"], 2)
@@ -47,7 +66,7 @@ class VerifyOptimizationGatesTests(unittest.TestCase):
             (isa_dir / "bad.metadata").write_text(bad_meta)
             bad_report = vog.audit_isa_dir(isa_dir)
             self.assertFalse(bad_report["ok"])
-            self.assertEqual(len(bad_report["violations"]), 2)
+            self.assertEqual(len(bad_report["violations"]), 4)
 
     def test_check_sdc_determinism(self):
         ok, hashes = vog.check_sdc_determinism(["1,2,3", "1,2,3", "1,2,3"])
@@ -57,6 +76,9 @@ class VerifyOptimizationGatesTests(unittest.TestCase):
         bad, hashes_bad = vog.check_sdc_determinism(["1,2,3", "1,2,4"])
         self.assertFalse(bad)
         self.assertEqual(len(set(hashes_bad)), 2)
+
+        self.assertFalse(vog.check_sdc_determinism(["1,2,3"])[0])
+        self.assertFalse(vog.check_sdc_determinism(["", ""])[0])
 
 
 if __name__ == "__main__":

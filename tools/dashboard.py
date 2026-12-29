@@ -11,12 +11,23 @@ from typing import Any
 from .serve_backend import GenerationBackend
 
 DEFAULT_DASHBOARD_HTML_PATH = Path(__file__).with_name("dashboard.html")
+_DASHBOARD_HTML_CACHE: dict[Path, tuple[int, str]] = {}
+_DASHBOARD_CACHE_LOCK = threading.Lock()
 
 
 def read_dashboard_html(path: Path = DEFAULT_DASHBOARD_HTML_PATH) -> str | None:
-    if not path.is_file():
+    try:
+        st = path.stat()
+    except OSError:
         return None
-    return path.read_text(encoding="utf-8")
+    mtime_ns = st.st_mtime_ns
+    with _DASHBOARD_CACHE_LOCK:
+        cached = _DASHBOARD_HTML_CACHE.get(path)
+        if cached is not None and cached[0] == mtime_ns:
+            return cached[1]
+        content = path.read_text(encoding="utf-8")
+        _DASHBOARD_HTML_CACHE[path] = (mtime_ns, content)
+        return content
 
 
 class DashboardTelemetry:
@@ -73,7 +84,8 @@ class DashboardTelemetry:
                         mi50_telemetry._read_text(dev / "pp_dpm_fclk")
                     )
                     ecc = mi50_telemetry.read_ras_snapshot(dev)
-                    ecc_clean = all(
+                    ecc_available = bool(ecc)
+                    ecc_clean = ecc_available and all(
                         val == 0 for counts in ecc.values() for val in counts.values()
                     )
                     self._gpu_cached = {
@@ -104,6 +116,7 @@ class DashboardTelemetry:
                             "fclk": fclk_tbl,
                         },
                         "ecc": ecc,
+                        "ecc_available": ecc_available,
                         "ecc_clean": ecc_clean,
                     }
             except Exception as exc:  # pragma: no cover - defensive sysfs guard

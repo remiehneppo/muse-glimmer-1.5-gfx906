@@ -120,6 +120,8 @@ def compute_ecc_delta(
 ) -> tuple[dict[str, dict[str, int]], bool]:
     """Compute per-counter ECC deltas and return (delta_map, all_zero)."""
     delta: dict[str, dict[str, int]] = {}
+    if not before or not after or set(before.keys()) != set(after.keys()):
+        return delta, False
     ok = True
     keys = sorted(set(before) | set(after))
     for key in keys:
@@ -207,6 +209,7 @@ def inspect_device(sysfs_root: Path = Path("/sys/class/drm"), card: str | None =
     fclk_tbl, fclk_act = parse_dpm_table(_read_text(dev / "pp_dpm_fclk"))
     snap = sample_device(dev)
     ecc = read_ras_snapshot(dev)
+    ecc_available = bool(ecc)
     ecc_total_nonzero = any(
         val != 0 for counts in ecc.values() for val in counts.values()
     )
@@ -226,7 +229,8 @@ def inspect_device(sysfs_root: Path = Path("/sys/class/drm"), card: str | None =
         "dpm_tables": {"sclk": sclk_tbl, "mclk": mclk_tbl, "fclk": fclk_tbl},
         "pp_od_clk_voltage_present": (dev / "pp_od_clk_voltage").exists(),
         "ecc": ecc,
-        "ecc_clean": not ecc_total_nonzero,
+        "ecc_available": ecc_available,
+        "ecc_clean": ecc_available and not ecc_total_nonzero,
     }
 
 

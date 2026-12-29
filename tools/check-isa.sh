@@ -17,7 +17,7 @@ for unit in probe unpack norm swiglu gemm w4a16 lm_head attention kv_q4 muse_run
         flags=(-ffp-contract=off "-DMUSE_REVISION=\"$revision\"")
     fi
     "$R/lib/llvm/bin/clang++" --rocm-path="$R" --offload-arch=gfx906 -O3 -std=gnu++20 \
-        "${flags[@]}" -Isrc -x hip --cuda-device-only --no-gpu-bundle-output "src/$unit.hip.cpp" -o "$stem.hsaco"
+        "${flags[@]}" -Isrc -x hip --offload-device-only --no-gpu-bundle-output "src/$unit.hip.cpp" -o "$stem.hsaco"
     "$R/lib/llvm/bin/llvm-readelf" -hn "$stem.hsaco" > "$stem.metadata"
     "$R/lib/llvm/bin/llvm-objdump" -d "$stem.hsaco" > "$stem.isa"
     grep -q 'gfx906' "$stem.metadata"
@@ -26,6 +26,12 @@ for unit in probe unpack norm swiglu gemm w4a16 lm_head attention kv_q4 muse_run
          /\.private_segment_fixed_size:/ {
              ++sizes
              if ($2 != 0) {print FILENAME, kernel, "private segment bytes:", $2; exit 1}
+         }
+         /\.uses_dynamic_stack:/ {
+             if ($2 != "false") {print FILENAME, kernel, "uses_dynamic_stack:", $2; exit 1}
+         }
+         /\.vgpr_spill_count:/ {
+             if ($2 != 0) {print FILENAME, kernel, "vgpr_spill_count:", $2; exit 1}
          }
          END {if (!waves || sizes != waves) exit 1;
               print FILENAME, waves, "Wave64 kernels, zero spill"}' "$stem.metadata"
@@ -55,6 +61,10 @@ for pat in 'interleaved_gemvILj16E' 'small_m_gemm' 'gemm_prefillILj8E' 'gemm_pre
 done
 grep -q 'w4a16_gemm' "$out/w4a16.metadata"
 grep -q 'tiled_lm_head_greedy_stage1' "$out/muse_run.metadata"
+grep -q 'gemm_splitg_smallm' "$out/muse_run.metadata"
+grep -q 'VerifyArgmaxStore' "$out/muse_run.metadata"
+grep -q 'batched_post_norm_res_pre_norm_a8' "$out/muse_run.metadata"
+grep -q 'full_vocab_pick_stage2' "$out/muse_run.metadata"
 
 # The runtime shares K/V across two heads without rounding Q. Check the
 # compensated dot2 candidates in the benchmark itself, not just the probe.

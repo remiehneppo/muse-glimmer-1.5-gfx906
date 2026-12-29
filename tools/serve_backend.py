@@ -625,11 +625,15 @@ class MuseServeBackend:
         self._proc: subprocess.Popen[str] | None = None
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=100)
         self._stderr_thread: threading.Thread | None = None
+        self._reader_thread: threading.Thread | None = None
         self._lock = asyncio.Lock()
         self._proc_lock = threading.Lock()
         self._active_request_id: str | None = None
         self._active_workspace_id: str | None = None
         self._cancel_sent_for: str | None = None
+        self._stop_reason_for: dict[str, str] = {}
+        self._queued_waiters: dict[str, tuple[str, threading.Event]] = {}
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._queued_requests = 0
         self.tokenizer_ms = 0.0
         self.queue_ms = 0.0
@@ -715,8 +719,12 @@ class MuseServeBackend:
         self._close_pipes(proc)
 
     def _close_pipes(self, proc: subprocess.Popen[str]) -> None:
+        if self._reader_thread is not None:
+            self._reader_thread.join(timeout=1)
+            self._reader_thread = None
         if self._stderr_thread is not None:
             self._stderr_thread.join(timeout=1)
+            self._stderr_thread = None
         for pipe in (proc.stdin, proc.stdout, proc.stderr):
             if pipe is not None:
                 with contextlib.suppress(OSError):
@@ -732,8 +740,23 @@ class MuseServeBackend:
         except (ProcessLookupError, OSError):
             return False
 
+    def stop_request(self, request_id: str, workspace_id: str | None = None) -> bool:
+        """Send SIGUSR1 because a configured stop sequence matched (counts as completed)."""
+        self._stop_reason_for[request_id] = "stop_sequence"
+        ok = self.cancel_request(request_id, workspace_id=workspace_id)
+        if not ok:
+            self._stop_reason_for.pop(request_id, None)
+        return ok
+
     def cancel_request(self, request_id: str, workspace_id: str | None = None) -> bool:
-        """Send SIGUSR1 to cancel the currently active request."""
+        """Cancel a queued waiter or send SIGUSR1 to the currently active request."""
+        waiter = self._queued_waiters.get(request_id)
+        if waiter is not None:
+            w_ws, ev = waiter
+            if workspace_id is not None and w_ws != workspace_id:
+                return False
+            ev.set()
+            return True
         if self._active_request_id != request_id:
             return False
         if workspace_id is not None and self._active_workspace_id != workspace_id:
@@ -850,14 +873,18 @@ class MuseServeBackend:
         queued_at = time.perf_counter()
         self.metrics.requests_total += 1
         self._queued_requests += 1
+        self._queued_waiters[request_id] = (workspace_id, client_cancelled)
 
         async def _runner() -> None:
             acquired = False
             recorded = False
+            proc_started = False
+            protocol_synced = True
             queue_ms = 0.0
             try:
                 await self._lock.acquire()
                 acquired = True
+                self._queued_waiters.pop(request_id, None)
                 self._active_runner = asyncio.current_task()
                 queue_ms = (time.perf_counter() - queued_at) * 1000
                 self._queued_requests -= 1
@@ -882,6 +909,8 @@ class MuseServeBackend:
                     proc = self._proc
                 if proc is None or proc.stdin is None or proc.stdout is None:
                     raise BackendError("muse-run --serve failed to start")
+                proc_started = True
+                protocol_synced = False
 
                 self._active_request_id = request_id
                 self._active_workspace_id = workspace_id
@@ -903,15 +932,16 @@ class MuseServeBackend:
                     def write_request() -> tuple[float, float]:
                         # Encode long token arrays on the same worker that owns the pipe write.
                         start = time.perf_counter()
-                        line = json.dumps(payload, separators=(",", ":")) + "\n"
+                        line = json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n"
                         encoded = time.perf_counter()
                         proc.stdin.write(line)
                         proc.stdin.flush()
                         return (encoded - start) * 1000, (time.perf_counter() - encoded) * 1000
 
                     encode_ms, write_ms = await asyncio.to_thread(write_request)
-                except OSError as exc:
-                    self._force_kill_unlocked()
+                except (OSError, ValueError) as exc:
+                    await asyncio.to_thread(self._force_kill_unlocked)
+                    protocol_synced = True
                     raise BackendError(
                         f"failed writing to muse-run --serve: {exc}"
                     ) from exc
@@ -950,6 +980,7 @@ class MuseServeBackend:
                 reader = threading.Thread(
                     target=_reader, daemon=True, name=f"muse-read-{request_id[:12]}"
                 )
+                self._reader_thread = reader
                 reader.start()
 
                 cancel_deadline: float | None = None
@@ -981,8 +1012,22 @@ class MuseServeBackend:
                         except TimeoutError:
                             if timeout is None:
                                 continue
-                            self._force_kill_unlocked()
+                            await asyncio.to_thread(self._force_kill_unlocked)
+                            protocol_synced = True
                             self.metrics.requests_cancelled += 1
+                            self._record_request_entry(
+                                request_id=request_id,
+                                endpoint=endpoint,
+                                session_id=session_id,
+                                workspace_id=workspace_id,
+                                model=model_name,
+                                status="cancelled",
+                                prompt_tokens=len(ids),
+                                queue_ms=queue_ms,
+                                tokenizer_ms=tokenizer_ms,
+                                error_message="timed out cancelling muse-run --serve",
+                            )
+                            recorded = True
                             out_q.put_nowait(
                                 (
                                     "error",
@@ -993,30 +1038,39 @@ class MuseServeBackend:
 
                     if kind == "eof":
                         err_tail = "\n".join(self._stderr_tail)
-                        self._force_kill_unlocked()
+                        await asyncio.to_thread(self._force_kill_unlocked)
+                        protocol_synced = True
                         msg = "muse-run --serve exited unexpectedly"
                         if err_tail:
                             logger.error("%s: %s", msg, err_tail)
                         raise BackendError(msg)
                     if kind == "error":
-                        self._force_kill_unlocked()
+                        await asyncio.to_thread(self._force_kill_unlocked)
+                        protocol_synced = True
                         raise BackendError(str(val))
 
                     obj = val
                     obj_req_id = obj.get("request_id")
                     if "error" in obj:
+                        if obj_req_id is None or obj_req_id == request_id:
+                            protocol_synced = True
                         if (
                             client_cancelled.is_set()
                             or self._cancel_sent_for == request_id
                         ):
-                            self.metrics.requests_cancelled += 1
+                            stop_reason = self._stop_reason_for.pop(request_id, None)
+                            is_stop_seq = stop_reason == "stop_sequence"
+                            if is_stop_seq:
+                                self.metrics.requests_succeeded += 1
+                            else:
+                                self.metrics.requests_cancelled += 1
                             self._record_request_entry(
                                 request_id=request_id,
                                 endpoint=endpoint,
                                 session_id=session_id,
                                 workspace_id=workspace_id,
                                 model=model_name,
-                                status="cancelled",
+                                status="completed" if is_stop_seq else "cancelled",
                                 prompt_tokens=len(ids),
                                 queue_ms=queue_ms,
                                 tokenizer_ms=tokenizer_ms,
@@ -1030,7 +1084,7 @@ class MuseServeBackend:
                                         request_id=request_id,
                                         out_ids=[],
                                         stats=obj,
-                                        cancelled=True,
+                                        cancelled=not is_stop_seq,
                                     ),
                                 )
                             )
@@ -1042,6 +1096,7 @@ class MuseServeBackend:
                             raise BackendError(
                                 f"mismatched final request_id: expected {request_id}, got {obj_req_id}"
                             )
+                        protocol_synced = True
                         # Publish both timings with the same completed request.
                         self.tokenizer_ms = tokenizer_ms
                         self.queue_ms = queue_ms
@@ -1049,9 +1104,14 @@ class MuseServeBackend:
                         obj["pipe_write_ms"] = write_ms
                         self.suffix_ms = obj.get("suffix_ms", 0.0)
                         self._record_final_stats(obj, prompt_fallback=len(ids))
+                        stop_reason = self._stop_reason_for.pop(request_id, None)
+                        is_stop_seq = stop_reason == "stop_sequence"
                         was_cancelled = (
-                            client_cancelled.is_set()
-                            or self._cancel_sent_for == request_id
+                            not is_stop_seq
+                            and (
+                                client_cancelled.is_set()
+                                or self._cancel_sent_for == request_id
+                            )
                         )
                         if was_cancelled:
                             self.metrics.requests_cancelled += 1
@@ -1131,9 +1191,13 @@ class MuseServeBackend:
                     recorded = True
                 out_q.put_nowait(("error", BackendError(str(exc))))
             finally:
+                self._queued_waiters.pop(request_id, None)
+                self._stop_reason_for.pop(request_id, None)
                 if not acquired:
                     self._queued_requests = max(0, self._queued_requests - 1)
                 else:
+                    if proc_started and not protocol_synced:
+                        await asyncio.to_thread(self._force_kill_unlocked)
                     self._active_request_id = None
                     self._active_workspace_id = None
                     self._active_request_meta = None
@@ -1143,14 +1207,26 @@ class MuseServeBackend:
                 out_q.put_nowait(None)
 
         runner_task = asyncio.create_task(_runner())
+        self._bg_tasks.add(runner_task)
+        runner_task.add_done_callback(self._bg_tasks.discard)
+        last_disc_check = time.monotonic()
         try:
             while True:
+                now = time.monotonic()
+                if is_disconnected and (now - last_disc_check) >= 0.2:
+                    last_disc_check = now
+                    if await is_disconnected():
+                        client_cancelled.set()
+                        if self._active_runner is runner_task:
+                            self.cancel_request(request_id, workspace_id)
+                        return
                 try:
                     item = out_q.get_nowait()
                 except asyncio.QueueEmpty:
                     try:
                         item = await asyncio.wait_for(out_q.get(), timeout=0.2)
                     except TimeoutError:
+                        last_disc_check = time.monotonic()
                         if is_disconnected and await is_disconnected():
                             client_cancelled.set()
                             if self._active_runner is runner_task:

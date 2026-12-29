@@ -3,6 +3,7 @@
 import argparse
 import json
 import mmap
+import os
 import struct
 from pathlib import Path
 
@@ -60,21 +61,29 @@ class AssistantSafetensors:
     def __init__(self, path: Path):
         self.path = path
         self._file = path.open("rb")
-        self._mm = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
-        hdr_len = struct.unpack_from("<Q", self._mm, 0)[0]
-        self.data_start = 8 + hdr_len
-        raw = json.loads(bytes(self._mm[8 : 8 + hdr_len]).decode("utf-8"))
-        self.entries = {k: v for k, v in raw.items() if k != "__metadata__"}
-        w4_count = sum(1 for k in self.entries if k.endswith(".weight_packed"))
-        bf16_count = sum(1 for v in self.entries.values() if v["dtype"] == "BF16")
-        if w4_count != 36 or bf16_count != 45 or len(self.entries) != 153:
-            raise ValueError(
-                f"unexpected assistant tensor counts: w4={w4_count}, bf16={bf16_count}, total={len(self.entries)}"
-            )
+        self._mm: mmap.mmap | None = None
+        try:
+            self._mm = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
+            hdr_len = struct.unpack_from("<Q", self._mm, 0)[0]
+            self.data_start = 8 + hdr_len
+            raw = json.loads(bytes(self._mm[8 : 8 + hdr_len]).decode("utf-8"))
+            self.entries = {k: v for k, v in raw.items() if k != "__metadata__"}
+            w4_count = sum(1 for k in self.entries if k.endswith(".weight_packed"))
+            bf16_count = sum(1 for v in self.entries.values() if v["dtype"] == "BF16")
+            if w4_count != 36 or bf16_count != 45 or len(self.entries) != 153:
+                raise ValueError(
+                    f"unexpected assistant tensor counts: w4={w4_count}, bf16={bf16_count}, total={len(self.entries)}"
+                )
+        except Exception:
+            self.close()
+            raise
 
     def close(self):
-        self._mm.close()
-        self._file.close()
+        if self._mm is not None:
+            self._mm.close()
+            self._mm = None
+        if not self._file.closed:
+            self._file.close()
 
     def __enter__(self):
         return self
@@ -160,19 +169,21 @@ def verify_container_bytes(st: AssistantSafetensors, out_path: Path, specs: dict
             stream.seek(offsets[section])
             for parts in batches(st, section, branches):
                 ref = parts[0]
-                data = np.frombuffer(
-                    stream.read(ref.nbytes * len(parts)), ref.dtype
-                ).reshape(-1, *ref.shape[1:])
+                expected_nbytes = ref.nbytes * len(parts)
+                raw = stream.read(expected_nbytes)
+                if len(raw) != expected_nbytes:
+                    raise ValueError(f"truncated read in {section}")
+                data = np.frombuffer(raw, ref.dtype).reshape(-1, *ref.shape[1:])
                 if section.endswith(".codes"):
                     data = deinterleave(data)
                 if len(parts) == 2:
                     if not (
-                        np.array_equal(data[0::2], parts[0])
-                        and np.array_equal(data[1::2], parts[1])
+                        np.array_equal(data[0::2].view("u1"), parts[0].view("u1"))
+                        and np.array_equal(data[1::2].view("u1"), parts[1].view("u1"))
                     ):
                         raise ValueError(f"paired mismatch in {section}")
                 else:
-                    if not np.array_equal(data, parts[0]):
+                    if not np.array_equal(data.view("u1"), parts[0].view("u1")):
                         raise ValueError(f"byte mismatch in {section}")
             checked_tensors += 1
     return checked_tensors
@@ -198,8 +209,17 @@ def main():
             if args.output.exists():
                 raise FileExistsError(f"output already exists: {args.output}")
             args.output.parent.mkdir(parents=True, exist_ok=True)
-            write(args.output, specs, lambda s: chunks(st, s, sources[s]), revision=REVISION)
-        checked = verify_container_bytes(st, args.output, specs, sources)
+            tmp_path = args.output.with_name(f".{args.output.name}.tmp.{os.getpid()}")
+            try:
+                write(tmp_path, specs, lambda s: chunks(st, s, sources[s]), revision=REVISION)
+                checked = verify_container_bytes(st, tmp_path, specs, sources)
+                os.replace(tmp_path, args.output)
+            except BaseException:
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+                raise
+        else:
+            checked = verify_container_bytes(st, args.output, specs, sources)
     print(f"verified {args.output} ({checked} sections, revision={REVISION}, 36 W4 + 45 BF16 exact)")
 
 

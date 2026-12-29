@@ -269,43 +269,64 @@ class StoredResponse:
 
 
 class ResponseStore:
-    """Bounded in-memory LRU store for OpenAI Responses API `previous_response_id`."""
+    """Bounded in-memory LRU store partitioned fairly per workspace."""
 
     def __init__(self, max_entries: int = DEFAULT_MAX_RESPONSES) -> None:
         if max_entries < 1:
             raise ValueError("max_entries must be >= 1")
         self.max_entries = max_entries
-        self._items: collections.OrderedDict[str, StoredResponse] = (
-            collections.OrderedDict()
-        )
+        self._by_ws: dict[str, collections.OrderedDict[str, StoredResponse]] = {}
+        self._ws_by_id: dict[str, str] = {}
         self._lock = threading.Lock()
 
     def put(self, record: StoredResponse) -> None:
         with self._lock:
-            self._items[record.response_id] = record
-            self._items.move_to_end(record.response_id)
-            while len(self._items) > self.max_entries:
-                self._items.popitem(last=False)
+            old_ws = self._ws_by_id.get(record.response_id)
+            if old_ws is not None and old_ws != record.workspace_id:
+                old_bucket = self._by_ws.get(old_ws)
+                if old_bucket is not None:
+                    old_bucket.pop(record.response_id, None)
+                    if not old_bucket:
+                        del self._by_ws[old_ws]
+            bucket = self._by_ws.setdefault(record.workspace_id, collections.OrderedDict())
+            bucket[record.response_id] = record
+            bucket.move_to_end(record.response_id)
+            self._ws_by_id[record.response_id] = record.workspace_id
+            while len(self._ws_by_id) > self.max_entries:
+                # Evict LRU entry from the largest workspace bucket so one tenant
+                # cannot starve other workspaces.
+                victim_ws = max(self._by_ws, key=lambda ws: len(self._by_ws[ws]))
+                victim_bucket = self._by_ws[victim_ws]
+                evicted_id, _ = victim_bucket.popitem(last=False)
+                self._ws_by_id.pop(evicted_id, None)
+                if not victim_bucket:
+                    del self._by_ws[victim_ws]
 
     def get(self, response_id: str, workspace_id: str) -> StoredResponse | None:
         with self._lock:
-            rec = self._items.get(response_id)
-            if rec is None or rec.workspace_id != workspace_id:
+            bucket = self._by_ws.get(workspace_id)
+            if bucket is None:
                 return None
-            self._items.move_to_end(response_id)
+            rec = bucket.get(response_id)
+            if rec is None:
+                return None
+            bucket.move_to_end(response_id)
             return rec
 
     def delete(self, response_id: str, workspace_id: str) -> bool:
         with self._lock:
-            rec = self._items.get(response_id)
-            if rec is None or rec.workspace_id != workspace_id:
+            bucket = self._by_ws.get(workspace_id)
+            if bucket is None or response_id not in bucket:
                 return False
-            del self._items[response_id]
+            del bucket[response_id]
+            self._ws_by_id.pop(response_id, None)
+            if not bucket:
+                del self._by_ws[workspace_id]
             return True
 
     def __len__(self) -> int:
         with self._lock:
-            return len(self._items)
+            return len(self._ws_by_id)
 
 
 # ---------------------------------------------------------------------------
@@ -331,9 +352,9 @@ class ChatCompletionRequest(BaseModel):
     user: str | None = None
     max_tokens: int | None = Field(default=None, ge=1)
     max_completion_tokens: int | None = Field(default=None, ge=1)
-    temperature: float | None = Field(default=None, ge=0.0)
+    temperature: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     top_k: int | None = Field(default=None, ge=0)
-    top_p: float | None = Field(default=None, gt=0.0, le=1.0)
+    top_p: float | None = Field(default=None, gt=0.0, le=1.0, allow_inf_nan=False)
     seed: int | None = Field(default=None, ge=0, le=2**64 - 1)
     session_id: str | None = None
     prompt_cache_key: str | None = None
@@ -343,7 +364,7 @@ class ResponsesRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     model: str | None = None
-    input: str | list[dict[str, Any]]
+    input: str | list[str | dict[str, Any]]
     instructions: str | None = None
     previous_response_id: str | None = None
     tools: list[dict[str, Any]] | None = None
@@ -359,9 +380,9 @@ class ResponsesRequest(BaseModel):
     user: str | None = None
     max_output_tokens: int | None = Field(default=None, ge=1)
     max_tokens: int | None = Field(default=None, ge=1)
-    temperature: float | None = Field(default=None, ge=0.0)
+    temperature: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     top_k: int | None = Field(default=None, ge=0)
-    top_p: float | None = Field(default=None, gt=0.0, le=1.0)
+    top_p: float | None = Field(default=None, gt=0.0, le=1.0, allow_inf_nan=False)
     seed: int | None = Field(default=None, ge=0, le=2**64 - 1)
     session_id: str | None = None
     prompt_cache_key: str | None = None
@@ -491,12 +512,45 @@ def create_app(
     app = FastAPI(title="MI-Kernel Muse Gateway", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=cors_origins if cors_origins is not None else ["*"],
+        allow_origins=cors_origins if cors_origins is not None else [],
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
         expose_headers=["X-Request-Id", "openai-processing-ms"],
     )
+    max_body_bytes = 16 * 1024 * 1024
+    max_queued_requests = 32
+    max_dashboard_streams = 8
+    dashboard_stream_count = 0
+
+    @app.middleware("http")
+    async def _guard_body_and_queue(request: Request, call_next):
+        cl = request.headers.get("content-length")
+        if cl is not None:
+            try:
+                if int(cl) > max_body_bytes:
+                    return _openai_error_response(
+                        413,
+                        f"request body exceeds {max_body_bytes} bytes",
+                        "invalid_request_error",
+                        code="request_too_large",
+                    )
+            except ValueError:
+                pass
+        if request.method == "POST" and request.url.path in (
+            "/v1/chat/completions",
+            "/v1/responses",
+        ):
+            queued = getattr(backend, "_queued_requests", 0)
+            if isinstance(queued, int) and queued >= max_queued_requests:
+                return _openai_error_response(
+                    429,
+                    "gateway queue is full; retry later",
+                    "rate_limit_error",
+                    code="queue_full",
+                )
+        return await call_next(request)
+
     app.state.backend = backend
     app.state.response_store = store
     app.state.auth = key_auth
@@ -589,7 +643,8 @@ def create_app(
         render_messages = list(messages)
         if tool_instruction is not None:
             render_messages.append({"role": "developer", "content": tool_instruction})
-        rendered = template.render(
+        rendered = await asyncio.to_thread(
+            template.render,
             render_messages,
             tools=effective_tools,
             response_format=response_format,
@@ -620,13 +675,44 @@ def create_app(
 
     def _render_dashboard_html() -> HTMLResponse:
         content = read_dashboard_html()
+        sec_headers = {
+            "Cache-Control": "no-cache",
+            "Content-Security-Policy": (
+                "default-src 'self'; script-src 'unsafe-inline'; "
+                "style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'"
+            ),
+            "X-Frame-Options": "DENY",
+            "X-Content-Type-Options": "nosniff",
+        }
         if content is None:
             return HTMLResponse(
                 content="<h1>Dashboard asset missing</h1>",
                 status_code=503,
-                headers={"Cache-Control": "no-cache"},
+                headers=sec_headers,
             )
-        return HTMLResponse(content=content, headers={"Cache-Control": "no-cache"})
+        return HTMLResponse(content=content, headers=sec_headers)
+
+    def _filter_dashboard_snapshot(
+        snap: dict[str, Any], workspace_id: str
+    ) -> dict[str, Any]:
+        if not getattr(key_auth, "_keys", None):
+            return snap
+        out = dict(snap)
+        active = out.get("active_request")
+        if isinstance(active, dict) and active.get("workspace_id") != workspace_id:
+            out["active_request"] = None
+        recent = out.get("recent_requests")
+        if isinstance(recent, list):
+            out["recent_requests"] = [
+                r for r in recent if r.get("workspace_id") == workspace_id
+            ]
+        health_copy = dict(out.get("health") or {})
+        health_copy.pop("pid", None)
+        out["health"] = health_copy
+        gpu_copy = dict(out.get("gpu") or {})
+        gpu_copy.pop("device_path", None)
+        out["gpu"] = gpu_copy
+        return out
 
     @app.get("/")
     async def dashboard_root() -> HTMLResponse:
@@ -637,24 +723,45 @@ def create_app(
         return _render_dashboard_html()
 
     @app.get("/dashboard/api/state")
-    async def dashboard_state() -> JSONResponse:
+    async def dashboard_state(request: Request) -> JSONResponse:
+        workspace_id = key_auth.authenticate(request.headers)
+        snap = await asyncio.to_thread(
+            dashboard_telemetry.snapshot, backend, len(store), model_name
+        )
         return JSONResponse(
-            content=dashboard_telemetry.snapshot(backend, len(store), model_name),
+            content=_filter_dashboard_snapshot(snap, workspace_id),
             headers={"Cache-Control": "no-cache"},
         )
 
     @app.get("/dashboard/api/stream")
-    async def dashboard_stream(request: Request) -> StreamingResponse:
+    async def dashboard_stream(request: Request) -> Response:
+        nonlocal dashboard_stream_count
+        workspace_id = key_auth.authenticate(request.headers)
+        if dashboard_stream_count >= max_dashboard_streams:
+            return _openai_error_response(
+                429,
+                "too many concurrent dashboard streams",
+                "rate_limit_error",
+                code="stream_limit_exceeded",
+            )
+        dashboard_stream_count += 1
+
         async def _gen():
-            while True:
-                if await request.is_disconnected():
-                    return
-                payload = await asyncio.to_thread(
-                    dashboard_telemetry.snapshot, backend, len(store), model_name
-                )
-                yield _sse_event("snapshot", payload)
-                delay = 0.5 if backend.has_active_request() else 1.0
-                await asyncio.sleep(delay)
+            nonlocal dashboard_stream_count
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        return
+                    payload = await asyncio.to_thread(
+                        dashboard_telemetry.snapshot, backend, len(store), model_name
+                    )
+                    yield _sse_event(
+                        "snapshot", _filter_dashboard_snapshot(payload, workspace_id)
+                    )
+                    delay = 0.5 if backend.has_active_request() else 1.0
+                    await asyncio.sleep(delay)
+            finally:
+                dashboard_stream_count = max(0, dashboard_stream_count - 1)
 
         return StreamingResponse(
             _gen(),
@@ -803,7 +910,19 @@ def create_app(
                         }
                     },
                 )
-            backend.cancel_request(active_req_id, workspace_id=workspace_id)
+            cancelled = backend.cancel_request(active_req_id, workspace_id=workspace_id)
+            if not cancelled:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": {
+                            "message": "response is no longer cancellable",
+                            "type": "invalid_request_error",
+                            "param": "response_id",
+                            "code": "response_not_cancellable",
+                        }
+                    },
+                )
             snap = snapshot_fn()
             snap["status"] = "cancelled"
             snap["incomplete_details"] = {"reason": "cancelled"}
@@ -960,7 +1079,11 @@ def create_app(
                         if filtered:
                             yield {"content": filtered}, None, None
                         if stop_filter.matched:
-                            backend.cancel_request(request_id, workspace_id)
+                            stop_fn = getattr(backend, "stop_request", None)
+                            if callable(stop_fn):
+                                stop_fn(request_id, workspace_id)
+                            else:
+                                backend.cancel_request(request_id, workspace_id)
                             break
                     else:
                         yield {"commentary": value}, None, None
@@ -1406,7 +1529,7 @@ def create_app(
                 ):
                     status = "incomplete"
                 obj = response(status)
-                if body.store and status == "completed":
+                if body.store and status in ("completed", "incomplete"):
                     store.put(
                         StoredResponse(
                             response_id,
@@ -1556,7 +1679,7 @@ def make_arg_parser() -> argparse.ArgumentParser:
         "--cors-origin",
         action="append",
         default=[],
-        help="Allowed CORS origin (repeatable; default: '*')",
+        help="Allowed CORS origin (repeatable; default: none)",
     )
     parser.add_argument("--cancel-timeout", type=float, default=10.0)
     parser.add_argument("--lazy-start", action="store_true")

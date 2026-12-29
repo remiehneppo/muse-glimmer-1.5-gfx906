@@ -1303,7 +1303,7 @@ class ServerIntegrationTests(unittest.TestCase):
                 self.assertEqual(r.status_code, 400)
                 self.assertEqual(r.json()["error"]["param"], param)
 
-            # CORS preflight
+            # Default CORS denies cross-origin preflight (no wildcard '*')
             preflight = client.options(
                 "/v1/chat/completions",
                 headers={
@@ -1312,8 +1312,43 @@ class ServerIntegrationTests(unittest.TestCase):
                     "Access-Control-Request-Headers": "Authorization,Content-Type",
                 },
             )
-            self.assertEqual(preflight.status_code, 200)
-            self.assertIn("access-control-allow-origin", preflight.headers)
+            self.assertNotIn("access-control-allow-origin", preflight.headers)
+
+            # Explicit cors_origins allows the configured origin
+            tpl_path = Path(".local/target/chat_template.jinja")
+            if not tpl_path.is_file():
+                tpl_path = self.root / "fake.jinja"
+                tpl_path.write_text("{{ messages|tojson }}<|start|>assistant")
+            cors_app = server.create_app(
+                backend=self.backend,
+                tokenizer=FakeTokenizer(),
+                chat_template=server.MetaAtemTemplate(tpl_path),
+                auth=self.auth,
+                model_name="muse-test",
+                cors_origins=["http://localhost:3000"],
+            )
+            with TestClient(cors_app) as cors_client:
+                ok_pf = cors_client.options(
+                    "/v1/chat/completions",
+                    headers={
+                        "Origin": "http://localhost:3000",
+                        "Access-Control-Request-Method": "POST",
+                        "Access-Control-Request-Headers": "Authorization,Content-Type",
+                    },
+                )
+                self.assertEqual(ok_pf.status_code, 200)
+                self.assertEqual(
+                    ok_pf.headers.get("access-control-allow-origin"),
+                    "http://localhost:3000",
+                )
+
+            # Non-finite temperature rejected with 400
+            inf_req = client.post(
+                "/v1/chat/completions",
+                headers=self.headers_a,
+                content='{"messages":[{"role":"user","content":"hi"}],"temperature":1e309}',
+            )
+            self.assertEqual(inf_req.status_code, 400)
 
     def test_anonymous_mode_accepts_dummy_bearer(self) -> None:
         anon_auth = server.ApiKeyAuth(allow_anonymous=True)
@@ -1741,7 +1776,10 @@ class ServerIntegrationTests(unittest.TestCase):
                 self.assertNotIn("https://cdn", page.text)
                 self.assertNotIn("http://cdn", page.text)
 
-            initial = client.get("/dashboard/api/state")
+            # Dashboard API requires authentication when API keys are configured
+            self.assertEqual(client.get("/dashboard/api/state").status_code, 401)
+
+            initial = client.get("/dashboard/api/state", headers=self.headers_a)
             self.assertEqual(initial.status_code, 200)
             init_data = initial.json()
             for key in (
@@ -1766,7 +1804,7 @@ class ServerIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(r.status_code, 200)
 
-            after = client.get("/dashboard/api/state").json()
+            after = client.get("/dashboard/api/state", headers=self.headers_a).json()
             self.assertEqual(len(after["recent_requests"]), 1)
             entry = after["recent_requests"][0]
             self.assertEqual(entry["request_id"], "req_dash_1")
@@ -1776,6 +1814,11 @@ class ServerIntegrationTests(unittest.TestCase):
             self.assertIn("decode_tok_s", entry)
             self.assertIn("cached_tokens", entry)
             self.assertNotIn(secret_text, json.dumps(after))
+
+            # Cross-workspace isolation on /dashboard/api/state
+            after_b = client.get("/dashboard/api/state", headers=self.headers_b).json()
+            self.assertEqual(after_b["recent_requests"], [])
+            self.assertNotIn("pid", after_b["health"])
 
             # Verify /dashboard/api/stream emits a valid snapshot SSE event via ASGI
             async def _read_first_sse() -> tuple[int, dict[str, str], str]:
@@ -1811,7 +1854,7 @@ class ServerIntegrationTests(unittest.TestCase):
                     "path": "/dashboard/api/stream",
                     "raw_path": b"/dashboard/api/stream",
                     "query_string": b"",
-                    "headers": [],
+                    "headers": [(b"authorization", b"Bearer key-alpha")],
                     "client": ("127.0.0.1", 12345),
                     "server": ("127.0.0.1", 8000),
                 }
@@ -2024,6 +2067,21 @@ class MuseServeSubprocessTests(unittest.TestCase):
                 "Hello from Muse!",
             )
             self.assertEqual(backend.metrics.subprocess_restarts_total, 1)
+
+    def test_atem_header_and_replacement_char_bounds(self) -> None:
+        parser = server.AtemStreamParser({})
+        out = parser.feed("to=10\nhello world") + parser.finish()
+        self.assertEqual(out, [("text", "to=10\nhello world")])
+
+        class AlwaysReplTok:
+            def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+                del ids, skip_special_tokens
+                return "\ufffd"
+
+        dec = server.TokenStreamDecoder(AlwaysReplTok())
+        emitted = [dec.push(1) for _ in range(10)]
+        self.assertEqual(emitted[7], "\ufffd")
+        self.assertEqual(dec.flush(), "\ufffd")
 
 
 if __name__ == "__main__":

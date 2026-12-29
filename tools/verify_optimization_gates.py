@@ -28,11 +28,19 @@ def occupancy_waves_per_cu(vgpr_count: int) -> int:
     return 4
 
 
+KERNEL_START_RE = re.compile(r"^  - \.[a-z_]+:")
+
+
 def parse_isa_metadata(text: str, unit: str = "") -> list[dict[str, Any]]:
     """Parse llvm-readelf AMDGPU metadata YAML into per-kernel resource dicts."""
     kernels: list[dict[str, Any]] = []
     cur: dict[str, Any] = {}
     for line in text.splitlines():
+        if KERNEL_START_RE.match(line):
+            if cur.get("name"):
+                kernels.append(cur)
+            cur = {"unit": unit}
+            continue
         match = FIELD_RE.match(line)
         if not match:
             continue
@@ -40,18 +48,22 @@ def parse_isa_metadata(text: str, unit: str = "") -> list[dict[str, Any]]:
         if key == "name":
             if cur.get("name"):
                 kernels.append(cur)
-            cur = {"unit": unit, "name": val}
+                cur = {"unit": unit}
+            cur["name"] = val
         elif key in (
             "wavefront_size",
             "private_segment_fixed_size",
             "group_segment_fixed_size",
             "vgpr_count",
             "sgpr_count",
+            "vgpr_spill_count",
         ):
             try:
                 cur[key] = int(val)
             except ValueError:
                 cur[key] = val
+        elif key == "uses_dynamic_stack":
+            cur[key] = val.lower() == "true"
     if cur.get("name"):
         kernels.append(cur)
     for k in kernels:
@@ -75,10 +87,20 @@ def audit_isa_dir(isa_dir: Path) -> dict[str, Any]:
             kernels.append(k)
             wave = k.get("wavefront_size")
             spill = k.get("private_segment_fixed_size")
+            vgpr_spill = k.get("vgpr_spill_count")
+            dyn_stack = k.get("uses_dynamic_stack")
             if wave != 64:
                 violations.append({"unit": unit, "kernel": k["name"], "reason": f"wave={wave}"})
             if spill != 0:
                 violations.append({"unit": unit, "kernel": k["name"], "reason": f"spill={spill}"})
+            if vgpr_spill is not None and vgpr_spill != 0:
+                violations.append(
+                    {"unit": unit, "kernel": k["name"], "reason": f"vgpr_spill={vgpr_spill}"}
+                )
+            if dyn_stack is True:
+                violations.append(
+                    {"unit": unit, "kernel": k["name"], "reason": "uses_dynamic_stack=true"}
+                )
     buckets: dict[str, int] = {"16w": 0, "12w": 0, "8w": 0, "4w": 0}
     for k in kernels:
         w = k.get("max_waves_per_cu_vgpr")
@@ -111,9 +133,9 @@ def _run_step(name: str, cmd: list[str], env: dict[str, str]) -> dict[str, Any]:
 
 
 def check_sdc_determinism(outputs: list[str]) -> tuple[bool, list[str]]:
-    """Verify every loop output has identical SHA-256."""
+    """Verify at least two non-empty loop outputs exist with identical SHA-256."""
     hashes = [hashlib.sha256(o.encode("utf-8")).hexdigest() for o in outputs]
-    ok = len(set(hashes)) <= 1
+    ok = len(outputs) >= 2 and all(bool(o.strip()) for o in outputs) and len(set(hashes)) == 1
     return ok, hashes
 
 
@@ -139,7 +161,9 @@ def run_isa_profile(build_dir: Path, env: dict[str, str]) -> dict[str, Any]:
 
 
 def run_gpu_smoke_profile(build_dir: Path, env: dict[str, str]) -> dict[str, Any]:
+    dev = mi50_telemetry.find_mi50_card()
     insp = mi50_telemetry.inspect_device()
+    ecc_before = mi50_telemetry.read_ras_snapshot(dev)
     steps = [
         _run_step("muse-probe", [str(build_dir / "muse-probe")], env),
         _run_step("muse-lm-head", [str(build_dir / "muse-lm-head")], env),
@@ -149,8 +173,19 @@ def run_gpu_smoke_profile(build_dir: Path, env: dict[str, str]) -> dict[str, Any
         _run_step("muse-w4a16", [str(build_dir / "muse-w4a16")], env),
         _run_step("lora-test", [str(build_dir / "lora-test")], env),
     ]
-    ok = bool(insp["ecc_clean"]) and all(s["ok"] for s in steps)
-    return {"profile": "gpu-smoke", "ok": ok, "telemetry": insp, "steps": steps}
+    ecc_after = mi50_telemetry.read_ras_snapshot(dev)
+    ecc_delta, ecc_delta_ok = mi50_telemetry.compute_ecc_delta(ecc_before, ecc_after)
+    ok = bool(insp["ecc_clean"]) and ecc_delta_ok and all(s["ok"] for s in steps)
+    return {
+        "profile": "gpu-smoke",
+        "ok": ok,
+        "telemetry": insp,
+        "ecc_before": ecc_before,
+        "ecc_after": ecc_after,
+        "ecc_delta": ecc_delta,
+        "ecc_delta_ok": ecc_delta_ok,
+        "steps": steps,
+    }
 
 
 def run_undervolt_sdc_profile(
@@ -160,6 +195,8 @@ def run_undervolt_sdc_profile(
     max_tokens: int,
     env: dict[str, str],
 ) -> dict[str, Any]:
+    if loops < 2:
+        raise ValueError("undervolt-sdc requires loops >= 2")
     dev = mi50_telemetry.find_mi50_card()
     ecc_before = mi50_telemetry.read_ras_snapshot(dev)
     outputs: list[str] = []

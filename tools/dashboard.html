@@ -1744,12 +1744,14 @@
         });
 
         if (!series || series.length === 0) {
-          svg.append(svgEl("text", {
+          const emptyLabel = svgEl("text", {
             x: W / 2, y: H / 2,
             "text-anchor": "middle",
             fill: cssVar("--text-muted"),
             "font-size": 12,
-          })).textContent = "Đang thu thập mẫu telemetry...";
+          });
+          emptyLabel.textContent = "Đang thu thập mẫu telemetry...";
+          svg.append(emptyLabel);
           return;
         }
 
@@ -2307,9 +2309,21 @@
         if (!ok && message) $("errorText").textContent = message;
       }
 
+      function dashboardAuthHeaders() {
+        const key = $("apiKeyInput").value.trim();
+        return key ? { Authorization: `Bearer ${key}` } : {};
+      }
+
+      function shellSingleQuote(s) {
+        return "'" + String(s).replace(/'/g, "'\\''") + "'";
+      }
+
       async function fetchSnapshot() {
         try {
-          const res = await fetch("/dashboard/api/state", { cache: "no-store" });
+          const res = await fetch("/dashboard/api/state", {
+            cache: "no-store",
+            headers: dashboardAuthHeaders(),
+          });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const data = await res.json();
           setConnected(true);
@@ -2321,22 +2335,67 @@
 
       function connectStream() {
         if (state.es) {
-          state.es.close();
+          if (typeof state.es.abort === "function") state.es.abort();
+          else if (typeof state.es.close === "function") state.es.close();
           state.es = null;
         }
         if (!state.streaming) return;
-        const es = new EventSource("/dashboard/api/stream");
-        state.es = es;
-        es.addEventListener("snapshot", (ev) => {
+        const headers = dashboardAuthHeaders();
+        if (!headers.Authorization) {
+          const es = new EventSource("/dashboard/api/stream");
+          state.es = es;
+          es.addEventListener("snapshot", (ev) => {
+            try {
+              const data = JSON.parse(ev.data);
+              setConnected(true);
+              renderDashboard(data);
+            } catch {}
+          });
+          es.onerror = () => {
+            setConnected(false, "Mất kết nối luồng SSE tới gateway. Đang tự động kết nối lại...");
+          };
+          return;
+        }
+        const ctrl = new AbortController();
+        state.es = ctrl;
+        (async () => {
           try {
-            const data = JSON.parse(ev.data);
-            setConnected(true);
-            renderDashboard(data);
-          } catch {}
-        });
-        es.onerror = () => {
-          setConnected(false, "Mất kết nối luồng SSE tới gateway. Đang tự động kết nối lại...");
-        };
+            const res = await fetch("/dashboard/api/stream", {
+              headers,
+              signal: ctrl.signal,
+            });
+            if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+            const reader = res.body.getReader();
+            const decoder = new TextDecoder();
+            let buf = "";
+            while (!ctrl.signal.aborted) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buf += decoder.decode(value, { stream: true });
+              let sep;
+              while ((sep = buf.indexOf("\n\n")) !== -1) {
+                const block = buf.slice(0, sep);
+                buf = buf.slice(sep + 2);
+                const dataLines = block
+                  .split("\n")
+                  .filter((l) => l.startsWith("data:"))
+                  .map((l) => l.slice(5).trimStart());
+                if (dataLines.length) {
+                  try {
+                    const data = JSON.parse(dataLines.join("\n"));
+                    setConnected(true);
+                    renderDashboard(data);
+                  } catch {}
+                }
+              }
+            }
+          } catch (err) {
+            if (!ctrl.signal.aborted) {
+              setConnected(false, "Mất kết nối luồng SSE tới gateway. Đang tự động kết nối lại...");
+              setTimeout(() => { if (state.es === ctrl) connectStream(); }, 2000);
+            }
+          }
+        })();
       }
 
       // Wire events
@@ -2415,7 +2474,8 @@
       $("copyCurlBtn").addEventListener("click", async () => {
         const model = (state.data && state.data.model_name) || "muse-glimmer-1.5-30b";
         const key = $("apiKeyInput").value.trim() || "dummy";
-        const cmd = `curl ${location.origin}/v1/chat/completions -H "Content-Type: application/json" -H "Authorization: Bearer ${key}" -d '${JSON.stringify({ model, messages: [{ role: "user", content: $("pingPrompt").value }], max_tokens: 32 })}'`;
+        const body = JSON.stringify({ model, messages: [{ role: "user", content: $("pingPrompt").value }], max_tokens: 32 });
+        const cmd = `curl ${shellSingleQuote(location.origin + "/v1/chat/completions")} -H 'Content-Type: application/json' -H ${shellSingleQuote("Authorization: Bearer " + key)} -d ${shellSingleQuote(body)}`;
         try {
           await navigator.clipboard.writeText(cmd);
           $("pingResult").hidden = false;

@@ -868,7 +868,14 @@ class AtemStreamParser:
         if buf.startswith("to="):
             if final:
                 self._buf = ""
-            return False
+                return False
+            lt = buf.find("<")
+            bad_lt = lt != -1 and not "<|message|>".startswith(buf[lt:])
+            if len(buf) <= 64 and "\n" not in buf and "\r" not in buf and not bad_lt:
+                return False
+            self._state = "body"
+            self._recipient = "user"
+            return True
 
         if not final and _could_start_any(buf, HEADER_PREFIXES):
             return False
@@ -997,7 +1004,7 @@ class TokenStreamDecoder:
     def push(self, token_id: int) -> str:
         self._ids.append(token_id)
         decoded = self._tokenizer.decode(self._ids, skip_special_tokens=False)
-        if decoded.endswith("\ufffd"):
+        if decoded.endswith("\ufffd") and len(self._ids) < 8:
             return ""
         self._ids.clear()
         return decoded
