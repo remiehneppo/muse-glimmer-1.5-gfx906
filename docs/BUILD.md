@@ -76,7 +76,7 @@ cmake --build build-native-hip -j"$(nproc)"
 
 Lệnh trên biên dịch 10 binary HIP mặc định trong `build-native-hip/`: `muse-run`, `muse-w4a16`, `muse-kv-q4`, `muse-lm-head`, `muse-attn`, `muse-gemm`, `muse-swiglu`, `muse-norm`, `muse-unpack`, `muse-probe` cùng toàn bộ CTest host, plus GPU test/bench targets `spec-sampling-test`, `bench-dflash-context`, `bench-vision` (13 ISA-audited HIP units total) và `check-isa` CMake target.
 
-Optional shard 4 vision conversion: `tools/convert_vision.py --fetch` (see `tools/vision.py` / `tools/bench_vision.py`).
+Optional shard 4 vision conversion: `.venv/bin/python -m tools.convert_vision --fetch` (see `tools/vision.py` / `tools/bench_vision.py`).
 
 Chạy 2 cổng kiểm chứng bắt buộc ngay sau khi build:
 
@@ -396,11 +396,11 @@ build-native-hip/muse-run \
   --kv-cache-block-tokens 512 --kv-cache-checkpoint-tokens 4096 --kv-cache-min-tokens 512
 ```
 
-Các thông điệp JSONL hợp lệ trên `stdin` (mỗi dòng 1 đối tượng JSON):
+Các thông điệp JSONL hợp lệ trên `stdin` (mỗi dòng 1 đối tượng JSON; hỗ trợ thêm `top_k`, `top_p`, `seed`, `token_ack`, `trace_layers`, và `rgb_frames` cho ảnh):
 
 ```jsonl
-{"ids":[200000,101,102],"request_id":"r1","workspace_id":"project_a","session_id":"s1","stream":true,"max_tokens":32,"temp":0}
-{"ids":[200000,101,102],"request_id":"r2","workspace_id":"project_a","session_id":"s1","reset":true,"max_tokens":16,"temp":0}
+{"ids":[200000,101,102],"request_id":"r1","workspace_id":"project_a","session_id":"s1","stream":true,"max_tokens":32,"temp":0,"top_k":64,"top_p":0.95,"seed":906}
+{"ids":[200000,101,102],"request_id":"r2","workspace_id":"project_a","session_id":"s1","stream":true,"token_ack":true,"trace_layers":false,"reset":true,"max_tokens":16,"temp":0}
 {"clear_cache":"session","workspace_id":"project_a","session_id":"s1"}
 {"clear_cache":"workspace","workspace_id":"project_a"}
 {"clear_cache":"all"}

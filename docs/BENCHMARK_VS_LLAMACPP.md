@@ -1,12 +1,30 @@
 # Đối chiếu hiệu năng MI-Kernel với `llama.cpp` trên MI50 (`gfx906`)
 
-> **Cập nhật 27/12/2026** · [Đo lại trên cùng MI50 với kernel giữ thứ tự FP32](results/mi50-vs-llama.md). Decode 8K đạt 32,45 token/s ở lịch cố định so với 31,67 của llama.cpp. Các bảng ngày 26/12 bên dưới là số liệu lịch sử.
-
-Tài liệu ghi nhận kết quả đo thực tế ngày **26/12/2026** trên cùng GPU **AMD Instinct MI50 32 GiB (`gfx906`, Wave64, ROCm 7.14)** giữa nhánh `llama.cpp` tối ưu cho `gfx906` và engine **MI-Kernel** (`grouped` W4A8 + Global Q4 KV). Đây là mốc tham chiếu để định hướng các bước tối ưu kernel tiếp theo.
+Tài liệu tổng hợp đối chiếu trực tiếp giữa **MI-Kernel** (`grouped` W4A8 + Global Q4 KV) và nhánh **`llama.cpp` tối ưu cho `gfx906`** (`mi50-gfx906`, commit `de1146226`, `-fa 1 -ctk q4_0 -ctv q4_0`) trên cùng một GPU **AMD Instinct MI50 32 GiB (60 CU, Wave64, ROCm 7.14, công suất giới hạn 178 W)**.
 
 ---
 
-## 1. Môi trường và phương pháp đo
+## 0. Kết quả hiện hành (Sau tối ưu P8–P20)
+
+Dữ liệu đo trực tiếp trên cùng MI50: [mi50-vs-llama.json](results/mi50-vs-llama.json) (27/12/2026), [p12-01-gemm-prefill-mi50.json](results/p12-01-gemm-prefill-mi50.json) (28/12/2026) và [mi50-dflash-auto.md](results/mi50-dflash-auto.md) (30/12/2026).
+
+| Phép đo | `llama.cpp` (`Q4_0`) | MI-Kernel (Fixed FP32) | MI-Kernel (`--adaptive-split-k`, target thuần) | So với `llama.cpp` |
+|---|---:|---:|---:|---:|
+| **Prefill `pp128`** | `330,60 tok/s` | `482,64 tok/s` | **`485,25 tok/s`** | **+46,78%** (`1,47×`) |
+| **Prefill `pp512`** | `378,46 tok/s` | `531,04 tok/s` | `529,12` → **`597,12 tok/s`** *(sau P12)* | **+39,8% → +57,8%** |
+| **Prefill `pp8192`** | `350,49 tok/s` | `406,45 tok/s` | `405,26` → **`519,81 tok/s`** *(sau P12)* | **+15,6% → +48,3%** |
+| **Prefill 32K (`pos=32256, chunk=512`)** | `1.735,42 ms` | — | **`1.270,66 ms`** *(sau P12)* | **nhanh hơn 1,366×** |
+| **Decode `tg128` (`d = 0`)** | `34,07 tok/s` | `44,06 tok/s` | **`44,10 tok/s`** | **+29,43%** (`1,29×`) |
+| **Decode `tg128` (`d = 8192`)** | `31,67 tok/s` | `32,45 tok/s` | **`41,34 tok/s`** | **+30,55%** (`1,31×`) |
+| **Decode + DFlash-2 (tùy chọn)** | *N/A* | — | `95–159 tok/s` *(greedy)* · `48,4 tok/s` *(256K Prob4 + LoRA)* | **~2,0–3,9×** *(theo tải)* |
+
+> **Lưu ý phương pháp:** `llama.cpp` chạy GGUF tổng hợp `Q4_0` (nhóm 32) + KV `q4_0`, còn MI-Kernel chạy trọng số Meta QAT `fractional_q4` thật (nhóm 256) + SWA FP16 + Global Q4. Đây là đối chiếu tốc độ hệ thống thực tế trên cùng kiến trúc 52 lớp, không phải phép so chất lượng đầu ra giữa hai bộ lượng tử.
+
+---
+
+## 1. Lịch sử đối chiếu ban đầu (26/12/2026) & Hành trình xử lý điểm nghẽn
+
+Các bảng bên dưới là mốc baseline ngày **26/12/2026** (commit `63ca5e8`, trước các đợt tối ưu P8–P12), được giữ lại để minh chứng lý do cho từng quyết định thiết kế attention Wave64, FA2 prefill và GEMM XOR-swizzle:
 
 - **Thiết bị**: `AMD Radeon Graphics` (Instinct MI50 32 GiB HBM2, 60 CU, `gfx906:sramecc+:xnack-`, ROCm 7.14).
 - **`llama.cpp`**: binary `llama-bench` biên dịch từ nhánh `mi50-gfx906` tại commit `de1146226` (build `12915`, có `gcn_mmv`, `MMVQ 4-row GCN`, Flash-Decoding `fattn-gcn-dec.cu` và HIP Graphs).

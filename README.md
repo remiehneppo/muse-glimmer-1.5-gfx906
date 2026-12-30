@@ -1,44 +1,123 @@
 # MI-Kernel (`muse-glimmer-1.5-gfx906`)
 
-Engine suy luận native C++20/HIP (`gfx906` Wave64) và HTTP Gateway OpenAI-compatible (FastAPI) cho **Meta `Muse-Glimmer-1.5-30B-INT4`** trên một GPU **AMD Instinct MI50 32 GiB**.
+**A native C++20/HIP (`gfx906` Wave64) inference engine, OpenAI-compatible gateway, and offline telemetry dashboard for Meta's `Muse-Glimmer-1.5-30B-INT4` on a single AMD Instinct MI50 32 GiB.**
 
-- **[Kiến trúc hệ thống chi tiết](docs/ARCHITECTURE.md):** Thiết kế hiện tại, quyết định kỹ thuật, công thức toán học & kernel `gfx906`, bảng tham số tối ưu hệ thống và danh mục công cụ tính toán/kiểm định.
-- **[Hướng dẫn Build và Khởi chạy](docs/BUILD.md):** Cài đặt môi trường, build host/HIP, chuẩn bị `.mi50`, chạy CLI/Chat/HTTP Gateway/Dashboard/JSONL, preset tối ưu và xử lý sự cố.
-- **[Bảng thuật ngữ & module](GLOSSARY.md)** · **[Chỉ mục ADR](docs/adr/README.md)** · **[Bảng tiến độ](docs/tickets/README.md)**
+Built from scratch for GCN5 / Vega 20 (`gfx906`) without re-quantizing Meta's QAT weights: native `fractional_q4` W4A8 (`v_dot4_i32_i8`), **1M-token context in 18.65 GiB VRAM**, **+30% to +58% faster than `llama.cpp` (`mi50-gfx906`)** in target-only speed, **2×–3.9× faster with DFlash-2 W4A16 speculative decoding**, native multimodal Vision, GPU LoRA, and a **726.75 GB/s** L1 HBM2 / L2 Host RAM Radix KV Session Cache for multi-turn coding agents.
 
----
-
-## Tổng quan hệ thống
-
-- **Trọng số Meta QAT nguyên bản (`ADR-0001`):** Giữ nguyên mã INT4 `fractional_q4`, scale/offset FP16 và SHA-256 của revision `a40eef960bfbb0afd41ced4ba1fc168f46d968bf`. Chạy duy nhất nhánh **`grouped`** (`v_dot4_i32_i8`) kết hợp **Global Q4 KV mặc định (`--kv-mode q4`)** (39 lớp local SWA-2048 FP16 + 13 lớp global Q4 nhóm 32, hỗ trợ tối đa **1M token** trong `~18,65 GiB` VRAM).
-- **Hiệu năng đã kiểm chứng trên MI50 32 GiB:**
-  - **Prefill (`--adaptive-split-k`):** `597,12 tok/s` tại 512 token (GEMM `64×64` XOR-swizzle 0 bank conflict), `519,81 tok/s` ở 8K, `446,71 tok/s` ở 32K, `278,39 tok/s` ở 128K với needle recall `9/9` (`100%`).
-  - **Decode:** `43,9–44,1 tok/s` ở ngữ cảnh ngắn, `36,79 tok/s` ở 64K và `12,75 tok/s` ở 1M (`q4`, `--adaptive-split-k`).
-  - **Khởi động từ NVMe:** `2,72 s` ấm không SHA, `6,76 s` ấm kèm `--verify-sha`, `9,93 s` lạnh với `--direct-io`.
-  - **L1 HBM2 Session Cache & Coalesced DMA (`ADR-0002`):** Bật qua `--kv-cache-vram-mib`; khôi phục 8K trên L1 mất `0,495–0,572 ms` (`726,75 GB/s`), L2 RAM mất `9,86 ms` (`11,75 GB/s`).
-- **Mở rộng tùy chọn:**
-  - **DFlash-2 Drafter W4A16/BF16 (`--assistant`):** [Launcher 256K](tools/serve.sh) mặc định dùng [probabilistic block 4](docs/results/mi50-dflash-auto.md) khi sampling. Với greedy và `--draft-block adaptive`, tốc độ đạt `95–159 tok/s` tùy tải và ngữ cảnh, xác minh theo đúng lịch decode từng vị trí để khớp greedy với target.
-  - **GPU LoRA FP32 (`--adapter`):** Hỗ trợ 3 adapter ghim SHA-256 (`AtomicChat`, `mrfakename`, `meepen`), cô lập trong `PrefixKey` và `DecodeGraphKey`. CLI và gateway trực tiếp mặc định tắt. [Preset 256K](tools/serve.sh) bật `mrfakename` ở mức 0,75, có thể tắt bằng `--no-lora`. Khi dùng Tailscale, cấu hình khóa API trước khi chạy.
-- **Gateway OpenAI-compatible & Dashboard (`tools/server.py`):** Hỗ trợ `/v1/chat/completions`, `/v1/responses`, `/v1/models`, streaming SSE, `tools`/`tool_choice`, `stop`, `response_format`, hủy request bằng `SIGUSR1`, cô lập `workspace_id`, CORS tắt mặc định và dashboard giám sát offline tại `http://127.0.0.1:8000/dashboard`.
+> **Documentation:** [Architecture & Math (VI)](docs/ARCHITECTURE.md) · [Build & Operations (VI)](docs/BUILD.md) · [Benchmarks vs `llama.cpp` (VI)](docs/BENCHMARK_VS_LLAMACPP.md) · [Vision Pipeline (VI)](docs/VISION.md) · [Session Cache & Gateway (VI)](docs/SESSION_CACHE.md) · [Inference Logging & Tracing (VI)](docs/INFERENCE_LOGGING.md) · [Glossary](GLOSSARY.md) · [ADRs](docs/adr/README.md) · [Progress](docs/tickets/README.md)
 
 ---
 
-## Yêu cầu môi trường & phiên bản ghim
+## Highlights
 
-- **Phần cứng:** Linux x86-64 + 1× AMD Instinct MI50 32 GiB (`gfx906`, 60 CU, Wave64). Luôn chạy `unset HSA_OVERRIDE_GFX_VERSION` trước khi thực thi trên GPU.
-- **Toolchain:** CMake `>= 3.22`, C++20, ROCm (đã kiểm chứng `7.14.0-3`), AMD Clang/HIP (`llvm-readelf`, `llvm-objdump`). Tùy chọn: `libcrypto` (OpenSSL `EVP_sha256`), `liblz4`, OpenMP.
-- **Python:** `3.10`–`3.12` (khuyến nghị `3.12` + `uv`); lõi ghim `numpy==1.26.4` ([requirements.txt](requirements.txt)); gateway dùng [tools/requirements-server.txt](tools/requirements-server.txt) (`fastapi`, `uvicorn`, `pydantic`, `jinja2`, `tokenizers==0.23.3`, `httpx`).
+- **Exact Meta QAT Weight Preservation (`ADR-0001`):** Runs pinned `meta-models/Muse-Glimmer-1.5-30B-INT4` (`a40eef960bfbb0afd41ced4ba1fc168f46d968bf`) `fractional_q4` codes and FP16 scales/offsets directly via `v_dot4_i32_i8` (`--mode grouped`)—no GGUF re-quantization.
+- **1,048,576-Token Context on One 32 GiB MI50:** Matches Meta's hybrid layout—39 local SWA-2048 layers in FP16 (`512 B/tok`) + 13 global layers in group-32 Q4 (`160 B/tok`, `--kv-mode q4`), fitting **1M tokens in `18.65 GiB` total VRAM** (vs `27.81 GiB` FP16).
+- **Hand-Tuned `gfx906` Wave64 Kernels:** XOR-swizzle `64×64` W4A8 GEMM (`0.00` LDS bank conflicts, `85.63% VALUBusy`), FlashAttention-2 prefill (`TileQ=4`, `16 waves/CU`), Invariant Octave Segments (`Fa2Inv`) for bit-exact speculative verify up to 256K, HIP Graph capture across all 52 layers + full-vocab sampler, and static ISA auditing (`0` VGPR spill, `0` dynamic stack across all 13 HIP units).
+- **DFlash-2 W4A16/BF16 Speculative Drafter (`--assistant`):** 5-layer W4A16 (`v_dot2_f32_f16` / `v_pk_fma_f16`) assistant sharing target embeddings/LM head (`~1.85 GiB` extra VRAM). Supports exact greedy verify (`95–159 tok/s`) and experimental sampled speculation (`--spec-draft-sampling {off,greedy,probabilistic,auto}`, `ADR-0004`).
+- **Native Multimodal Vision (`--vision`):** Dynamic 28×28-grid image encoder (`glimmer-vision.mi50`, 50 layers, optional `--vision-a8` W4A8/W8A8 acceleration) accepting inline PNG/JPEG via OpenAI `image_url` / `input_image`.
+- **Tiered Radix KV Session Cache (`ADR-0002`):** 256-byte `SlabAllocator` over an L1 HBM2 VRAM pool + L2 Pinned/Pageable Host RAM with coalesced multi-plane DMA (`726.75 GB/s` D2D, **0.50–0.57 ms** to restore 8K context from L1; **9.86 ms** at `11.75 GB/s` from L2).
+- **GPU LoRA FP32 (`--adapter`):** SHA-256-pinned GGUF/PEFT adapters (`AtomicChat`, `mrfakename`, `meepen`) isolated in `PrefixKey` and `DecodeGraphKey`, zero overhead when disabled.
+- **OpenAI-Compatible Gateway & Offline Dashboard (`tools/server.py`):** `/v1/chat/completions`, `/v1/responses` (with `previous_response_id`), `/v1/models`, SSE streaming, ATEM tool calling & private reasoning separation, workspace isolation, hardware RAS ECC fail-closed telemetry, per-layer GPU tracing, and a zero-CDN live dashboard at `/dashboard`.
 
 ---
 
-## Lệnh phát triển và khởi chạy nhanh
+## Benchmarks (AMD Instinct MI50 32 GiB, `gfx906`, ROCm 7.14, 178 W Cap)
+
+### 1. Head-to-Head vs `llama.cpp` (`mi50-gfx906` branch, `de1146226`)
+
+Measured sequentially on the same MI50 32 GiB (`-fa 1 -ctk q4_0 -ctv q4_0 -b 2048 -ub 512`, target-only, no LoRA, no DFlash-2). Sources: [mi50-vs-llama.json](docs/results/mi50-vs-llama.json), [p12-01-gemm-prefill-mi50.json](docs/results/p12-01-gemm-prefill-mi50.json).
+
+| Benchmark | `llama.cpp` (`Q4_0`) | MI-Kernel (Fixed FP32) | MI-Kernel (`--adaptive-split-k`) | Speedup vs `llama.cpp` |
+|---|---:|---:|---:|---:|
+| **Prefill `pp128`** | `330.6 tok/s` | `482.6 tok/s` | `485.3 tok/s` | **+46.8%** (`1.47×`) |
+| **Prefill `pp512`** | `378.5 tok/s` | `531.0 tok/s` | `529.1` → **`597.1 tok/s`** *(post-P12)* | **+40% → +57.8%** |
+| **Prefill `pp8192`** | `350.5 tok/s` | `406.5 tok/s` | `405.3` → **`519.8 tok/s`** *(post-P12)* | **+16% → +48.3%** |
+| **Prefill 32K (`pos=32256, chunk=512`)** | `1,735.4 ms` | — | **`1,270.7 ms`** *(post-P12)* | **1.366× faster** |
+| **Decode `tg128` (`depth=0`)** | `34.1 tok/s` | `44.1 tok/s` | **`44.1 tok/s`** | **+29.4%** (`1.29×`) |
+| **Decode `tg128` (`depth=8192`)** | `31.7 tok/s` | `32.5 tok/s` | **`41.3 tok/s`** | **+30.6%** (`1.31×`) |
+
+> **Comparison caveat:** `llama.cpp` runs a synthetic architecture-matched `Q4_0` GGUF (block size 32) with `Q4_0` KV, whereas MI-Kernel runs Meta's real QAT `fractional_q4` (group size 256) with FP16 SWA + Q4 Global KV. This is a system throughput comparison, not a same-quantizer quality equivalence test.
+
+### 2. Long-Context Scaling, Speculative Decoding & Memory (`--kv-mode q4 --adaptive-split-k`)
+
+| Context Depth | Total VRAM (no L1 pool) | Target Prefill | Target Decode | DFlash-2 Decode (Sampled, LoRA `0.75`) | Notes & Sources |
+|---:|---:|---:|---:|---:|---|
+| **Short (`<= 2K`)** | `~14.5 GiB` | `597.1 tok/s` (`512`) | `44.1 tok/s` | `95–159 tok/s` *(greedy)* | [p12-01](docs/results/p12-01-gemm-prefill-mi50.json) |
+| **8K** | `~14.5 GiB` | `519.8 tok/s` | `40.1–41.3 tok/s` | `38.6 tok/s` (`Prob4`) / `38.3` (`Auto`) | [mi50-dflash-auto.md](docs/results/mi50-dflash-auto.md) |
+| **32K** | `~14.6 GiB` | `446.7 tok/s` | `38.3 tok/s` | `40.0 tok/s` (`Auto`) | [mi50-dflash-auto.md](docs/results/mi50-dflash-auto.md) |
+| **64K** | `~14.8 GiB` | — | `36.8–37.4 tok/s` | — | [mi50-p15.md](docs/results/mi50-p15.md) |
+| **128K** | `~15.0 GiB` | `278.4–294.5 tok/s` | `32.7–33.3 tok/s` | `58.6` (`Prob4`) / `62.1 tok/s` (`S&M4`) | Needle recall `9/9` (`100%`); [mi50-dflash-auto.md](docs/results/mi50-dflash-auto.md) |
+| **256K** | `~15.6 GiB` | — | `27.3–27.4 tok/s` | `48.4` (`Prob4`) / `39.3 tok/s` (`Auto`) | `+43%` to `+77%` over target; [mi50-dflash-auto.md](docs/results/mi50-dflash-auto.md) |
+| **1,048,576 (1M)** | **`18.65 GiB`** | — | `12.75 tok/s` | — | vs `27.81 GiB` FP16 KV (saves `9.15 GiB`) |
+
+### 3. Startup & KV Session Cache Latency
+
+| Operation | Measured Result | Baseline / Alternative | Source |
+|---|---:|---:|---|
+| NVMe warm load (no SHA) | **`2.72 s`** | Single-FD 4-thread `pread()` + `82 ms` GPU repack | [ADR-0003](docs/adr/ADR-0003-prerepacked-container-v2.md) |
+| NVMe warm load (`--verify-sha`) | **`6.76 s`** (`12.6×` faster) | `84.96 s` single-thread C++ SHA-256 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| NVMe cold load (`--direct-io`) | **`9.93 s`** (`1.65 GB/s`, 92% NVMe peak) | 4096-byte aligned `O_DIRECT` | [ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| L1 HBM2 8K session restore | **`0.50–0.57 ms`** (`726.75 GB/s` D2D) | Partition-camping rotated `kv_scatter_gather_planes` | [ADR-0002](docs/adr/ADR-0002-tiered-kv-and-batched-decode.md) |
+| L2 Pinned RAM 8K session restore | **`9.86 ms`** (`11.75 GB/s`, `3.06×` faster) | `30.1 ms` legacy per-block transfer | [ADR-0002](docs/adr/ADR-0002-tiered-kv-and-batched-decode.md) |
+
+---
+
+## Key Technical Decisions, Rationale & Rejected Experiments
+
+Every architectural choice in MI-Kernel was validated against MI50 hardware counters (`rocprofv3`) and quality gates (KL divergence, ΔPPL, top-1, and needle-in-a-haystack on real non-repeating text).
+
+| Decision | Why We Chose It | Alternatives Tested & Rejected (With Numbers) |
+|---|---|---|
+| **Grouped W4A8 (`v_dot4_i32_i8`) + Global Q4 KV (`ADR-0001`)** | Preserves Meta's exact QAT parameters without re-quantization; halves Global KV from `512 B/tok` to `160 B/tok` so 1M context fits in `18.65 GiB`. | Removed `meta`, `bf16_lut`, `grouped_row`, `row_split_meta` paths after parity + speed audits showed `grouped` dominated both accuracy and throughput. |
+| **Fixed FP32 default (`-ffp-contract=off`), opt-in `--adaptive-split-k`** | Guarantees reproducible FP32 summation order matching the 52-layer CPU trace (`tools/verify_gpu_trace.py`), while unlocking FA2, Wave64 split-K, and `Fa2Inv` when explicitly enabled. | Enabling reordered reductions unconditionally broke bitwise trace parity and hid subtle numerical drift. |
+| **XOR-Swizzle `64×64` GEMM at `84 VGPR` (`12 waves/CU`)** | Eliminated LDS bank conflicts (`8.18 → 0.00`), lifted `v_dot4` ISA share (`49.1% → 65.4%`) and `VALUBusy` (`77.3% → 85.6%`), pushing `pp512` to `597.1 tok/s`. | **`<= 64 VGPR` / `16 waves/CU` (`62 VGPR`) was slower** (`841.15 ms` vs `802.25 ms` at 32K); `64×32_2×2` (`16.8 TOPS`) and `64×128` were rejected ([P12](docs/tickets/P12-gemm-occupancy-and-container-v2.md)). |
+| **Invariant Octave Segments (`Fa2Inv`) for `pos >= 16K`** | Aligns segment boundaries between `M=1` decode and `M<=16` speculative verify (`105/105` bit-exact, `8/8 greedy_exact` at 128K/256K), lifting hybrid 256K decode `30.2 → 39.5 tok/s`. | Standard FA2 verify caused greedy token mismatch at step 3 at 256K; register K/V prefetch raised VGPR `62 → 93` and slowed decode `533 → 616 µs` at 128K; `TileQ=8` regressed ([mi50-p15.md](docs/results/mi50-p15.md)). |
+| **Keep `--qk-int8` and `--sparse-prefill` opt-in (off by default)** | Real non-repeating text revealed quality degradation that synthetic repeating benchmarks masked (`2e-4` synthetic KL vs `0.0124` real KL). | `--qk-int8` gave only `+3.2%` at 128K for `98.4%` top-1; `--sparse-prefill` gave `+64–70%` at 128K but `KL = 0.026–0.096` (`K=16` rejected) ([mi50-p15.md](docs/results/mi50-p15.md)). |
+| **Keep `.mi50` v1 + parallel `pread()` + `O_DIRECT` + `EVP_sha256` (`ADR-0003`)** | Profiling showed GPU weight repacking took only **`82 ms`**—the `84.96 s` bottleneck was 629 sequential `open()` calls + single-thread SHA-256. Fixed directly to `6.76 s` (`12.6×`). | Deferred `.mi50` v2 pre-repacked container format to avoid breaking artifact compatibility for an `82 ms` gain. |
+| **L1 HBM2 + L2 Pinned RAM Radix Cache (`native`, no LZ4 default) (`ADR-0002`)** | Coding agents switch between 2–3 long sessions; `~10 GiB` spare HBM2 gives sub-millisecond restores (`0.50 ms`), while `B=1` keeps kernels simple and latency minimal. | `lz4` rarely achieved `>= 5%` savings on already-quantized Q4 KV while adding save latency; continuous batched decode (`P11-04/05`) deferred for single-agent priority. |
+| **DFlash-2 isolated in W4A16/BF16, default `off` for sampling CLI (`ADR-0004`)** | Keeps drafter immune to A8 quantization error and LoRA weight changes; target retains sole acceptance authority. Sampling modes (`probabilistic`/`auto`) remain opt-in while `serve.sh` uses `probabilistic` block 4 based on 256K runs. | Full-session `DraftCosts` policy (`--draft-policy cost`) regressed short-prompt latency by `+4.54%` vs `adaptive` ([mi50-p18.md](docs/results/mi50-p18.md)). |
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart TB
+    Client["OpenAI SDK / Coding Agent (pi, Codex, Cline)"] -->|"HTTP / SSE (Bearer -> workspace_id)"| Server["tools/server.py (FastAPI + Auth + Limits)"]
+    Server -->|"ATEM Jinja + SHA-256 Tokenizer"| Atem["tools/atem.py"]
+    Server -->|"Inline PNG/JPEG -> 28x28 Grid"| VisPy["tools/vision.py"]
+    Server -->|"Metrics + Telemetry SSE"| Dash["tools/dashboard.py + dashboard.html"]
+    Server -->|"GenerationBackend"| Backend["tools/serve_backend.py (MuseServeBackend)"]
+    Backend -->|"JSONL stdin/stdout + SIGUSR1"| Coord["src/session_coordinator.hpp"]
+
+    Coord -->|"ServeEnginePort"| Engine["src/engine.hpp (MuseEngine - 52 Layers)"]
+    Coord -->|"KvTierPort"| Cache["src/session_cache.hpp (Radix LRU L1/L2)"]
+
+    Engine -->|"ProjectionPlan / W4Layout"| GEMM["W4A8 GEMM/GEMV (v_dot4_i32_i8)"]
+    Engine -->|"AttentionPlan"| Attn["FA2 Prefill / Wave64 / Fa2Inv (Q4 KV + SWA FP16)"]
+    Engine -->|"SpeculativeDriverPort"| Spec["DFlash-2 W4A16/BF16 (5 Layers, v_dot2_f32_f16)"]
+    Engine -->|"Optional FP32 Split-K"| LoRA["GPU LoRA (AtomicChat / mrfakename / meepen)"]
+    Engine -->|"Optional 50-Layer Encoder"| VisCpp["src/vision.hpp (+ --vision-a8)"]
+    Engine -->|"HipGraphSlot"| Graph["52-Layer Decode + Full-Vocab Sampler Graph"]
+
+    Cache -->|"SlabAllocator 256B"| L1["L1 HBM2 VRAM Pool (726 GB/s D2D)"]
+    Cache -->|"PinnedHostPool 2 GiB"| L2["L2 Host DDR4 RAM (11.75 GB/s PCIe)"]
+```
+
+---
+
+## Quickstart
+
+### Requirements
+- **Hardware:** Linux x86-64 with 1× **AMD Instinct MI50 32 GiB** (`gfx906`, PCI `0x1002:0x66a0`, 60 CU, Wave64). Always `unset HSA_OVERRIDE_GFX_VERSION` before GPU commands.
+- **Toolchain:** CMake `>= 3.22`, C++20, ROCm (verified on `7.14.0-3`, AMD Clang/HIP + `llvm-readelf`/`llvm-objdump`), Python `3.10–3.12` (`uv` recommended). Optional: `libcrypto` (OpenSSL `EVP_sha256`), `liblz4`, OpenMP.
+
+### 1. Install Python Dependencies & Build Native `gfx906` HIP Binaries
 
 ```bash
-# 1. Thiết lập môi trường Python
 uv venv --python 3.12 .venv && . .venv/bin/activate
 uv pip install -r requirements.txt -r tools/requirements-server.txt
 
-# 2. Build Native MI50 HIP
 R="${ROCM_PATH:-/opt/rocm}"
 cmake -S . -B build-native-hip -DCMAKE_BUILD_TYPE=Release -DMUSE_HIP=ON \
   -DCMAKE_CXX_COMPILER="$R/lib/llvm/bin/clang++" \
@@ -46,70 +125,91 @@ cmake -S . -B build-native-hip -DCMAKE_BUILD_TYPE=Release -DMUSE_HIP=ON \
   -DCMAKE_HIP_COMPILER_ROCM_ROOT="$R" -DCMAKE_PREFIX_PATH="$R" \
   -DCMAKE_HIP_FLAGS="--rocm-path=$R"
 cmake --build build-native-hip -j"$(nproc)"
+```
 
-# 3. Chat tương tác trên terminal
-unset HSA_OVERRIDE_GFX_VERSION
-.venv/bin/python tools/chat.py --interactive --capacity 32768 --chunk 512 --adaptive-split-k --max-tokens 128
+### 2. Prepare Pinned `.mi50` Artifacts
 
-# 4. Khởi chạy HTTP Gateway + Dashboard cục bộ (kèm L1 VRAM cache và DFlash-2)
+```bash
+# Target model (3 text shards, ~13.38 GiB)
+.venv/bin/python -m tools.fetch_target .local/target
+.venv/bin/python -m tools.convert .local/target .local/glimmer-target.mi50
+.venv/bin/python -m tools.audit_artifact .local/target .local/glimmer-target.mi50
+
+# Optional: DFlash-2 assistant (~1.8 GiB) and Vision encoder (shard 4)
+.venv/bin/python -m tools.fetch_assistant .local/assistant
+.venv/bin/python -m tools.convert_assistant .local/assistant .local/glimmer-assistant.mi50 \
+  --target-config .local/target/config.json
+.venv/bin/python -m tools.convert_vision --fetch
+```
+
+### 3. Launch the 256K OpenAI Gateway & Offline Dashboard
+
+```bash
 unset HSA_OVERRIDE_GFX_VERSION
+
+# Recommended 256K preset (auto L1 VRAM up to 10 GiB + L2 RAM + DFlash-2 + Vision + RAS ECC preflight)
+tools/serve.sh --host 127.0.0.1 --context-size 256K
+
+# Or launch tools.server directly (no LoRA by default, greedy DFlash-2 adaptive)
 .venv/bin/python -m tools.server --allow-anonymous --host 127.0.0.1 --port 8000 \
   --capacity 32768 --chunk 512 --adaptive-split-k --kv-cache-vram-mib 4096 \
   --assistant .local/glimmer-assistant.mi50 --draft-block adaptive --warmup
 ```
 
-Chi tiết chuẩn bị artifact `.mi50`, cấu hình API key, preset cho coding agent đơn/đa phiên, LoRA và JSONL `--serve` xem tại [docs/BUILD.md](docs/BUILD.md).
+Connect any OpenAI-compatible client (`base_url="http://127.0.0.1:8000/v1"`, `model="muse-glimmer-1.5-30b"`, `X-Session-Id` for KV prefix reuse) and open `http://127.0.0.1:8000/dashboard` for live telemetry.
 
 ---
 
-## Kiến trúc và bố cục thư mục
+## Verification Gates
 
-```text
-.
-├── CMakeLists.txt           # Cấu hình build host, HIP gfx906 (MUSE_HIP) và CPU reference
-├── GLOSSARY.md              # Từ vựng miền và các seam kiến trúc sâu
-├── src/                     # Engine C++20/HIP (W4Layout, ProjectionPlan, AttentionPlan,
-│                            #   MuseEngine, DFlashDrafter, LoraAdapter, SessionCache,
-│                            #   KvTransfer, SessionCoordinator, sampling & microbenchmarks)
-├── tools/                   # HTTP Gateway (server.py, serve_backend.py, atem.py, dashboard.py),
-│                            #   CLI chat, converter/audit .mi50, telemetry MI50 và benchmarks
-├── tests/                   # 18 bộ C++ host + Python unittest (19 bộ CTest)
-├── docs/
-│   ├── ARCHITECTURE.md      # Tài liệu kiến trúc hệ thống hiện tại, tối ưu & công cụ
-│   ├── BUILD.md             # Hướng dẫn build, triển khai và vận hành chi tiết
-│   ├── adr/                 # Quyết định kiến trúc (ADR-0001..ADR-0003)
-│   ├── diagrams/            # Sơ đồ phân cấp thực thi & bộ nhớ MI50 (.drawio)
-│   ├── tickets/             # Checklist tiến độ và bằng chứng (kiểm qua tools.progress)
-│   └── results/             # Dữ liệu đo kiểm và manifest adapter ghim SHA-256
-└── .local/                  # Model .mi50, shard nguồn, adapter cục bộ (gitignored)
+```bash
+# 1. Host + HIP CTest suite (18 C++ host suites + Python unittest)
+cmake --build build-native-hip -j"$(nproc)"
+ctest --test-dir build-native-hip --output-on-failure
+
+# 2. Standalone Python unit tests
+.venv/bin/python -m unittest discover -v
+
+# 3. Ticket DAG & progress dashboard check
+.venv/bin/python -m tools.progress --check
+
+# 4. gfx906 Wave64 & zero-VGPR-spill static ISA audit (13 HIP units)
+./tools/check-isa.sh build-native-hip/isa
 ```
 
 ---
 
-## Biến môi trường
+## Scope & Known Limitations
 
-| Biến | Mục đích | Ví dụ / Ghi chú |
-|---|---|---|
-| `ROCM_PATH`, `HIP_PATH` | Đường dẫn cài đặt ROCm khi build HIP và chạy `check-isa.sh` | `/opt/rocm` |
-| `HSA_OVERRIDE_GFX_VERSION` | **Phải bỏ đặt** (`unset`) trước khi chạy trên MI50 thật | Engine từ chối chạy nếu biến này tồn tại |
-| `MUSE_API_KEYS` | Ánh xạ khóa API → `workspace_id` cho `tools/server.py` (phân cách bằng `,`) | `<token_hex>=project_a` (không commit khóa thật) |
-| `MUSE_CHECK_SWIGLU`, `MUSE_CHECK_NORM`, `MUSE_REFERENCE_LIB` | Tự động thiết lập bởi CTest cho bài kiểm Python đối chiếu C++ | Không cần đặt thủ công khi chạy `ctest` |
+- **Single-GPU, single-architecture focus:** Hand-tuned specifically for `Muse-Glimmer-1.5-30B-INT4` on AMD Instinct MI50 (`gfx906`, 60 CU, Wave64). Not a general-purpose multi-architecture runtime.
+- **Serial `B=1` worker:** One `muse-run --serve` process owns the GPU and serves queued requests serially with fast L1/L2 session switching (`ADR-0002`); continuous batched decode (`B > 1`) is deferred.
+- **Experimental opt-in modes:** Sampled DFlash-2 (`ADR-0004`), `--vision-a8`, `--qk-int8`, and `--sparse-prefill` remain opt-in while broader holdout evaluations continue.
 
 ---
 
-## Kiểm thử và xác minh
+## Repository Layout
 
-```bash
-# 1. CTest (18 bộ C++ host + 1 bộ Python unittest = 19 bộ)
-cmake --build build-native-hip -j"$(nproc)"
-ctest --test-dir build-native-hip --output-on-failure
-
-# 2. Python unittest độc lập
-.venv/bin/python -m unittest discover -v
-
-# 3. Kiểm tra DAG ticket và bảng tiến độ
-.venv/bin/python -m tools.progress --check
-
-# 4. Kiểm toán tĩnh ISA gfx906 (Wave64, 0 spill, 0 dynamic stack)
-./tools/check-isa.sh build-native-hip/isa
+```text
+.
+├── CMakeLists.txt           # Host, HIP gfx906 (MUSE_HIP), and OpenMP CPU reference builds
+├── GLOSSARY.md              # Domain terminology and deepened module seams
+├── src/                     # C++20/HIP engine (W4Layout, GEMM/GEMV, FA2/Wave64/Q4 KV,
+│                            #   DFlash-2 W4A16, Vision, GPU LoRA, SessionCache, KvTransfer,
+│                            #   SessionCoordinator, HIP Graph, sampling & microbenchmarks)
+├── tools/                   # FastAPI gateway (server.py, serve_backend.py, atem.py),
+│                            #   offline dashboard, launcher (serve.sh), converters,
+│                            #   CPU reference, ISA/ECC gates, layer tracing & benchmarks
+├── tests/                   # 18 C++ host suites + Python unittest suites (19 CTest targets)
+├── docs/
+│   ├── ARCHITECTURE.md      # Detailed architecture, math, parameters & module map (VI)
+│   ├── BUILD.md             # Build, artifact prep, presets, JSONL protocol & troubleshooting (VI)
+│   ├── BENCHMARK_VS_LLAMACPP.md # Current + historical MI50 benchmarks vs llama.cpp (VI)
+│   ├── VISION.md            # Native dynamic-grid Vision encoder & A8 experiments (VI)
+│   ├── SESSION_CACHE.md     # Tiered KV cache, Responses API & dashboard guide (VI)
+│   ├── INFERENCE_LOGGING.md # JSONL request telemetry & per-layer GPU tracing (VI)
+│   ├── adr/                 # Architecture Decision Records (ADR-0001..ADR-0004)
+│   ├── diagrams/            # MI50 execution & memory hierarchy diagram (.drawio)
+│   ├── tickets/             # Phase checklists verified via tools.progress
+│   └── results/             # Raw JSON/CSV/Markdown benchmark logs & pinned manifests
+└── .local/                  # Local .mi50 artifacts, shards, adapters & logs (gitignored)
 ```
