@@ -157,7 +157,7 @@ class SessionCache {
     size_t budget, used_ = 0, evictions_ = 0;
     size_t vram_hits_ = 0, ram_hits_ = 0, demotions_ = 0;
     std::shared_ptr<SlabAllocator> last_vram_alloc_;
-    int max_sessions, block_tokens, min_tokens;
+    int max_sessions, block_tokens, min_tokens, max_checkpoints_per_session;
     bool compress;
     uint64_t sequence = 0;
 
@@ -387,15 +387,15 @@ class SessionCache {
 
   public:
     SessionCache(size_t bytes, int sessions, int block, int minimum, bool lz4 = false,
-                 size_t vram_bytes = 0)
+                 size_t vram_bytes = 0, int max_cp_per_session = 4)
         : budget(bytes), max_sessions(sessions), block_tokens(block),
-          min_tokens(minimum), compress(lz4) {
+          min_tokens(minimum), max_checkpoints_per_session(max_cp_per_session), compress(lz4) {
         (void)vram_bytes;
 #ifndef MUSE_LZ4
         if (compress)
             throw std::invalid_argument("LZ4 unavailable in this build");
 #endif
-        if (sessions < 1 || block < 1 || minimum < 0)
+        if (sessions < 1 || block < 1 || minimum < 0 || max_cp_per_session < 1)
             throw std::invalid_argument("invalid cache parameters");
     }
     size_t used() const { return used_; }
@@ -593,7 +593,7 @@ class SessionCache {
                 if (alloc_vram_with_demote(logits_need, lslab, t, cp.blocks, &cp, added_ram)) {
                     cp.logits_vram = lslab;
                     cp.logits_vram_alloc = t.vram_allocator();
-                    t.copy_logits_device(lslab, false);
+                    t.copy_logits_device(lslab, false, true);
                     cp.state.logits_residency = PayloadResidency::DeviceResident;
                 } else if (budget > 0 && evict_l2_until(added_ram + logits_need, &cp)) {
                     cp.state.logits.resize(logits_need / sizeof(float));
@@ -646,6 +646,16 @@ class SessionCache {
             }
         entries.push_front(std::move(cp));
         radix_insert(&entries.front());
+        int session_cps = 0;
+        for (auto it = entries.begin(); it != entries.end();) {
+            if (it->same_session(entries.front())) {
+                if (++session_cps > max_checkpoints_per_session) {
+                    it = remove(it, false);
+                    continue;
+                }
+            }
+            ++it;
+        }
         std::vector<const Checkpoint *> sessions;
         for (auto it = entries.begin(); it != entries.end();) {
             if (std::none_of(sessions.begin(), sessions.end(),

@@ -149,6 +149,15 @@ inline const uint8_t *pread_tensor_chunk(int fd, uint8_t *aligned_buf, size_t bu
         }
         if (r == 0)
             throw std::runtime_error("unexpected EOF (O_DIRECT) reading tensor: " + tensor_name);
+        if ((got + size_t(r)) % kAlign != 0 && got + size_t(r) < need) {
+            // Short, unaligned O_DIRECT read: only accept an aligned prefix;
+            // otherwise rewind and fail if no aligned progress is possible.
+            size_t new_got = ((got + size_t(r)) / kAlign) * kAlign;
+            if (new_got <= got)
+                throw std::runtime_error("no aligned progress (O_DIRECT) reading tensor: " + tensor_name);
+            got = new_got;
+            continue;
+        }
         got += size_t(r);
     }
     return aligned_buf + lead;
@@ -236,6 +245,18 @@ inline void upload_weights(const Container &cnt, const std::vector<WeightUpload>
         };
 
         std::vector<std::thread> workers;
+        struct WorkerGuard {
+            std::vector<std::thread> *workers;
+            std::atomic<bool> *failed;
+            ~WorkerGuard() {
+                if (failed)
+                    failed->store(true, std::memory_order_release);
+                for (auto &th : *workers)
+                    if (th.joinable())
+                        th.join();
+            }
+        };
+        WorkerGuard guard{&workers, &failed};
         workers.reserve(num_workers);
         for (size_t wid = 0; wid < num_workers; ++wid) {
             workers.emplace_back([&, wid]() {
@@ -317,6 +338,8 @@ inline void upload_weights(const Container &cnt, const std::vector<WeightUpload>
         }
         for (auto &th : workers)
             th.join();
+        guard.failed = nullptr;
+        (void)0;
 
         auto t_sync = Clock::now();
         HIP(hipStreamSynchronize(stream));

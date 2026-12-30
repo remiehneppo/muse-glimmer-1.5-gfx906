@@ -190,7 +190,7 @@ struct FakeKvTierAdapter {
     }
 
     size_t logits_bytes() const { return logits_byte_count; }
-    void copy_logits_device(Slab slab, bool restore) {
+    void copy_logits_device(Slab slab, bool restore, bool = false) {
         assert(allow_logits_vram);
         assert(slab.valid() && slab.offset + logits_byte_count <= vram_pool.size());
         if (restore)
@@ -336,6 +336,11 @@ void test_validation_and_gating() {
     reject_ctor(1024, 0, 64, 1);
     reject_ctor(1024, 4, 0, 1);
     reject_ctor(1024, 4, 64, -1);
+    try {
+        SessionCache(1024, 4, 64, 1, false, 0, 0);
+        assert(false);
+    } catch (const std::invalid_argument &) {
+    }
 
     const PrefixKey key{"model", "tok", "q4", "grouped", std::nullopt};
     const PrefixKey bad_key{"", "tok", "q4", "grouped", std::nullopt};
@@ -989,6 +994,40 @@ void test_regressions_slab_overlap_demote_and_l2_edge() {
     }
 }
 
+void test_per_session_checkpoint_cap_prevents_l1_thrash() {
+    const PrefixKey key{"model", "tok", "q4", "grouped", std::nullopt};
+    FakeKvTierAdapter t(32768);
+    t.assistant_attached = true;
+    t.logits_byte_count = 256;
+    SessionCache cache(1 << 20, 4, 64, 1, false, t.vram_capacity());
+    for (int turn = 0; turn < 20; ++turn) {
+        int len = 64 + turn * 16;
+        std::vector<int> ids = make_ids(len);
+        std::vector<int> schedule{64};
+        for (int k = 0; k < turn; ++k)
+            schedule.push_back(16);
+        assert(std::accumulate(schedule.begin(), schedule.end(), 0) == len);
+        t.populate(len, 0x100u);
+        t.assistant_ring.assign(t.assistant_bytes(len), static_cast<uint8_t>(0x20 + turn));
+        SessionCache::State st = make_state(key, ids, schedule, 1, 1, {}, true,
+                                            PayloadResidency::DeviceResident);
+        st.assistant_ctx_len = len;
+        st.assistant_revision = "rev-a";
+        st.assistant_residency = PayloadResidency::DeviceResident;
+        cache.save("ws", "s1", key, std::move(st), t);
+    }
+    assert(cache.demotions() == 0 && cache.evictions() == 0);
+    assert(cache.vram_used() <= t.vram_capacity());
+    for (int turn : {16, 17, 18, 19}) {
+        int len = 64 + turn * 16;
+        assert(cache.restore("ws", key, make_ids(len), t, "s1").has_value());
+    }
+    assert(cache.vram_hits() == 4);
+    assert(cache.matched("ws", key, make_ids(64)) == 0);
+    cache.clear();
+    assert(cache.vram_used() == 0 && cache.used() == 0);
+}
+
 } // namespace
 
 int main() {
@@ -1006,5 +1045,6 @@ int main() {
     test_pinned_l2_promotion_and_deferred_sync();
     test_vram_pool_demote_promote_and_clear();
     test_regressions_slab_overlap_demote_and_l2_edge();
+    test_per_session_checkpoint_cap_prevents_l1_thrash();
     return 0;
 }

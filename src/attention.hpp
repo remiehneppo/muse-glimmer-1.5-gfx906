@@ -137,6 +137,8 @@ struct SparseConfig {
         return (bound + kSparseSplits - 1) / kSparseSplits;
     }
     inline void validate(int capacity, int chunk, int global_layers) const {
+        if (global_layers <= 0 || global_layers >= 32)
+            throw std::invalid_argument("--sparse-global-layers must be in [1, 31]");
         if (dense_mask >= (1u << global_layers))
             throw std::invalid_argument("--sparse-dense-mask exceeds Global layer count");
         if (rows != 1 && rows != 2 && rows != 4)

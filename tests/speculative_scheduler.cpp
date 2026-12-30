@@ -466,5 +466,13 @@ int main() {
     test_prompt_lookup_and_halving();
     test_cost_policy_and_cross_bin_reset();
     test_forced_cycle_mismatch_throws();
+    // Cached Probabilistic plan is invalidated when assistant == false.
+    {
+        DraftCosts costs;
+        costs.observe(0, DraftChoice{DraftSource::Probabilistic, 4}, 10.0, 4);
+        auto c = costs.choose(0, 0, false, 16, DraftSampling::Probabilistic);
+        assert(c.source != DraftSource::Probabilistic);
+        assert((c == DraftChoice{DraftSource::Target, 1}));
+    }
     return 0;
 }

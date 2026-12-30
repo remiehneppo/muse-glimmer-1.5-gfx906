@@ -742,10 +742,11 @@ inline void launch_prefill_attention(hipStream_t stream, const float *q, const K
     // queries even at the native CLI chunk size of 128.
     bool deep_q4 = std::is_same_v<KV, KvQ4Group> && m >= 128 && splits >= 16;
     int tile = (m >= 512 || deep_q4) ? 2 : 1;
+    int lanes = (tile == 2) ? 8 : (small ? 16 : 8);
     auto kernel = tile == 2 ? prefill_attention<KV, 8, 2>
-                            : (small ? prefill_attention<KV, 16> : prefill_attention<KV, 8>);
+                            : (lanes == 16 ? prefill_attention<KV, 16> : prefill_attention<KV, 8>);
     hipLaunchKernelGGL(kernel, dim3(kNumKVHeads, (m + tile - 1) / tile, splits),
-                       kHeadsPerKV * (small ? 16 : 8) * tile, 0, stream,
+                       kHeadsPerKV * lanes * tile, 0, stream,
                        q, k, v, gate, out, pm, pl, po, pos, slots, local, splits, m);
 }
 

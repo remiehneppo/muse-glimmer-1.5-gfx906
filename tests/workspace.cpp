@@ -192,6 +192,17 @@ int main() {
         assert(ext_oom);
     }
 
+    // ExtraVramBudget includes vision_bytes and lora_bytes.
+    {
+        ExtraVramBudget extra{64ULL << 20, 1800ULL << 20, 32ULL << 20, 2048ULL << 20, 256ULL << 20};
+        assert(extra.total() == (64ULL + 1800ULL + 32ULL + 2048ULL + 256ULL) << 20);
+        auto w_base = WorkspacePlan::create(Plan(8192, 512), weights, KvMode::GlobalQ4);
+        auto w_ext = WorkspacePlan::create(Plan(8192, 512), weights, KvMode::GlobalQ4,
+                                           256ULL << 20, 1, 0, extra);
+        assert(w_ext.extra_vram_bytes == extra.total());
+        assert(w_ext.total_required_bytes() == w_base.total_required_bytes() + extra.total());
+    }
+
     // Overflow arithmetic rejection
     bool overflow_caught = false;
     try {

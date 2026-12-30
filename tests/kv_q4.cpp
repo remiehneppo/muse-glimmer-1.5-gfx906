@@ -100,6 +100,25 @@ int main() {
         assert(std::isfinite(host_f16_to_f32(g.offset_bits)));
     }
 
+    // NaN at index 0 vs index > 0: both yield finite metadata/codes and identical
+    // quantization of the remaining finite values (NaN slot quantizes to code 0).
+    {
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        float a[32], b[32];
+        for (int i = 0; i < 32; ++i) { a[i] = b[i] = 2.0f; }
+        a[1] = b[1] = 1.0f; a[2] = b[2] = 4.0f;
+        a[0] = nan; b[7] = nan;
+        KvQ4Group ga{}, gb{};
+        kv_q4_quantize_group(a, ga);
+        kv_q4_quantize_group(b, gb);
+        assert(ga.scale_bits == gb.scale_bits && ga.offset_bits == gb.offset_bits);
+        float ra[32]{}, rb[32]{};
+        kv_q4_dequantize_group(ga, ra); kv_q4_dequantize_group(gb, rb);
+        for (int i = 0; i < 32; ++i) { assert(std::isfinite(ra[i])); assert(std::isfinite(rb[i])); }
+        assert(ra[0] == rb[7]);
+        for (int i = 0; i < 32; ++i) if (i != 0 && i != 7) assert(ra[i] == rb[i]);
+    }
+
     std::cout << "kv_q4 host tests PASS\n";
     return 0;
 }

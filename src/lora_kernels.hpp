@@ -33,12 +33,14 @@ __launch_bounds__(256)
 __global__ void embed_lookup_lora_norm(const uint32_t *codes, const Params *params,
                                        const int32_t *ids, const float *embed_a,
                                        const float *embed_b_t, int rank, float scale, int m,
-                                       int k, float *out) {
+                                       int k, int vocab, float *out) {
     int tok = blockIdx.x;
     int tid = threadIdx.x;
     if (tok >= m)
         return;
     int id = ids[tok];
+    if (id < 0 || id >= vocab)
+        id = 0;
     int groups = k / 256;
     float *dst = out + size_t(tok) * k;
 
@@ -59,7 +61,7 @@ __global__ void embed_lookup_lora_norm(const uint32_t *codes, const Params *para
             delta = fmaf(a_row[r], embed_b_t[size_t(r) * k + col], delta);
         val += delta * scale;
         dst[col] = val;
-        sq = fmaf(val, val, sq);
+        sq += val * val;
     }
 
     __shared__ float wave_sq[4];
@@ -69,13 +71,9 @@ __global__ void embed_lookup_lora_norm(const uint32_t *codes, const Params *para
         wave_sq[tid / 64] = sq;
     __syncthreads();
 
-    float total_sq = (tid < 4) ? wave_sq[tid] : 0.0f;
-    if (tid < 64) {
-        total_sq += __shfl_down(total_sq, 2, 64);
-        total_sq += __shfl_down(total_sq, 1, 64);
-        if (tid == 0)
-            wave_sq[0] = rsqrtf(total_sq / float(k) + 1e-5f);
-    }
+    if (tid == 0)
+        wave_sq[0] = rsqrtf(((wave_sq[0] + wave_sq[1]) + wave_sq[2] + wave_sq[3]) / float(k) +
+                            1e-5f);
     __syncthreads();
 
     float inv_rms = wave_sq[0];

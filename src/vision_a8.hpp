@@ -32,9 +32,13 @@ __global__ void quantize32(const float4 *x, unsigned *a, float2 *params, int row
     int i = blockIdx.x * 256 + threadIdx.x;
     int g = i / 8, lane = i % 8, j = (g % groups) * rows + g / groups;
     float4 v = x[i];
+    v.x = isfinite(v.x) ? v.x : 0.0f;
+    v.y = isfinite(v.y) ? v.y : 0.0f;
+    v.z = isfinite(v.z) ? v.z : 0.0f;
+    v.w = isfinite(v.w) ? v.w : 0.0f;
     float peak = fmaxf(fmaxf(fabsf(v.x),fabsf(v.y)), fmaxf(fabsf(v.z),fabsf(v.w)));
     for (int d = 4; d; d /= 2) peak = fmaxf(peak, __shfl_xor(peak, d, 8));
-    float inv = peak > 0 ? 127.f / peak : 0.f;
+    float inv = isfinite(peak) && peak > 0.0f ? 127.f / peak : 0.f;
     int p = __float2int_rn(v.x * inv), q = __float2int_rn(v.y * inv);
     int r = __float2int_rn(v.z * inv), s = __float2int_rn(v.w * inv);
     a[8*j+lane] = (p & 255) | ((q & 255) << 8) | ((r & 255) << 16) | (unsigned(s) << 24);

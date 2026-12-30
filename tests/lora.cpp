@@ -73,6 +73,32 @@ int main() {
         }));
     }
 
+    // 4b. Truncated/unknown-field PEFT safetensors headers throw std::runtime_error.
+    {
+        const std::string cfg =
+            R"({"base_model_name_or_path": "meta-models/Muse-Glimmer-1.5-30B", "peft_type": "LORA", "bias": "none", "use_dora": false, "use_rslora": false, "fan_in_fan_out": false, "lora_alpha": 8, "r": 8, "target_modules": ["o_proj", "down_proj"]})";
+        auto make_bytes = [](const std::string &hdr) {
+            std::vector<uint8_t> b;
+            push_u64(b, hdr.size());
+            b.insert(b.end(), hdr.begin(), hdr.end());
+            return b;
+        };
+        auto throws_runtime = [&](std::vector<uint8_t> &b) {
+            try {
+                (void)detail_lora::parse_peft_bytes(b.data(), b.size(), cfg, "meepen", "rev", "sha");
+            } catch (const std::runtime_error &) {
+                return true;
+            }
+            return false;
+        };
+        // Missing ']' in shape: header ends inside the array parser.
+        auto truncated = make_bytes(R"({"base_model.model.model.language_model.layers.0.self_attn.o_proj.lora_A.weight": {"dtype": "F32", "shape": [8, 4096)" );
+        assert(throws_runtime(truncated));
+        // Unknown tensor field rejected.
+        auto unknown = make_bytes(R"({"base_model.model.model.language_model.layers.0.self_attn.o_proj.lora_A.weight": {"dtype": "F32", "bogus": 1, "shape": [8, 4096], "data_offsets": [0, 32768]}})" );
+        assert(throws_runtime(unknown));
+    }
+
     // 5. Real pinned adapters verification when downloaded in .local/adapters
     std::filesystem::path adir(".local/adapters");
     if (std::filesystem::exists(adir / "AtomicChat") &&

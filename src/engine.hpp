@@ -454,7 +454,8 @@ public:
     MuseEngine(const std::string &mi50_path, int capacity, int chunk,
                bool verify_tensor_sha = false, KvMode kv_mode = KvMode::GlobalQ4,
                bool adaptive_split_k = false, bool direct_io = false,
-               size_t kv_cache_vram_bytes = 0)
+               size_t kv_cache_vram_bytes = 0,
+               ExtraVramBudget extra_budget = {})
         : plan_(capacity, chunk), kv_mode_(kv_mode), adaptive_split_k_(adaptive_split_k),
           prefix_(plan_) {
         auto t0 = std::chrono::steady_clock::now();
@@ -534,8 +535,10 @@ public:
         }
 
         size_t total_w = checked_add(align_up(w_cursor, 256), align_up(n_cursor, 256));
+        ExtraVramBudget budget = extra_budget;
+        budget.staging_bytes = std::max<size_t>(budget.staging_bytes, size_t(64) << 20);
         ws_ = WorkspacePlan::create(plan_, total_w, kv_mode_, 256ULL << 20, 1,
-                                    kv_cache_vram_bytes);
+                                    kv_cache_vram_bytes, budget);
         ws_.check_vram(free_vram);
 
         d_weights_.allocate(align_up(w_cursor, 256));
@@ -798,7 +801,7 @@ public:
             hipLaunchKernelGGL(embed_lookup_lora_norm, dim3(m), dim3(256), 0, stream_.handle,
                                embed_codes_, embed_meta_, d_ids, lora_->embed_a(),
                                lora_->embed_b_t(), lora_->rank(), lora_scale_, m,
-                               int(WorkspacePlan::kHidden), d_x);
+                               int(WorkspacePlan::kHidden), vocab, d_x);
         } else {
             hipLaunchKernelGGL(embed_lookup_norm, dim3(m), dim3(256), 0, stream_.handle,
                                embed_codes_, embed_meta_, d_ids, m, int(WorkspacePlan::kHidden),
@@ -978,7 +981,7 @@ public:
                                    d_norm, d_sx, d_a8, d_sums);
             }
 
-            if (fuse_gate_up_ && m % 64 == 0 && !verify && !lora_) {
+            if (fuse_gate_up_ && m % 64 == 0 && !verify) {
                 launch_gate_swiglu(stream_.handle, lw.gate_up_codes, lw.gate_up_meta,
                                    reinterpret_cast<const uint32_t *>(d_a8), d_sums, d_sx, m, d_swiglu);
                 hipLaunchKernelGGL(batched_swiglu_a8<true>, dim3(m), 256, 0, stream_.handle,
@@ -1397,7 +1400,7 @@ public:
                 hipLaunchKernelGGL(embed_lookup_lora_norm, dim3(1), dim3(256), 0, stream_.handle,
                                    embed_codes_, embed_meta_, sv.decode_tok, lora_->embed_a(),
                                    lora_->embed_b_t(), lora_->rank(), lora_scale_, 1,
-                                   int(WorkspacePlan::kHidden), sv.x);
+                                   int(WorkspacePlan::kHidden), vocab, sv.x);
             } else {
                 hipLaunchKernelGGL(embed_lookup_norm, dim3(1), dim3(256), 0, stream_.handle,
                                    embed_codes_, embed_meta_, sv.decode_tok, 1,
@@ -1425,7 +1428,7 @@ public:
                                    num_blocks, sv.out_id, nullptr);
             });
         } else {
-            run(DecodeOp::LmHead, 4, [&] {
+            run(DecodeOp::LmHead, sampler.top_k == 0 ? 5 : 4, [&] {
                 launch_projection<kProjectionRows>(
                     stream_.handle, lm_head_codes_, lm_head_meta_,
                     reinterpret_cast<const uint32_t *>(sv.a8), WorkspacePlan::kHidden / 4, sv.sums,
@@ -1811,7 +1814,7 @@ public:
                 hipLaunchKernelGGL(embed_lookup_lora_norm, dim3(1), dim3(256), 0, stream_.handle,
                                    embed_codes_, embed_meta_, sv.decode_tok, lora_->embed_a(),
                                    lora_->embed_b_t(), lora_->rank(), lora_scale_, 1,
-                                   int(WorkspacePlan::kHidden), sv.x);
+                                   int(WorkspacePlan::kHidden), vocab, sv.x);
             } else {
                 hipLaunchKernelGGL(embed_lookup_norm, dim3(1), dim3(256), 0, stream_.handle,
                                    embed_codes_, embed_meta_, sv.decode_tok, 1,

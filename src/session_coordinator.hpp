@@ -15,6 +15,7 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -179,57 +180,106 @@ inline uint64_t parse_strict_u64(const std::string &val, const char *label) {
 }
 
 inline std::vector<int> parse_ids(const std::string &s) {
+    if (s.empty())
+        throw std::invalid_argument("empty token ID list");
     std::vector<int> ids;
     std::stringstream ss(s);
     std::string item;
     while (std::getline(ss, item, ',')) {
         const auto first = item.find_first_not_of(" \t\r\n");
         if (first == std::string::npos)
-            continue;
+            throw std::invalid_argument("empty item in token ID list");
         const auto last = item.find_last_not_of(" \t\r\n");
-        auto trimmed = item.substr(first, last - first + 1);
-        ids.push_back(parse_strict_int(trimmed, "token ID"));
+        ids.push_back(parse_strict_int(item.substr(first, last - first + 1), "token ID"));
     }
     if (ids.empty())
         throw std::invalid_argument("empty token ID list");
     return ids;
 }
 
-// The internal protocol is a flat object with numeric fields, safe identifiers
-// and one ID array. A quoted value equal to a key is not a field name.
-inline size_t json_value_pos(const std::string &line, const char *key) {
-    auto pat = std::string("\"") + key + "\"";
-    for (size_t pos = 0; (pos = line.find(pat, pos)) != std::string::npos;) {
-        pos += pat.size();
-        auto colon = line.find_first_not_of(" \t\r", pos);
-        if (colon != std::string::npos && line[colon] == ':')
-            return line.find_first_not_of(" \t\r", colon + 1);
+// Single-pass flat JSON object parser: respects strings/escapes and ,/: boundaries,
+// rejects duplicates and malformed syntax. Returns raw values (strings keep quotes).
+inline std::map<std::string, std::string> parse_flat_json(const std::string &line) {
+    size_t i = line.find_first_not_of(" \t\r\n");
+    if (i == std::string::npos || line[i++] != '{')
+        throw std::invalid_argument("malformed JSON object");
+    std::map<std::string, std::string> out;
+    auto skip_ws = [&] { while (i < line.size() && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r' || line[i] == '\n')) ++i; };
+    auto parse_str = [&]() -> std::string {
+        if (i >= line.size() || line[i] != '"') throw std::invalid_argument("expected JSON string");
+        size_t start = i++;
+        while (i < line.size()) {
+            char c = line[i++];
+            if (c == '\\') { if (i < line.size()) ++i; }
+            else if (c == '"') return line.substr(start, i - start);
+        }
+        throw std::invalid_argument("unterminated JSON string");
+    };
+    skip_ws();
+    if (i < line.size() && line[i] == '}') { ++i; skip_ws(); if (i != line.size()) throw std::invalid_argument("trailing data after JSON object"); return out; }
+    while (true) {
+        skip_ws();
+        std::string key = parse_str();
+        if (key.size() < 2 || key.front() != '"' || key.back() != '"')
+            throw std::invalid_argument("invalid JSON key");
+        key = key.substr(1, key.size() - 2);
+        if (out.count(key)) throw std::invalid_argument("duplicate JSON key: " + key);
+        skip_ws();
+        if (i >= line.size() || line[i++] != ':') throw std::invalid_argument("expected ':' in JSON object");
+        skip_ws();
+        if (i >= line.size()) throw std::invalid_argument("missing JSON value");
+        std::string value;
+        if (line[i] == '"') value = parse_str();
+        else if (line[i] == '[' || line[i] == '{') {
+            char open = line[i], close = open == '[' ? ']' : '}';
+            size_t depth = 0; size_t start = i;
+            while (i < line.size()) { char c = line[i++]; if (c == '\\') { if (i < line.size()) ++i; } else if (c == '"') { while (i < line.size() && line[i] != '"') { if (line[i] == '\\' && i + 1 < line.size()) ++i; ++i; } if (i < line.size()) ++i; } else if (c == open) ++depth; else if (c == close) { if (--depth == 0) break; } }
+            if (depth != 0) throw std::invalid_argument("unterminated JSON array/object");
+            value = line.substr(start, i - start);
+        } else {
+            size_t start = i;
+            while (i < line.size() && line[i] != ',' && line[i] != '}' && line[i] != ' ' && line[i] != '\t' && line[i] != '\r' && line[i] != '\n') ++i;
+            if (i == start) throw std::invalid_argument("empty JSON value");
+            value = line.substr(start, i - start);
+        }
+        out.emplace(std::move(key), std::move(value));
+        skip_ws();
+        if (i >= line.size()) throw std::invalid_argument("unterminated JSON object");
+        if (line[i] == ',') { ++i; skip_ws(); if (i < line.size() && line[i] == '}') throw std::invalid_argument("trailing comma in JSON object"); continue; }
+        if (line[i] == '}') { ++i; break; }
+        throw std::invalid_argument("expected ',' or '}' in JSON object");
     }
-    return std::string::npos;
+    skip_ws();
+    if (i != line.size()) throw std::invalid_argument("trailing data after JSON object");
+    return out;
+}
+
+inline std::optional<std::string> json_field_raw(const std::string &line, const char *key) {
+    auto fields = parse_flat_json(line);
+    auto it = fields.find(key);
+    return it == fields.end() ? std::nullopt : std::optional<std::string>(it->second);
 }
 
 inline std::vector<int> extract_json_int_array(const std::string &line, const char *key) {
-    auto lb = json_value_pos(line, key);
-    if (lb == std::string::npos || line[lb] != '[')
+    auto raw = json_field_raw(line, key);
+    if (!raw || raw->front() != '[' || raw->back() != ']')
         throw std::invalid_argument("missing or invalid token array");
-    auto rb = line.find(']', lb);
-    if (rb == std::string::npos)
-        throw std::invalid_argument("missing or invalid token array");
-    return parse_ids(line.substr(lb + 1, rb - lb - 1));
+    return parse_ids(raw->substr(1, raw->size() - 2));
 }
 
 inline bool extract_json_number_str(const std::string &line, const char *key, std::string &out) {
-    auto s = json_value_pos(line, key);
-    if (s == std::string::npos)
-        return false;
-    size_t e = s;
-    while (e < line.size() && line[e] != ',' && line[e] != '}' && line[e] != ' ' &&
-           line[e] != '\t' && line[e] != '\r' && line[e] != '\n')
-        ++e;
-    if (e <= s)
-        return false;
-    out = line.substr(s, e - s);
+    auto raw = json_field_raw(line, key);
+    if (!raw) return false;
+    out = *raw;
     return true;
+}
+
+inline std::optional<bool> json_bool_field(const std::string &line, const char *key) {
+    auto raw = json_field_raw(line, key);
+    if (!raw) return std::nullopt;
+    if (*raw == "true") return true;
+    if (*raw == "false") return false;
+    throw std::invalid_argument(std::string("invalid boolean for ") + key);
 }
 
 // --serve permits '.' for direct CLI/script callers; the HTTP gateway restricts tighter.
@@ -259,12 +309,42 @@ struct ServeRequest {
     bool seeded = false;
 };
 
+inline std::optional<std::string> json_field_from(const std::map<std::string, std::string> &fields, const char *key) {
+    auto it = fields.find(key);
+    return it == fields.end() ? std::nullopt : std::optional<std::string>(it->second);
+}
+inline std::vector<int> extract_json_int_array_from(const std::map<std::string, std::string> &fields, const char *key) {
+    auto raw = json_field_from(fields, key);
+    if (!raw || raw->front() != '[' || raw->back() != ']')
+        throw std::invalid_argument("missing or invalid token array");
+    return parse_ids(raw->substr(1, raw->size() - 2));
+}
+inline bool extract_json_number_str_from(const std::map<std::string, std::string> &fields, const char *key, std::string &out) {
+    auto raw = json_field_from(fields, key);
+    if (!raw) return false;
+    out = *raw;
+    return true;
+}
+inline std::optional<bool> json_bool_field_from(const std::map<std::string, std::string> &fields, const char *key) {
+    auto raw = json_field_from(fields, key);
+    if (!raw) return std::nullopt;
+    if (*raw == "true") return true;
+    if (*raw == "false") return false;
+    throw std::invalid_argument(std::string("invalid boolean for ") + key);
+}
+inline bool get_field_from(const std::map<std::string, std::string> &fields, const char *key, std::string &out) {
+    auto raw = json_field_from(fields, key);
+    if (!raw) return false;
+    out = *raw;
+    return true;
+}
 inline ServeRequest parse_serve_request(const std::string &line, int default_max_tokens,
                                         const SamplerConfig &default_sampler) {
+    const auto fields = parse_flat_json(line);
     ServeRequest req{};
     auto field = [&](const char *key, std::string fallback) {
         std::string raw;
-        if (!extract_json_number_str(line, key, raw))
+        if (!extract_json_number_str_from(fields, key, raw))
             return fallback;
         return validate_serve_id(raw);
     };
@@ -272,16 +352,18 @@ inline ServeRequest parse_serve_request(const std::string &line, int default_max
     req.session_id = field("session_id", "default");
     req.request_id = field("request_id", "");
     req.clear_cache = field("clear_cache", "");
+    // Token-ack handling uses the poll-based ack_reader when provided, else
+    // the legacy istream fallback below.
     std::string val;
-    req.trace_layers = extract_json_number_str(line, "trace_layers", val) && val == "true";
-    req.stream = extract_json_number_str(line, "stream", val) && val == "true";
-    req.token_ack = req.stream && extract_json_number_str(line, "token_ack", val) && val == "true";
-    req.reset = extract_json_number_str(line, "reset", val) && val == "true";
+    req.trace_layers = json_bool_field_from(fields, "trace_layers").value_or(false);
+    req.stream = json_bool_field_from(fields, "stream").value_or(false);
+    req.token_ack = req.stream && json_bool_field_from(fields, "token_ack").value_or(false);
+    req.reset = json_bool_field_from(fields, "reset").value_or(false);
     if (!req.clear_cache.empty())
         return req;
-    req.ids = extract_json_int_array(line, "ids");
-    const bool framed = extract_json_number_str(line, "rgb_frames", val);
-    if (framed || extract_json_number_str(line, "rgb", val)) {
+    req.ids = extract_json_int_array_from(fields, "ids");
+    const bool framed = extract_json_number_str_from(fields, "rgb_frames", val);
+    if (framed || extract_json_number_str_from(fields, "rgb", val)) {
         constexpr size_t frame = 448 * 448 * 3 * 2;
         constexpr size_t max_hex = 2 * vision::max_images * (4 + vision::max_tokens * vision::token_bytes);
         if (val.size() <= 2 || val.size() % 2 || val.size() > max_hex + 2 ||
@@ -293,7 +375,7 @@ inline ServeRequest parse_serve_request(const std::string &line, int default_max
             if (c >= 'a' && c <= 'f') return c - 'a' + 10;
             throw std::invalid_argument("invalid RGB hex");
         };
-        req.rgb.reserve((val.size() - 2) / 2);
+        req.rgb.reserve((val.size() - 2) / 2 + (framed ? 0 : 4 * ((val.size() - 2) / frame)));
         for (size_t i = 1; i < val.size() - 1; i += 2) {
             if (!framed && (i-1) % frame == 0)
                 req.rgb.insert(req.rgb.end(), {16, 0, 16, 0});
@@ -302,16 +384,16 @@ inline ServeRequest parse_serve_request(const std::string &line, int default_max
         (void)vision::frames(req.rgb);
     }
     req.max_tokens = default_max_tokens;
-    if (extract_json_number_str(line, "max_tokens", val))
+    if (extract_json_number_str_from(fields, "max_tokens", val))
         req.max_tokens = parse_strict_int(val, "max_tokens");
     req.sampler = default_sampler;
-    if (extract_json_number_str(line, "temp", val))
+    if (extract_json_number_str_from(fields, "temp", val))
         req.sampler.temperature = parse_strict_float(val, "temp");
-    if (extract_json_number_str(line, "top_k", val))
+    if (extract_json_number_str_from(fields, "top_k", val))
         req.sampler.top_k = parse_strict_int(val, "top_k");
-    if (extract_json_number_str(line, "top_p", val))
+    if (extract_json_number_str_from(fields, "top_p", val))
         req.sampler.top_p = parse_strict_float(val, "top_p");
-    req.seeded = extract_json_number_str(line, "seed", val);
+    req.seeded = extract_json_number_str_from(fields, "seed", val);
     if (req.seeded)
         req.sampler.seed = parse_strict_u64(val, "seed");
     if (!std::isfinite(req.sampler.temperature) || !std::isfinite(req.sampler.top_p))
@@ -453,7 +535,14 @@ class SessionCoordinator {
 
     bool handle_line(const std::string &line, std::ostream &out, std::ostream &err,
                      const std::function<bool()> &is_cancelled = {},
-                     std::istream *acks = nullptr) {
+                     std::istream *acks = nullptr,
+                     const std::function<bool(std::string &)> &ack_reader = nullptr) {
+        std::string parsed_request_id;
+        try {
+            auto fields = parse_flat_json(line);
+            if (auto it = fields.find("request_id"); it != fields.end())
+                parsed_request_id = validate_serve_id(it->second);
+        } catch (...) { /* error path below reports generically */ }
         if (line.find_first_not_of(" \t\r") == std::string::npos)
             return false;
         auto cancelled = [&] { return is_cancelled && is_cancelled(); };
@@ -465,7 +554,7 @@ class SessionCoordinator {
         try {
             const ServeRequest req =
                 parse_serve_request(line, cfg_.default_max_tokens, cfg_.default_sampler);
-            if (req.token_ack && !acks)
+            if (req.token_ack && !acks && !ack_reader)
                 throw std::invalid_argument("no token acknowledgement stream");
             InferenceTrace trace(cfg_.trace_layers || req.trace_layers, req.request_id);
             if (!req.clear_cache.empty()) {
@@ -582,7 +671,10 @@ class SessionCoordinator {
                 // The gateway alone can recognize text stops across tokenizer boundaries.
                 if (req.token_ack) {
                     std::string ack;
-                    if (!std::getline(*acks, ack) || ack == "stop") return false;
+                    bool ok = ack_reader ? ack_reader(ack) : (acks && std::getline(*acks, ack));
+                    if (ok && cancelled()) return false;
+                    if (!ok) return false;
+                    if (ack == "stop") return false;
                     if (ack != "next") throw std::invalid_argument("invalid token acknowledgement");
                 }
                 return !cancelled();
@@ -677,9 +769,7 @@ class SessionCoordinator {
                 saved_ = 0;
             }
             err << "request failed: " << e.what() << '\n';
-            out << "{\"error\":\""
-                << (cancelled() ? "cancelled" : "invalid request or generation failure") << "\"}"
-                << std::endl;
+            out << "{\"error\":\"" << (cancelled() ? "cancelled" : "invalid request or generation failure") << "\"" << (parsed_request_id.empty() ? "" : ",\"request_id\":\"" + parsed_request_id + "\"") << "}" << std::endl;
             return true;
         }
     }

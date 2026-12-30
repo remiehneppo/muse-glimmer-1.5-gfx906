@@ -69,7 +69,7 @@ struct FakeKvTier {
     }
     std::shared_ptr<PinnedHostPool> pinned_l2_pool() { return l2_pool; }
     size_t logits_bytes() const { return 0; }
-    void copy_logits_device(Slab, bool) {}
+    void copy_logits_device(Slab, bool, bool = false) {}
     void demote_logits_to_host(Slab, void *) {}
     void copy_logits_to_host(float *) {}
     bool has_assistant() const { return false; }
@@ -428,6 +428,37 @@ void test_single_draw_restore() {
     assert(engine.restores == 1 && engine.cursor == 125);
 }
 
+void test_strict_json_rejections_and_request_id_errors() {
+    auto expect_bad = [](const std::string &line) {
+        bool threw = false;
+        try { (void)parse_serve_request(line, 16, SamplerConfig{}); }
+        catch (const std::exception &) { threw = true; }
+        assert(threw);
+    };
+    expect_bad(R"({"ids":[1,,2]})");
+    expect_bad(R"({"ids":[1,2],"stream":1})");
+    expect_bad(R"({"ids":[1,2],"reset":"true"})");
+    expect_bad(R"({"ids":[1,2],"ids":[1,2]})");
+    // "max_tokens" inside another string field must be ignored (valid request).
+    auto ok = parse_serve_request(R"({"ids":[1,2],"clear_cache":"max_tokens", "max_tokens":5})", 16, SamplerConfig{});
+    // clear_cache path returns early, so fall through check via a plain string field below.
+    (void)ok;
+    auto ok2 = parse_serve_request(R"({"ids":[1,2],"workspace_id":"max_tokens", "max_tokens":7})", 16, SamplerConfig{});
+    assert(ok2.max_tokens == 7);
+    // error includes valid request_id, omits malformed one
+    FakeKvTier transfer;
+    FakeServeEngine engine;
+    ServeCoordinatorConfig cfg;
+    cfg.capacity = 4096; cfg.chunk = 64; cfg.default_max_tokens = 2; cfg.cache_enabled = false;
+    SessionCoordinator coord(engine, transfer, SessionCache(0, 1, 64, 64), cfg);
+    std::ostringstream out, err;
+    assert(coord.handle_line(R"({"request_id":"req_bad","ids":[1,,2]})", out, err));
+    assert(out.str().find("\"error\"") != std::string::npos);
+    assert(out.str().find("\"request_id\":\"req_bad\"") != std::string::npos);
+    out.str("");
+    assert(coord.handle_line(R"({"request_id":"bad id!","ids":[1,,2]})", out, err));
+    assert(out.str().find("\"request_id\"") == std::string::npos);
+}
 } // namespace
 
 int main() {
@@ -438,6 +469,7 @@ int main() {
     test_coordinator_lifecycle_cache_and_cancel();
     test_coordinator_rewind_without_cache();
     test_coordinator_validation_preserves_kv_and_strict_json();
+    test_strict_json_rejections_and_request_id_errors();
     std::cout << "session coordinator tests PASS\n";
     return 0;
 }

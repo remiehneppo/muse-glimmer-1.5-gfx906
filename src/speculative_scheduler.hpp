@@ -238,7 +238,9 @@ class DraftCosts {
                 best = c;
         }
         auto current = b.active;
-        if (current.block > max_block || (current.source == DraftSource::Assistant && !assistant) ||
+        if (current.block > max_block ||
+            ((current.source == DraftSource::Assistant || current.source == DraftSource::Probabilistic) &&
+             !assistant) ||
             (current.source == DraftSource::Lookup && available < current.block - 1))
             current = {};
         return b.cost(best) <= .95 * b.cost(current) ? best : current;

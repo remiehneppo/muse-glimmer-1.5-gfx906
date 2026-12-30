@@ -85,8 +85,8 @@ inline float host_f16_to_f32(uint16_t h) {
 inline void kv_q4_quantize_group(const float x[kKvQ4GroupSize], KvQ4Group &out) {
     float lo = x[0], hi = x[0];
     for (int i = 1; i < kKvQ4GroupSize; ++i) {
-        lo = std::min(lo, x[i]);
-        hi = std::max(hi, x[i]);
+        lo = std::fmin(lo, x[i]);
+        hi = std::fmax(hi, x[i]);
     }
     if (!std::isfinite(lo) || !std::isfinite(hi)) {
         lo = 0.0f;

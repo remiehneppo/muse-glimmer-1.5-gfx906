@@ -94,7 +94,7 @@ __global__ void logits_argmax_stage1(const float *logits, int n, float *block_va
     }
 }
 
-// GPU top-K (K <= 64) block reduction stage 1: Grid (NumBlocks <= 128), Block 256.
+// GPU top-K (K <= 64) block reduction stage 1: Grid (NumBlocks <= 64), Block 256.
 // Each block emits K descending candidates into out_vals/out_ids.
 template <int MaxK, bool ApplySoftcap = false>
 __global__ void topk_stage1(const float *logits, int n, int top_k, float *out_vals,
@@ -183,7 +183,7 @@ __global__ void topk_topp_sample_stage2(const float *cand_vals, const int32_t *c
     int count = 0;
     for (int idx = tid; idx < total_cands && count < kMaxPerThread; idx += 256) {
         float v = cand_vals[idx];
-        t_vals[count][tid] = isfinite(v) ? v : -FLT_MAX;
+        t_vals[count][tid] = isfinite(v) ? v : -INFINITY;
         t_ids[count][tid] = cand_ids[idx];
         ++count;
     }
@@ -232,8 +232,20 @@ __global__ void topk_topp_sample_stage2(const float *cand_vals, const int32_t *c
     }
 
     if (tid == 0) {
+        auto write_fallback = [&](int32_t fallback_id) {
+            if (batch) {
+                auto &p = batch->p[row];
+                p.ids[0] = fallback_id;
+                p.mass[0] = 1.0;
+                for (int i = 1; i < 64; ++i) {
+                    p.ids[i] = -1;
+                    p.mass[i] = 0.0;
+                }
+            }
+        };
         if (top_ids[0] == INT32_MAX || !isfinite(top_vals[0])) {
             *out_id = 0;
+            write_fallback(0);
             return;
         }
         float max_v = top_vals[0];
@@ -251,6 +263,7 @@ __global__ void topk_topp_sample_stage2(const float *cand_vals, const int32_t *c
         }
         if (valid_k == 0 || !(sum_e > 0.0f)) {
             *out_id = (top_ids[0] >= 0 && top_ids[0] != INT32_MAX) ? top_ids[0] : 0;
+            write_fallback(*out_id);
             return;
         }
         float inv_sum = 1.0f / sum_e;
@@ -377,6 +390,11 @@ __launch_bounds__(256)
 __global__ void full_vocab_pick_stage2(const float *logits, int n, float top_p,
                                        const float *weights, uint64_t *rng_state, int32_t *out_id) {
     int t = threadIdx.x;
+    if (n <= 0) {
+        if (t == 0)
+            *out_id = 0;
+        return;
+    }
     __shared__ double partial[256];
     __shared__ double draw;
     __shared__ int winner;
@@ -388,7 +406,7 @@ __global__ void full_vocab_pick_stage2(const float *logits, int n, float top_p,
     if (top_p < 1.f && total > 0) {
         double threshold = top_p * total;
         // Leading one bits in ~id are common to every candidate.
-        int id_bits = 32 - __clz(unsigned(n));
+        int id_bits = (n > 1) ? (32 - __clz(unsigned(n - 1))) : 0;
         for (int bit = 63; bit >= 0; --bit) {
             uint64_t trial = cutoff | (uint64_t(1) << bit);
             if (bit < 32 && bit >= id_bits) {
@@ -431,12 +449,13 @@ __global__ void full_vocab_pick_stage2(const float *logits, int n, float top_p,
     __syncthreads();
     if (t == winner) {
         double remaining = draw;
+        bool positive_draw = draw > 0.0;
         int selected = 0;
         for (int i = t; i < n; i += 256) {
             if (weights[i] > 0 && nucleus_key(logits[i], i) >= cutoff) {
                 selected = i;
                 remaining -= weights[i];
-                if (remaining < 0)
+                if (remaining < 0.0 || (positive_draw && remaining <= 0.0))
                     break;
             }
         }

@@ -61,6 +61,8 @@ struct SpecSamples {
 };
 
 __device__ inline uint64_t next_target_state(uint64_t s) {
+    if (!s)
+        s = 0x9e3779b97f4a7c15ULL;
     s ^= s >> 12;
     s ^= s << 25;
     return s ^ (s >> 27);
@@ -79,6 +81,7 @@ __device__ inline double auxiliary_draw(uint64_t state, uint64_t domain) {
     return uniform53(z ^ (z >> 31));
 }
 
+__launch_bounds__(64)
 __global__ void prepare_spec_samples(SpecSamples *buf, const uint64_t *rng, float temp) {
     int i = threadIdx.x;
     if (i >= 16)
@@ -96,8 +99,11 @@ __global__ void prepare_spec_samples(SpecSamples *buf, const uint64_t *rng, floa
 
 // Each wave handles one conditional row. Rows following the first rejection
 // are discarded. The final row already contains the target bonus draw.
+__launch_bounds__(64)
 __global__ void reject_drafts(SpecSamples *buf, const int *drafts, int *preds) {
     int i = blockIdx.x, lane = threadIdx.x;
+    if (lane >= 64)
+        return;
     const auto &p = buf->p[i];
     const auto &q = buf->q[i];
     double px = p.mass[lane];
@@ -135,10 +141,12 @@ __global__ void reject_drafts(SpecSamples *buf, const int *drafts, int *preds) {
 
 // Append the first mismatch index to the result vector. The host needs only
 // the anchor and accepted predictions to reconstruct the committed prefix.
+__launch_bounds__(64)
 __global__ void matching_prefix(const SpecSamples *buf, const int *drafts, int *preds, int rows,
                                 bool probabilistic) {
     int i = threadIdx.x;
-    bool mismatch = i < rows - 1 && !(probabilistic ? buf->accepted[i] : preds[i] == drafts[i]);
+    bool mismatch = i < 16 && i < rows - 1 &&
+                    !(probabilistic ? buf->accepted[i] : preds[i] == drafts[i]);
     auto mask = __ballot(mismatch);
     if (!i)
         preds[rows] = mask ? __ffsll(mask) - 1 : rows - 1;

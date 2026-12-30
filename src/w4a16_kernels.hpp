@@ -97,6 +97,8 @@ __device__ __forceinline__ F16x2 cvt_pk_f16(float a, float b) {
     return __builtin_bit_cast(F16x2, __builtin_amdgcn_cvt_pkrtz(a, b));
 }
 
+// Precondition: converted values must be representable in FP16 (|x| <= 65504);
+// callers pass RMSNorm'd / bounded inputs.
 __device__ __forceinline__ F16x2 pk_bf16_to_f16x2(uint32_t x2) {
     return cvt_pk_f16(__uint_as_float(x2 << 16), __uint_as_float(x2 & 0xffff0000u));
 }
@@ -593,9 +595,14 @@ template <bool OutBf16, unsigned Rows = 1, bool FastF16Dequant = false>
 inline void launch_w4a16_projection(hipStream_t stream, const uint32_t *codes, const Params *params,
                                     const uint16_t *x_bf16, unsigned stride_x, unsigned m,
                                     unsigned n, unsigned k, void *out, unsigned stride_out) {
+    if (!(m > 0u && n > 0u && k > 0u && (k % 256u) == 0u))
+        throw std::invalid_argument("launch_w4a16_projection: invalid dimensions");
     unsigned groups = k / 256;
+    bool fast_ok = (stride_x % 8u) == 0u &&
+                   (reinterpret_cast<uintptr_t>(x_bf16) & 15u) == 0u &&
+                   (reinterpret_cast<uintptr_t>(codes) & 15u) == 0u;
     if constexpr (Rows == kProjectionRows) {
-        if (m > 0u && m <= 16u && (n % 32u) == 0u && (k % 256u) == 0u) {
+        if (fast_ok && m > 0u && m <= 16u && (n % 32u) == 0u && (k % 256u) == 0u) {
             if (m <= 4u) {
                 hipLaunchKernelGGL(HIP_KERNEL_NAME(w4a16_splitg_fdot2<4, 32, 1, 2, 4, 4, OutBf16, true, FastF16Dequant>),
                                    dim3(n / 32u), dim3(256), 0, stream, codes, params, x_bf16,
@@ -857,7 +864,11 @@ template <bool OutBf16>
 inline void launch_bf16_linear(hipStream_t stream, const uint16_t *w_bf16, const uint16_t *x_bf16,
                                unsigned stride_x, unsigned m, unsigned n, unsigned k, void *out,
                                unsigned stride_out) {
-    if (m > 0u && m <= 16u && (k % 256u) == 0u) {
+    if (!(m > 0u && n > 0u && k > 0u && (k % 256u) == 0u))
+        throw std::invalid_argument("launch_bf16_linear: invalid dimensions");
+    if (m > 0u && m <= 16u && (k % 256u) == 0u && (stride_x % 8u) == 0u &&
+        (reinterpret_cast<uintptr_t>(w_bf16) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(x_bf16) & 15u) == 0u) {
         constexpr unsigned rows_per_blk = 256u / 32u;
         dim3 grid((n + rows_per_blk - 1u) / rows_per_blk);
         dim3 block(256);

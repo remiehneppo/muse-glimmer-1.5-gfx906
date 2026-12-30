@@ -416,14 +416,20 @@ inline ParsedLoraHost parse_peft_bytes(const uint8_t *data, size_t len, const st
                 if (i >= hdr.size() || hdr[i++] != ':')
                     throw std::runtime_error("expected ':'");
                 skip_ws(hdr, i);
+                if (fk != "dtype" && fk != "shape" && fk != "data_offsets")
+                    throw std::runtime_error("unexpected tensor field: " + fk);
                 if (fk == "dtype") {
                     dtype = parse_json_str(hdr, i);
                 } else if (fk == "shape" || fk == "data_offsets") {
+                    if (i >= hdr.size())
+                        throw std::runtime_error("unexpected end of safetensors header");
                     if (hdr[i++] != '[')
                         throw std::runtime_error("expected '['");
                     std::vector<uint64_t> nums;
                     while (true) {
                         skip_ws(hdr, i);
+                        if (i >= hdr.size())
+                            throw std::runtime_error("unexpected end of safetensors header");
                         if (hdr[i] == ']') {
                             ++i;
                             break;

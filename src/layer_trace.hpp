@@ -2,15 +2,15 @@
 #include "hip_bench.hpp"
 #include "inference_trace.hpp"
 #include <cstdio>
-#include <memory>
 #include <sstream>
+#include <memory>
 
 namespace muse {
 // Record boundaries on the compute stream. Only wait at the end of the stack.
 // Reuse event handles across sequential passes; never record during graph capture.
 class LayerTrace {
     hipStream_t stream_;
-    Event *events_ = nullptr;
+    std::unique_ptr<Event[]> events_;
     const char *phase_;
     int pos_, rows_, count_;
     int submitted_ = 0;
@@ -27,13 +27,7 @@ class LayerTrace {
         : stream_(stream), phase_(phase), pos_(pos), rows_(rows), count_(count) {
         if (!InferenceTrace::current || pos < 0)
             return;
-        static thread_local std::unique_ptr<Event[]> pool;
-        static thread_local int capacity = 0;
-        if (capacity < count + 1) {
-            pool = std::make_unique<Event[]>(count + 1);
-            capacity = count + 1;
-        }
-        events_ = pool.get();
+        events_ = std::make_unique<Event[]>(count + 1);
         marker("layers_start");
         HIP(hipEventRecord(events_[0].handle, stream_));
     }
@@ -60,12 +54,15 @@ class LayerTrace {
         }
         line << "]}\n";
         std::fputs(line.str().c_str(), stderr);
-        events_ = nullptr;
+        events_.reset();
     }
 
     ~LayerTrace() {
-        if (events_)
-            marker("layers_aborted");
+        if (events_) {
+            if (InferenceTrace::current) marker("layers_aborted");
+            (void)hipStreamSynchronize(stream_);
+            events_.reset();
+        }
     }
 };
 } // namespace muse

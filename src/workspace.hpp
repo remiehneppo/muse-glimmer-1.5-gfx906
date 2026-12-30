@@ -43,8 +43,10 @@ struct ExtraVramBudget {
     size_t staging_bytes = 0;
     size_t assistant_bytes = 0;
     size_t sparse_bytes = 0;
+    size_t vision_bytes = 0;
+    size_t lora_bytes = 0;
     size_t total() const {
-        return checked_add(staging_bytes, checked_add(assistant_bytes, sparse_bytes));
+        return checked_add(staging_bytes, checked_add(assistant_bytes, checked_add(sparse_bytes, checked_add(vision_bytes, lora_bytes))));
     }
 };
 

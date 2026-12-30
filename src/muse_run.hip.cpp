@@ -4,7 +4,14 @@
 #include <algorithm>
 #include <cmath>
 #include <csignal>
+#include <cerrno>
+#include <poll.h>
+#include <signal.h>
+#include <unistd.h>
 #include <cstdint>
+#include <cstdlib>
+#include <climits>
+#include <pthread.h>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -24,6 +31,15 @@ KvMode parse_kv_mode(const std::string &s) {
     if (s == "q4")
         return KvMode::GlobalQ4;
     throw std::invalid_argument("unknown kv-mode: " + s);
+}
+
+int parse_strict_int_base0(const std::string &s, const char *label) {
+    if (s.empty()) throw std::invalid_argument(std::string("invalid ") + label);
+    char *end = nullptr; errno = 0;
+    long v = std::strtol(s.c_str(), &end, 0);
+    if (errno == ERANGE || end != s.c_str() + s.size() || v < INT_MIN || v > INT_MAX)
+        throw std::invalid_argument(std::string("invalid ") + label + ": " + s);
+    return int(v);
 }
 
 std::vector<std::pair<std::string, std::vector<int>>>
@@ -105,7 +121,7 @@ parse_prompts_file(const std::string &path) {
         if (c2 == std::string::npos || c2 == c1 + 1)
             throw std::invalid_argument("invalid prompt line (missing prefix_len): " + line);
         std::string name = line.substr(first, c1 - first);
-        int prefix_len = std::stoi(line.substr(c1 + 1, c2 - c1 - 1));
+        int prefix_len = parse_strict_int(line.substr(c1 + 1, c2 - c1 - 1), "prefix_len");
         auto ids = parse_ids(line.substr(c2 + 1));
         out.emplace_back(std::move(name), prefix_len, std::move(ids));
     }
@@ -213,19 +229,19 @@ int main(int argc, char **argv) {
                 return argv[++i];
             };
             if (arg == "--kv-cache-ram-mib")
-                ram_mib = std::stoi(need(arg.c_str()));
+                ram_mib = parse_strict_int(need(arg.c_str()), arg.c_str());
             else if (arg == "--kv-cache-vram-mib")
-                vram_mib = std::stoi(need(arg.c_str()));
+                vram_mib = parse_strict_int(need(arg.c_str()), arg.c_str());
             else if (arg == "--batch-slots")
-                batch_slots = std::stoi(need(arg.c_str()));
+                batch_slots = parse_strict_int(need(arg.c_str()), arg.c_str());
             else if (arg == "--kv-cache-max-sessions")
-                max_sessions = std::stoi(need(arg.c_str()));
+                max_sessions = parse_strict_int(need(arg.c_str()), arg.c_str());
             else if (arg == "--kv-cache-block-tokens")
-                block_tokens = std::stoi(need(arg.c_str()));
+                block_tokens = parse_strict_int(need(arg.c_str()), arg.c_str());
             else if (arg == "--kv-cache-checkpoint-tokens")
-                checkpoint_tokens = std::stoi(need(arg.c_str()));
+                checkpoint_tokens = parse_strict_int(need(arg.c_str()), arg.c_str());
             else if (arg == "--kv-cache-min-tokens")
-                min_tokens = std::stoi(need(arg.c_str()));
+                min_tokens = parse_strict_int(need(arg.c_str()), arg.c_str());
             else if (arg == "--kv-cache-policy") {
                 if (need(arg.c_str()) != "lru")
                     throw std::invalid_argument("expected lru");
@@ -261,7 +277,7 @@ int main(int argc, char **argv) {
             else if (arg == "--adapters-dir")
                 adapters_dir = need("--adapters-dir");
             else if (arg == "--adapter-strength")
-                adapter_strength = std::stof(need("--adapter-strength"));
+                adapter_strength = parse_strict_float(need("--adapter-strength"), "--adapter-strength");
             else if (arg == "--spec-draft-sampling")
                 draft_sampling = parse_draft_sampling(need("--spec-draft-sampling"));
             else if (arg == "--draft-block") {
@@ -271,7 +287,7 @@ int main(int argc, char **argv) {
                     draft_block = 16;
                     draft_adaptive = true;
                 } else {
-                    draft_block = std::stoi(val);
+                    draft_block = parse_strict_int(val, "--draft-block");
                     draft_adaptive = false;
                 }
             }
@@ -286,25 +302,25 @@ int main(int argc, char **argv) {
             } else if (arg == "--ids")
                 ids_str = need("--ids");
             else if (arg == "--max-tokens")
-                max_tokens = std::stoi(need("--max-tokens"));
+                max_tokens = parse_strict_int(need("--max-tokens"), "--max-tokens");
             else if (arg == "--capacity")
-                capacity = std::stoi(need("--capacity"));
+                capacity = parse_strict_int(need("--capacity"), "--capacity");
             else if (arg == "--chunk")
-                chunk = std::stoi(need("--chunk"));
+                chunk = parse_strict_int(need("--chunk"), "--chunk");
             else if (arg == "--probe-generation")
                 probe_generation = true;
             else if (arg == "--probe-prefill")
                 probe_prefill = true;
             else if (arg == "--probe-pos")
-                probe_pos = std::stoi(need("--probe-pos"));
+                probe_pos = parse_strict_int(need("--probe-pos"), "--probe-pos");
             else if (arg == "--temp")
-                requested_temp = std::stof(need("--temp"));
+                requested_temp = parse_strict_float(need("--temp"), "--temp");
             else if (arg == "--top-k")
-                top_k = std::stoi(need("--top-k"));
+                top_k = parse_strict_int(need("--top-k"), "--top-k");
             else if (arg == "--top-p")
-                top_p = std::stof(need("--top-p"));
+                top_p = parse_strict_float(need("--top-p"), "--top-p");
             else if (arg == "--seed")
-                seed = std::stoull(need("--seed"));
+                seed = parse_strict_u64(need("--seed"), "--seed");
             else if (arg == "--dump-dir")
                 dump_dir = need("--dump-dir");
             else if (arg == "--dump-dflash-trace")
@@ -346,7 +362,7 @@ int main(int argc, char **argv) {
             else if (arg == "--synthetic-cache-prefix")
                 synthetic_cache = true;
             else if (arg == "--verify-cache")
-                verify_cache_tokens = std::stoi(need("--verify-cache"));
+                verify_cache_tokens = parse_strict_int(need("--verify-cache"), "--verify-cache");
             else if (arg == "--serve")
                 serve = true;
             else if (arg == "--warmup")
@@ -358,27 +374,31 @@ int main(int argc, char **argv) {
             else if (arg == "--qk-int8")
                 qk_int8 = true;
             else if (arg == "--sparse-rows")
-                sparse_rows = std::stoi(need("--sparse-rows"));
+                sparse_rows = parse_strict_int(need("--sparse-rows"), "--sparse-rows");
             else if (arg == "--sparse-prefill") {
                 auto value = need("--sparse-prefill");
                 sparse_adaptive = value == "adaptive";
-                sparse_prefill = sparse_adaptive ? 256 : std::stoi(value);
+                sparse_prefill = sparse_adaptive ? 256 : parse_strict_int(value, "--sparse-prefill");
             } else if (arg == "--sparse-dense-mask")
-                sparse_dense_mask = std::stoi(need("--sparse-dense-mask"), nullptr, 0);
+                sparse_dense_mask = parse_strict_int_base0(need("--sparse-dense-mask"), "--sparse-dense-mask");
             else if (arg == "--audit-sparse-pos")
-                sparse_audit_pos = std::stoi(need("--audit-sparse-pos"));
+                sparse_audit_pos = parse_strict_int(need("--audit-sparse-pos"), "--audit-sparse-pos");
             else if (arg == "--fuse-gate-up")
                 fuse_gate_up = true;
             else if (arg == "--inv-compact")
                 inv_compact = true;
             else if (arg == "--inv-shift")
-                inv_shift = std::stoi(need("--inv-shift"));
+                inv_shift = parse_strict_int(need("--inv-shift"), "--inv-shift");
             else if (arg == "--no-graph")
                 no_graph = true;
             else
                 throw std::invalid_argument("unknown argument: " + arg);
         }
 
+        if (draft_block_set && !draft_adaptive && draft_block != 4 && draft_block != 8 && draft_block != 16)
+            throw std::invalid_argument("--draft-block must be adaptive, 4, 8, or 16");
+        if (draft_block_set && !draft_adaptive && chunk > 0 && draft_block > chunk)
+            throw std::invalid_argument("--draft-block must be <= --chunk");
         if (vram_matrix) {
             if (vram_mib < 0 || batch_slots < 1 || batch_slots > 8)
                 throw std::invalid_argument("invalid --kv-cache-vram-mib or --batch-slots");
@@ -392,7 +412,8 @@ int main(int argc, char **argv) {
                 for (KvMode kvm : {KvMode::Fp16, KvMode::GlobalQ4}) {
                     auto wp = WorkspacePlan::create(Plan(cap, std::min(chunk, cap)),
                                                     approx_weights, kvm, 256ULL << 20, batch_slots,
-                                                    size_t(vram_mib) << 20);
+                                                    size_t(vram_mib) << 20,
+                                                    ExtraVramBudget{64ULL << 20, !assistant_path.empty() ? 1900ULL << 20 : 0, sparse_prefill > 0 ? (64ULL << 20) : 0, !vision_path.empty() ? (2048ULL << 20) : 0, !adapter_name.empty() ? (64ULL << 20) : 0});
                     bool fits = wp.total_required_bytes() <= free_vram;
                     if (!first)
                         std::cout << ",";
@@ -479,10 +500,27 @@ int main(int argc, char **argv) {
             .tail_checkpoint = tail_checkpoint,
         };
 
-        if (serve)
-            std::signal(SIGUSR1, [](int) { cancelled = 1; });
+        if (serve) {
+            struct SigUsr1Handler { static void handle(int) { cancelled = 1; } };
+            struct sigaction sa{};
+            sa.sa_handler = &SigUsr1Handler::handle;
+            sa.sa_flags = 0;
+            sigemptyset(&sa.sa_mask);
+            if (sigaction(SIGUSR1, &sa, nullptr) != 0)
+                throw std::runtime_error("failed to install SIGUSR1 handler");
+            std::signal(SIGPIPE, SIG_IGN);
+            // Block SIGUSR1 before MuseEngine init so ROCm background threads inherit blocked mask.
+            sigset_t block_set; sigemptyset(&block_set); sigaddset(&block_set, SIGUSR1);
+            if (pthread_sigmask(SIG_BLOCK, &block_set, nullptr) != 0)
+                throw std::runtime_error("failed to block SIGUSR1");
+        }
         MuseEngine engine(model_path, capacity, chunk, verify_sha, kv_mode, adaptive_split_k,
-                          direct_io, size_t(vram_mib) << 20);
+                          direct_io, size_t(vram_mib) << 20,
+                          ExtraVramBudget{64ULL << 20,
+                                          !assistant_path.empty() ? 1900ULL << 20 : 0,
+                                          sparse_prefill > 0 ? (64ULL << 20) : 0,
+                                          !vision_path.empty() ? (2048ULL << 20) : 0,
+                                          !adapter_name.empty() ? (64ULL << 20) : 0});
         engine.set_attention_inv_shift(inv_shift, inv_compact);
         if (sparse_prefill < 0 || (sparse_dense_mask && !sparse_prefill) ||
             (sparse_rows != 4 && (!sparse_prefill || qk_int8)))
@@ -1329,10 +1367,73 @@ int main(int argc, char **argv) {
                              size_t(vram_mib) << 20),
                 cfg);
             std::string line;
-            while (std::getline(std::cin, line)) {
+            std::string stdin_buf;
+            auto read_stdin_line = [&]() -> bool {
+                while (true) {
+                    if (!stdin_buf.empty() && stdin_buf.find('\n') != std::string::npos) {
+                        auto nl = stdin_buf.find('\n');
+                        line = stdin_buf.substr(0, nl);
+                        stdin_buf.erase(0, nl + 1);
+                        if (!line.empty() && line.back() == '\r') line.pop_back();
+                        return true;
+                    }
+                    pollfd pfd{STDIN_FILENO, POLLIN, 0};
+                    int rc;
+                    do { rc = ::poll(&pfd, 1, -1); } while (rc < 0 && errno == EINTR);
+                    if (rc <= 0 || (pfd.revents & (POLLIN | POLLHUP | POLLERR)) == 0)
+                        return false;
+                    char buf[4096];
+                    ssize_t r;
+                    do { r = ::read(STDIN_FILENO, buf, sizeof(buf)); } while (r < 0 && errno == EINTR);
+                    if (r <= 0) return false;
+                    stdin_buf.append(buf, size_t(r));
+                    if (stdin_buf.find('\n') != std::string::npos) {
+                        auto nl = stdin_buf.find('\n');
+                        line = stdin_buf.substr(0, nl);
+                        stdin_buf.erase(0, nl + 1);
+                        if (!line.empty() && line.back() == '\r') line.pop_back();
+                        return true;
+                    }
+                }
+            };
+            auto ack_reader = [&](std::string &ack) -> bool {
+                while (!cancelled) {
+                    if (auto nl = stdin_buf.find('\n'); nl != std::string::npos) {
+                        ack = stdin_buf.substr(0, nl);
+                        stdin_buf.erase(0, nl + 1);
+                        if (!ack.empty() && ack.back() == '\r') ack.pop_back();
+                        return !cancelled;
+                    }
+                    pollfd pfd{STDIN_FILENO, POLLIN, 0};
+                    int rc = ::poll(&pfd, 1, -1);
+                    if (rc < 0 && errno == EINTR) {
+                        if (cancelled) return false;
+                        continue;
+                    }
+                    if (rc <= 0 || !(pfd.revents & POLLIN)) return false;
+                    char buf[4096];
+                    ssize_t r = ::read(STDIN_FILENO, buf, sizeof(buf));
+                    if (r < 0 && errno == EINTR) {
+                        if (cancelled) return false;
+                        continue;
+                    }
+                    if (r <= 0) return false;
+                    stdin_buf.append(buf, size_t(r));
+                }
+                return false;
+            };
+            // Unblock SIGUSR1 only on main thread right before --serve loop.
+            if (serve) {
+                sigset_t unblock_set; sigemptyset(&unblock_set); sigaddset(&unblock_set, SIGUSR1);
+                if (pthread_sigmask(SIG_UNBLOCK, &unblock_set, nullptr) != 0)
+                    throw std::runtime_error("failed to unblock SIGUSR1");
+            }
+            while (true) {
                 cancelled = 0;
+                if (!read_stdin_line())
+                    break;
                 coordinator.handle_line(line, std::cout, std::cerr,
-                                        [&] { return cancelled != 0; }, &std::cin);
+                                        [&] { return cancelled != 0; }, nullptr, ack_reader);
             }
             return 0;
         }
