@@ -249,6 +249,7 @@ def write(path, specs, chunks, revision=REVISION):
             stream.write(header_bytes)
             stream.write(dir_bytes)
             stream.flush()
+            os.fsync(stream.fileno())
         os.replace(tmp_path, path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)

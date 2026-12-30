@@ -355,3 +355,32 @@ class TestContainer(unittest.TestCase):
             self.assertLess(peak, total // 2)
             offsets = open_container(path, specs)
             self.assertEqual(offsets, {"big": DATA_ALIGN})
+
+    def test_write_fsyncs_before_replace(self):
+        import os
+        from unittest import mock
+
+        events = []
+        real_fsync = os.fsync
+        real_replace = os.replace
+
+        def fake_fsync(fd):
+            events.append("fsync")
+            return real_fsync(fd)
+
+        def fake_replace(src, dst):
+            events.append("replace")
+            return real_replace(src, dst)
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "fsync.mi50"
+            specs = {"x": ("U8", (4,))}
+
+            def chunks(_):
+                yield b"\x00" * 4
+
+            with mock.patch(
+                "os.fsync", side_effect=fake_fsync
+            ), mock.patch("os.replace", side_effect=fake_replace):
+                write(path, specs, chunks)
+        self.assertEqual(events, ["fsync", "replace"])

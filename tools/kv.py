@@ -52,10 +52,23 @@ def quantize(x):
         raise ValueError("KV scale exceeds FP16")
 
     scale_f32 = scale.astype(np.float32)
-    with np.errstate(over="ignore"):
-        offset = (low / scale_f32).astype(np.float16)
+    min_s_for_offset = np.abs(low) / np.float32(65000.0)
+    need_widen = np.isfinite(min_s_for_offset) & (min_s_for_offset > scale_f32)
+    if np.any(need_widen):
+        widened = np.minimum(min_s_for_offset, np.float32(65504.0)).astype(np.float16)
+        scale = np.where(need_widen, widened, scale)
+        scale_f32 = scale.astype(np.float32)
+    scale_bits = scale.view(np.uint16)
+    with np.errstate(over='ignore'):
+        need_bump = (np.abs(low / scale_f32) > np.float32(65504.0)) & (scale_bits < np.uint16(0x7BFF))
+    if np.any(need_bump):
+        scale_bits = np.where(need_bump, scale_bits + np.uint16(1), scale_bits)
+        scale = scale_bits.view(np.float16)
+        scale_f32 = scale.astype(np.float32)
+    with np.errstate(over='ignore'):
+        offset = np.clip(low / scale_f32, np.float32(-65504.0), np.float32(65504.0)).astype(np.float16)
     if not np.isfinite(offset).all():
-        raise ValueError("KV offset exceeds FP16")
+        raise ValueError('KV offset exceeds FP16')
 
     offset_f32 = offset.astype(np.float32)
     q = np.clip(

@@ -32,10 +32,10 @@ def rms(x, eps, weight=None, centered=False):
 
 def rope(x, theta):
     half = x.shape[-1] // 2
-    angles = np.arange(len(x), dtype="f4")[:, None, None] * theta ** (
-        -np.arange(half, dtype="f4") / half
-    )
-    c, s = np.cos(angles), np.sin(angles)
+    freqs = np.float64(theta) ** (-np.arange(half, dtype=np.float64) / np.float64(half))
+    angles = np.arange(len(x), dtype=np.float64)[:, None, None] * freqs
+    c = np.cos(angles).astype(np.float32)
+    s = np.sin(angles).astype(np.float32)
     a, b = np.split(x, 2, axis=-1)
     return np.concatenate((a * c - b * s, b * c + a * s), axis=-1)
 

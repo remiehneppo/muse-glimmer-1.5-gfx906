@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import mmap
 import struct
 from pathlib import Path
@@ -102,6 +103,25 @@ def bf16_linear(x: np.ndarray, w_bf16_f32: np.ndarray, round_out: bool = True) -
     return round_bf16(y) if round_out else y
 
 
+def _select_top_k(row: np.ndarray, top_k: int) -> tuple[np.ndarray, np.ndarray]:
+    arr = np.asarray(row, dtype=np.float32)
+    clean = np.where(np.isfinite(arr), arr, np.float32(-np.inf))
+    if not (0 < top_k <= clean.shape[0]):
+        raise ValueError("top_k must satisfy 0 < top_k <= vocab size")
+    if top_k == clean.shape[0]:
+        chosen = list(range(clean.shape[0]))
+    else:
+        kth_idx = int(np.argpartition(-clean, top_k - 1)[top_k - 1])
+        thresh = clean[kth_idx]
+        above = np.flatnonzero(clean > thresh)
+        need = top_k - above.size
+        equal = np.flatnonzero(clean == thresh)[:need] if need > 0 else np.empty(0, dtype=np.int64)
+        chosen = above.tolist() + equal.tolist()
+    chosen.sort(key=lambda tid: (-float(clean[tid]), int(tid)))
+    cand = np.array(chosen[:top_k], dtype=np.int32)
+    return cand, clean[cand]
+
+
 def candidate_selector_greedy(
     anchor_token: int,
     logits: np.ndarray,
@@ -121,11 +141,7 @@ def candidate_selector_greedy(
     unary_logits = np.empty((slots, top_k), dtype=np.float32)
 
     for s in range(slots):
-        row = logits[s]
-        part = np.argpartition(-row, top_k - 1)[:top_k]
-        order = sorted(part.tolist(), key=lambda tid: (-float(row[tid]), int(tid)))
-        cand_ids[s] = np.array(order, dtype=np.int32)
-        unary_logits[s] = row[cand_ids[s]].astype(np.float32)
+        cand_ids[s], unary_logits[s] = _select_top_k(logits[s], top_k)
 
     selected: list[int] = []
     prev = int(anchor_token)
@@ -151,24 +167,62 @@ class _SafetensorsReader:
     }
 
     def __init__(self, path: Path):
-        self._f = path.open("rb")
-        self._mm = mmap.mmap(self._f.fileno(), 0, access=mmap.ACCESS_READ)
-        hdr_len = struct.unpack_from("<Q", self._mm, 0)[0]
-        self._data_start = 8 + hdr_len
-        self.meta = json.loads(bytes(self._mm[8 : 8 + hdr_len]).decode("utf-8"))
+        self._f = None
+        self._mm = None
+        self._data_start = 0
+        self.meta = None
+        try:
+            self._f = path.open("rb")
+            self._mm = mmap.mmap(self._f.fileno(), 0, access=mmap.ACCESS_READ)
+            if len(self._mm) < 8:
+                raise ValueError("file too short for header length")
+            hdr_len = struct.unpack_from("<Q", self._mm, 0)[0]
+            if not (0 < hdr_len <= (1 << 20)):
+                raise ValueError("invalid header length")
+            if 8 + hdr_len > len(self._mm):
+                raise ValueError("header length exceeds file size")
+            self._data_start = 8 + hdr_len
+            self.meta = json.loads(bytes(self._mm[8 : 8 + hdr_len]).decode("utf-8"))
+            if not isinstance(self.meta, dict):
+                raise ValueError("safetensors header must be a JSON object")
+        except Exception:
+            self.close()
+            raise
 
     def close(self):
-        self._mm.close()
-        self._f.close()
+        if self._mm is not None:
+            try:
+                self._mm.close()
+            except Exception:
+                pass
+            self._mm = None
+        if self._f is not None and not self._f.closed:
+            self._f.close()
+        elif self._f is not None:
+            self._f = None
 
     def array(self, key: str) -> np.ndarray:
         info = self.meta[key]
+        if not isinstance(info, dict):
+            raise ValueError("safetensors entry must be a dict")
+        offsets = info.get("data_offsets")
+        if not isinstance(offsets, (list, tuple)) or len(offsets) != 2:
+            raise ValueError("data_offsets must be a 2-element list/tuple")
+        off0, off1 = offsets
+        if type(off0) is not int or type(off1) is not int:
+            raise ValueError("data_offsets must contain strict ints")
+        if not (0 <= off0 <= off1) or self._data_start + off1 > len(self._mm):
+            raise ValueError("data_offsets out of bounds")
+        shape = info.get("shape")
+        if not isinstance(shape, (list, tuple)) or any(type(d) is not int or d < 0 for d in shape):
+            raise ValueError("shape must be a list/tuple of non-negative strict ints")
         dt = self._DTYPES[info["dtype"]]
-        off0, off1 = info["data_offsets"]
+        if (off1 - off0) != math.prod(shape) * dt.itemsize:
+            raise ValueError("data_offsets size does not match shape and dtype")
         arr = np.frombuffer(
             self._mm, dtype=dt, count=(off1 - off0) // dt.itemsize, offset=self._data_start + off0
         )
-        return arr.reshape(tuple(info["shape"]))
+        return arr.reshape(tuple(shape))
 
     def bf16_f32(self, key: str) -> np.ndarray:
         return bf16_u16_to_f32(self.array(key))
@@ -354,11 +408,7 @@ class DFlash2Reference:
         cand_ids = np.empty((slots, SELECTOR_TOP_K), dtype=np.int32)
         unary_logits = np.empty((slots, SELECTOR_TOP_K), dtype=np.float32)
         for s in range(slots):
-            row = logits[s]
-            part = np.argpartition(-row, SELECTOR_TOP_K - 1)[:SELECTOR_TOP_K]
-            order = sorted(part.tolist(), key=lambda tid: (-float(row[tid]), int(tid)))
-            cand_ids[s] = np.array(order, dtype=np.int32)
-            unary_logits[s] = row[cand_ids[s]].astype(np.float32)
+            cand_ids[s], unary_logits[s] = _select_top_k(logits[s], SELECTOR_TOP_K)
         drafts: list[int] = []
         prev = int(anchor_token)
         for s in range(slots):

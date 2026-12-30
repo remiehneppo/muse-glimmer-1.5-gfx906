@@ -119,6 +119,7 @@ def convert(source, path, specs=None, sources=None):
     if target:
         specs, sources = plan()
     # Publish only after the inverse check, never replace an existing target.
+    path.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=path.parent) as tmp:
         candidate = Path(tmp) / "model.mi50"
         write(candidate, specs, lambda name: chunks(source, name, sources[name]))

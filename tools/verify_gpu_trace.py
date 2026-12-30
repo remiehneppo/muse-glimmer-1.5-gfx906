@@ -35,6 +35,20 @@ def validate_dump_revision(meta, fixture_revision):
     return revision
 
 
+def validate_fixture_kv_mode(fixture_mode, mode, kv_mode):
+    if 'swaBF16-globalQ4' in fixture_mode and kv_mode != 'q4':
+        raise ValueError(f'fixture mode {fixture_mode!r} requires --kv-mode q4, got {kv_mode!r}')
+    if '-kv-' in fixture_mode and fixture_mode != f'{mode}-kv-{kv_mode}':
+        raise ValueError('fixture and GPU KV modes differ')
+
+
+def validate_dump_length(meta, expected_m):
+    m = int(meta['m'])
+    if m != expected_m:
+        raise ValueError(f'dump token count mismatch: GPU {m}, fixture {expected_m}')
+    return m
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mi50_model", type=Path)
@@ -65,8 +79,10 @@ def main():
         ids = f["ids"].astype("i4")
         fixture_revision = str(f["revision"])
         fixture_mode = str(f["mode"])
-        if "-kv-" in fixture_mode and fixture_mode != f"{args.mode}-kv-{args.kv_mode}":
-            parser.error("fixture and GPU KV modes differ")
+        try:
+            validate_fixture_kv_mode(fixture_mode, args.mode, args.kv_mode)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     with TemporaryDirectory(prefix="muse_gpu_trace_") as tmp:
         tmp_path = Path(tmp)
@@ -97,7 +113,7 @@ def main():
 
         meta = json.loads((dump_dir / "meta.json").read_text())
         revision = validate_dump_revision(meta, fixture_revision)
-        m = int(meta["m"])
+        m = validate_dump_length(meta, len(ids))
         trace = {}
         for key in meta["keys"]:
             arr = np.fromfile(dump_dir / f"{key}.bin", dtype=np.float32)

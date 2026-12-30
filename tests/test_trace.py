@@ -67,6 +67,26 @@ class TraceTests(unittest.TestCase):
                 validate_dump_revision({"revision": dumped}, fixture)
         self.assertEqual(validate_dump_revision({"revision": REVISION}, REVISION), REVISION)
 
+    def test_fixture_kv_mode_validation(self):
+        from tools.verify_gpu_trace import validate_fixture_kv_mode
+
+        validate_fixture_kv_mode('grouped-a8-swaBF16-globalQ4', 'grouped', 'q4')
+        with self.assertRaises(ValueError):
+            validate_fixture_kv_mode('grouped-a8-swaBF16-globalQ4', 'grouped', 'fp16')
+        validate_fixture_kv_mode('grouped-kv-fp16', 'grouped', 'fp16')
+        with self.assertRaises(ValueError):
+            validate_fixture_kv_mode('grouped-kv-fp16', 'grouped', 'q4')
+        validate_fixture_kv_mode('grouped-kv-q4', 'grouped', 'q4')
+        with self.assertRaises(ValueError):
+            validate_fixture_kv_mode('grouped-kv-q4', 'grouped', 'fp16')
+
+    def test_dump_length_must_match_fixture_ids(self):
+        from tools.verify_gpu_trace import validate_dump_length
+
+        self.assertEqual(validate_dump_length({'m': 5}, 5), 5)
+        with self.assertRaisesRegex(ValueError, 'token count mismatch'):
+            validate_dump_length({'m': 4}, 5)
+
     def _base_data(self):
         rng = np.random.default_rng(0)
         ids = np.arange(17, dtype=np.int32)

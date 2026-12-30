@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .checkpoint import verify_file
+from .checkpoint import unique, verify_file
 from .container import open_container, write
 from .fetch_assistant import PIN, REVISION
 from .quant import deinterleave, interleave
@@ -72,7 +72,11 @@ class AssistantSafetensors:
             if not 0 < hdr_len <= (1 << 20) or 8 + hdr_len > len(self._mm):
                 raise ValueError(f"invalid header length: {hdr_len}")
             self.data_start = 8 + hdr_len
-            raw = json.loads(bytes(self._mm[8 : 8 + hdr_len]).decode("utf-8"))
+            raw = json.loads(
+                bytes(self._mm[8 : 8 + hdr_len]).decode("utf-8"), object_pairs_hook=unique
+            )
+            if not isinstance(raw, dict):
+                raise ValueError("header must be a JSON object")
             self.entries = {k: v for k, v in raw.items() if k != "__metadata__"}
             w4_count = sum(1 for k in self.entries if k.endswith(".weight_packed"))
             bf16_count = sum(1 for v in self.entries.values() if v["dtype"] == "BF16")
@@ -99,17 +103,41 @@ class AssistantSafetensors:
 
     def array(self, name: str) -> np.ndarray:
         meta = self.entries[name]
-        _, dt = SAFETENSORS_DTYPES[meta["dtype"]]
-        off0, off1 = meta["data_offsets"]
-        shape = tuple(meta["shape"])
-        hdr_len = struct.unpack_from("<Q", self._mm, 0)[0]
-        if off0 > off1 or 8 + hdr_len + off1 > len(self._mm) or (off1 - off0) != math.prod(shape) * dt.itemsize:
+        if not isinstance(meta, dict):
+            raise ValueError(f"invalid metadata for {name}")
+        offsets = meta.get("data_offsets")
+        if not isinstance(offsets, (list, tuple)) or len(offsets) != 2:
+            raise ValueError(f"invalid data_offsets for {name}: {offsets!r}")
+        off0, off1 = offsets
+        if (
+            type(off0) is not int
+            or type(off1) is not int
+            or not 0 <= off0 <= off1
+            or self.data_start + off1 > len(self._mm)
+        ):
+            raise ValueError(f"invalid data_offsets for {name}: {(off0, off1)}")
+        shape = meta.get("shape")
+        if (
+            not isinstance(shape, (list, tuple))
+            or not shape
+            or any(type(d) is not int or d <= 0 for d in shape)
+        ):
+            raise ValueError(f"invalid shape for {name}: {shape!r}")
+        dtype_name = meta.get("dtype")
+        if dtype_name not in SAFETENSORS_DTYPES:
+            raise ValueError(f"invalid dtype for {name}: {dtype_name!r}")
+        _, dt = SAFETENSORS_DTYPES[dtype_name]
+        if (off1 - off0) != math.prod(shape) * dt.itemsize:
             raise ValueError(f"invalid data_offsets for {name}: {(off0, off1)}")
         arr = np.frombuffer(self._mm, dtype=dt, count=(off1 - off0) // dt.itemsize, offset=self.data_start + off0)
         return arr.reshape(shape)
 
     def rows(self, name: str, first: int, count: int) -> np.ndarray:
+        if type(first) is not int or type(count) is not int or first < 0 or count < 1:
+            raise ValueError(f"invalid row range: first={first!r}, count={count!r}")
         arr = self.array(name)
+        if first + count > arr.shape[0]:
+            raise ValueError(f"invalid row range: first={first!r}, count={count!r}")
         return np.array(arr[first : first + count], copy=True)
 
 
@@ -186,6 +214,12 @@ def verify_container_bytes(st: AssistantSafetensors, out_path: Path, specs: dict
                 data = np.frombuffer(raw, ref.dtype).reshape(-1, *ref.shape[1:])
                 if section.endswith(".codes"):
                     data = deinterleave(data)
+                if section.endswith(".meta"):
+                    if not (np.isfinite(data).all() and np.all(data[..., 0] > 0)):
+                        raise ValueError(f"non-finite or non-positive F16 meta in {section}")
+                elif not section.endswith(".codes"):
+                    if np.any((data & np.uint16(0x7F80)) == np.uint16(0x7F80)):
+                        raise ValueError(f"non-finite BF16 values in {section}")
                 if len(parts) == 2:
                     if not (
                         np.array_equal(data[0::2].view("u1"), parts[0].view("u1"))
@@ -195,6 +229,10 @@ def verify_container_bytes(st: AssistantSafetensors, out_path: Path, specs: dict
                 else:
                     if not np.array_equal(data.view("u1"), parts[0].view("u1")):
                         raise ValueError(f"byte mismatch in {section}")
+            dtype, shape = specs[section]
+            expected_section_bytes = math.prod(shape) * (1 if dtype == "U8" else 2)
+            if stream.tell() - offsets[section] != expected_section_bytes:
+                raise ValueError(f"incomplete comparison of {section}")
             checked_tensors += 1
     return checked_tensors
 

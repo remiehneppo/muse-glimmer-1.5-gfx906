@@ -88,3 +88,14 @@ class TestConvert(unittest.TestCase):
             source.arrays["up.weight_offset"][-1] = 1
             with self.assertRaisesRegex(ValueError, "inverse mismatch"):
                 verify(source, path, specs, sources)
+
+    def test_convert_creates_missing_parent_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = TinySource()
+            specs = {"norm.weight": ("BF16", (2,))}
+            sources = {"norm.weight": ("norm.weight",)}
+            out = Path(tmp) / "nested" / "dir" / "sample.mi50"
+            convert(source, out, specs, sources)
+            self.assertTrue(out.exists())
+            offsets = open_container(out, specs)
+            self.assertIn("norm.weight", offsets)

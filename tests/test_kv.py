@@ -288,11 +288,21 @@ class KvQuant(unittest.TestCase):
         with self.assertRaises(ValueError):
             quantize(big_const)
 
-        # Offset overflow: small span at large magnitude -> low / scale > 65504.
-        bad_offset = np.full((1, 32), 100.0, dtype=np.float32)
-        bad_offset[0, 0] = 100.001
-        with self.assertRaises(ValueError):
-            quantize(bad_offset)
+        # Near-constant high-magnitude groups widen the scale so the
+        # offset fits in FP16 instead of overflowing.
+        for fill, first in ((100.0, 100.001), (-100.0, -100.001)):
+            x = np.full((1, 32), fill, dtype=np.float32)
+            x[0, 0] = first
+            p, s, o = quantize(x)
+            self.assertTrue(math.isfinite(float(s[0, 0])))
+            self.assertTrue(math.isfinite(float(o[0, 0])))
+            low = np.min(x)
+            expected_scale = (np.abs(low) / np.float32(65000.0)).astype(np.float16)
+            self.assertEqual(s[0, 0], expected_scale)
+            expected_offset = (low / expected_scale.astype(np.float32)).astype(np.float16)
+            self.assertEqual(o[0, 0], expected_offset)
+            d = dequantize(p, s, o)
+            np.testing.assert_allclose(d, x, atol=0.01, rtol=0.0)
 
         # Just under FP16 scale overflow limit stays valid.
         max_ok = np.zeros((1, 32), dtype=np.float32)

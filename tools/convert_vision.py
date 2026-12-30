@@ -2,13 +2,14 @@
 
 import argparse
 import json
+import math
 import subprocess
 import tempfile
 from pathlib import Path
 
 import numpy as np
 
-from .checkpoint import verify_file
+from .checkpoint import unique, verify_file
 from .container import open_container, write
 from .fetch_target import ROOT
 from .model_dir import model_dir
@@ -22,19 +23,50 @@ PIN = {
 
 def pack(source):
     verify_file(source, PIN)
+    file_size = source.stat().st_size
     with source.open("rb") as f:
-        size = int.from_bytes(f.read(8), "little")
-        header = json.loads(f.read(size))
+        raw_size = f.read(8)
+        if len(raw_size) != 8:
+            raise ValueError("truncated safetensors header length")
+        size = int.from_bytes(raw_size, "little")
+        if not (0 < size <= (1 << 20) and 8 + size <= file_size):
+            raise ValueError("invalid safetensors header length")
+        header = json.loads(f.read(size), object_pairs_hook=unique)
+    if not isinstance(header, dict):
+        raise ValueError("invalid safetensors header")
     header.pop("__metadata__", None)
     arrays = {}
     mapped = np.memmap(source, mode="r", dtype="u1")
     for name, desc in header.items():
-        dtype = {"BF16": "<u2", "F16": "<u2", "U8": "u1", "I8": "u1"}[desc["dtype"]]
+        if not isinstance(desc, dict):
+            raise ValueError("invalid tensor descriptor")
+        dtype_map = {"BF16": "<u2", "F16": "<u2", "U8": "u1", "I8": "u1"}
+        dtype_name = desc.get("dtype")
+        if not isinstance(dtype_name, str) or dtype_name not in dtype_map:
+            raise ValueError("invalid tensor dtype")
+        dtype = dtype_map[dtype_name]
+        offsets = desc.get("data_offsets")
+        if (
+            not isinstance(offsets, (list, tuple))
+            or len(offsets) != 2
+            or any(type(off) is not int for off in offsets)
+        ):
+            raise ValueError("invalid tensor data_offsets")
+        off0, off1 = offsets
+        if not (0 <= off0 <= off1 and 8 + size + off1 <= file_size):
+            raise ValueError("tensor data_offsets out of bounds")
+        shape = desc.get("shape")
+        if not isinstance(shape, (list, tuple)) or any(
+            type(dim) is not int or dim <= 0 for dim in shape
+        ):
+            raise ValueError("invalid tensor shape")
+        if (off1 - off0) != math.prod(shape) * np.dtype(dtype).itemsize:
+            raise ValueError("tensor data length does not match shape and dtype")
         arrays[name] = np.ndarray(
             buffer=mapped,
             dtype=dtype,
-            shape=tuple(desc["shape"]),
-            offset=8 + size + desc["data_offsets"][0],
+            shape=tuple(shape),
+            offset=8 + size + off0,
         )
     # Group metadata is read by adjacent half-waves. Preserve all FP16 bits.
     specs, parts = {}, {}
@@ -106,6 +138,12 @@ if __name__ == "__main__":
                     "-fsSL",
                     "--retry",
                     "4",
+                    "--connect-timeout",
+                    "30",
+                    "--speed-limit",
+                    "1024",
+                    "--speed-time",
+                    "90",
                     "-C",
                     "-",
                     "-o",
