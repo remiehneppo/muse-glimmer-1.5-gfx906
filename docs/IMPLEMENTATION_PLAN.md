@@ -40,6 +40,7 @@ Bảng mô tả mục tiêu nghiệm thu. Các bước độc lập có thể tr
 | P17 · Tối ưu prefill và decode context dài | [Kế hoạch và KPI](MI50_P17_OPTIMIZATION_PLAN.md) · [Checklist](tickets/P17-long-context.md) · [Nghiệm thu](results/mi50-p17.md#nghiệm-thu-p17-07) |
 | P18 · Độ trễ coding agent | [Kế hoạch](MI50_P18_OPTIMIZATION_PLAN.md) · [Checklist](tickets/P18-agent.md) · [Số đo](results/mi50-p18.md) |
 | P19 · Sửa cuối prompt | [Kế hoạch](MI50_P19_OPTIMIZATION_PLAN.md) · [Checklist](tickets/P19-agent.md) · [Số đo](results/mi50-p19.md) |
+| P20 · Sampling DFlash-2 | [ADR-0004](adr/ADR-0004-dflash-sampling.md) · [Checklist](tickets/P20-sampling.md) · [Số đo](results/mi50-p20.md) |
 
 P16 kế thừa [các thử nghiệm P15](MI50_LONG_CONTEXT_PLAN.md) và [số liệu nền](results/mi50-p15.md).
 

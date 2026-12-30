@@ -1,63 +1,115 @@
-# MI-Kernel
+# MI-Kernel (`muse-glimmer-1.5-gfx906`)
 
-[HTTP cho coding agent và KV cache nhiều phiên](docs/SESSION_CACHE.md) · Hướng dẫn chạy, cấu hình workspace, kiểm thử và kết quả MI50.
+Engine suy luận native C++20/HIP (`gfx906` Wave64) và HTTP Gateway OpenAI-compatible (FastAPI) cho **Meta `Muse-Glimmer-1.5-30B-INT4`** trên một GPU **AMD Instinct MI50 32 GiB**.
 
-Dự án phát triển engine suy luận văn bản cho **Muse Glimmer 1.5 30B trên một AMD Instinct MI50 32 GiB (gfx906)**. Trọng số nền là QAT chính thức của Meta. Khi đổi layout cho Wave64 phải giữ nguyên mã INT4, scale và offset. Target dùng W4A8, assistant DFlash-2 tùy chọn dùng W4A16.
+- **[Kiến trúc hệ thống chi tiết](docs/ARCHITECTURE.md):** Thiết kế hiện tại, quyết định kỹ thuật, công thức toán học & kernel `gfx906`, bảng tham số tối ưu hệ thống và danh mục công cụ tính toán/kiểm định.
+- **[Hướng dẫn Build và Khởi chạy](docs/BUILD.md):** Cài đặt môi trường, build host/HIP, chuẩn bị `.mi50`, chạy CLI/Chat/HTTP Gateway/Dashboard/JSONL, preset tối ưu và xử lý sự cố.
+- **[Bảng thuật ngữ & module](GLOSSARY.md)** · **[Chỉ mục ADR](docs/adr/README.md)** · **[Bảng tiến độ](docs/tickets/README.md)**
 
-**Đã chốt kiến trúc `grouped`-only ([ADR-0001](docs/adr/ADR-0001-grouped-only-architecture.md)) và loại bỏ hoàn toàn các nhánh nghiên cứu `meta` / `bf16_lut` / `row_split_meta` sau khi kiểm chứng trọn 52 lớp trên MI50 32 GiB (`muse-run`, `tools/chat.py`, `--serve`/`--interactive`).** Hai hướng mở rộng tiếp tục phát triển là **DFlash-2 drafter W4A16** (`--assistant`) và **GPU LoRA uncensored** (`--adapter`). Đối chiếu 52 lớp trên MI50 (`grouped`): tái sử dụng KV prefix qua 2 vòng SWA ring (`4120 → 4136` token) khớp 100% đầu ra và giảm TTFT từ `21,3 s` xuống `227,4 ms`.
+---
 
-- **Prefill trên MI50 (`P9-03` + `P12-01`)**: **`597,12 tok/s`** ở 512 token (A/B `+10,65%` nhờ GEMM XOR-swizzle 0 bank conflict). Với `--adaptive-split-k` (FlashAttention-2), full prompt đạt **`519,81 tok/s`** ở `8K`, **`446,71 tok/s`** ở `32K` (nhanh hơn `llama.cpp` **`1,37×`**), **`278,39 tok/s`** ở `128K` và needle recall **`9/9` (`100%`)** ([P9-03/04](docs/tickets/P9-long-context-attention.md), [P12-01](docs/results/p12-01-gemm-prefill-mi50.json)).
-- **Khởi động target từ NVMe (`P12-04`)**: `warm_sha` **`6,76 s`** (`12,6×` so với `84,96 s` cũ), `warm_no_sha` **`2,72 s`**, `cold --direct-io` **`9,93 s`** (`1,65 GB/s` = 92% trần NVMe `/mnt/skhynix`) ([p12-04-load-mi50.json](docs/results/p12-04-load-mi50.json)). [Hướng dẫn đo lại](docs/BUILD.md#đo-khởi-động-và-prefill).
-- **Decode grouped & KV global Q4 mặc định (`--kv-mode q4`, `P4`/`P9-02`)**: **`43,9–44,1 tok/s`** ở ngữ cảnh ngắn, **`36,79 tok/s`** ở `64K` và **`12,75 tok/s`** ở `1M` với `--adaptive-split-k` (`18.654 MiB` VRAM, tiết kiệm `9.152 MiB` so với `fp16` `27.806 MiB`, giữ nguyên 39 lớp local SWA FP16; vẫn có thể truyền `--kv-mode fp16` khi cần).
-- **L1 HBM2 Session Cache & Coalesced PCIe DMA (`P11-01..03`)**: bật qua `--kv-cache-vram-mib`; `8K` L1 **`0,495–0,572 ms`** (kernel D2D `726,75 GB/s`), `8K` L2 RAM **`9,86 ms`** (`11,75 GB/s`, `3,06×` nhanh hơn `30,16 ms` cũ), `128K` L1 **`2,483 ms`** vs L2 **`53,890 ms`** (**`21,7×`**), toàn bộ `cache_exact=true` ([p11-02-03-vram-cache-mi50.json](docs/results/p11-02-03-vram-cache-mi50.json)).
+## Tổng quan hệ thống
 
-Chạy nhanh trên MI50 (sau khi build `build-native-hip`, mặc định `--mode grouped --kv-mode q4`):
+- **Trọng số Meta QAT nguyên bản (`ADR-0001`):** Giữ nguyên mã INT4 `fractional_q4`, scale/offset FP16 và SHA-256 của revision `a40eef960bfbb0afd41ced4ba1fc168f46d968bf`. Chạy duy nhất nhánh **`grouped`** (`v_dot4_i32_i8`) kết hợp **Global Q4 KV mặc định (`--kv-mode q4`)** (39 lớp local SWA-2048 FP16 + 13 lớp global Q4 nhóm 32, hỗ trợ tối đa **1M token** trong `~18,65 GiB` VRAM).
+- **Hiệu năng đã kiểm chứng trên MI50 32 GiB:**
+  - **Prefill (`--adaptive-split-k`):** `597,12 tok/s` tại 512 token (GEMM `64×64` XOR-swizzle 0 bank conflict), `519,81 tok/s` ở 8K, `446,71 tok/s` ở 32K, `278,39 tok/s` ở 128K với needle recall `9/9` (`100%`).
+  - **Decode:** `43,9–44,1 tok/s` ở ngữ cảnh ngắn, `36,79 tok/s` ở 64K và `12,75 tok/s` ở 1M (`q4`, `--adaptive-split-k`).
+  - **Khởi động từ NVMe:** `2,72 s` ấm không SHA, `6,76 s` ấm kèm `--verify-sha`, `9,93 s` lạnh với `--direct-io`.
+  - **L1 HBM2 Session Cache & Coalesced DMA (`ADR-0002`):** Bật qua `--kv-cache-vram-mib`; khôi phục 8K trên L1 mất `0,495–0,572 ms` (`726,75 GB/s`), L2 RAM mất `9,86 ms` (`11,75 GB/s`).
+- **Mở rộng tùy chọn:**
+  - **DFlash-2 Drafter W4A16/BF16 (`--assistant`):** Chạy speculative decoding cho request greedy (`--draft-block adaptive`), đạt `95–159 tok/s` tùy tải và ngữ cảnh, xác minh theo đúng lịch decode từng vị trí để khớp greedy với target.
+  - **GPU LoRA FP32 (`--adapter`):** Hỗ trợ 3 adapter ghim SHA-256 (`AtomicChat`, `mrfakename`, `meepen`), cô lập trong `PrefixKey` và `DecodeGraphKey`. CLI và gateway trực tiếp mặc định tắt. [Preset 256K](tools/serve-256k-subagents.sh) bật `mrfakename` ở mức 0,75, có thể tắt bằng `--no-lora`. Khi dùng Tailscale, cấu hình khóa API trước khi chạy.
+- **Gateway OpenAI-compatible & Dashboard (`tools/server.py`):** Hỗ trợ `/v1/chat/completions`, `/v1/responses`, `/v1/models`, streaming SSE, `tools`/`tool_choice`, `stop`, `response_format`, hủy request bằng `SIGUSR1`, cô lập `workspace_id`, CORS tắt mặc định và dashboard giám sát offline tại `http://127.0.0.1:8000/dashboard`.
 
-~~~sh
-uv run --no-project --with tokenizers==0.23.3 python tools/chat.py --interactive --max-tokens 64
-~~~
+---
 
-Các hạng mục đã xong: hoàn thành **Target P0–P4 (55/55 ticket)** theo chuẩn Meta QAT gốc (bỏ qua đối chứng Unsloth Q4_K theo chỉ đạo người dùng), **DFlash-2 tùy chọn (`P5`, 8/8 ticket)**, **Profiling (`P6-01`)** và **LoRA tùy chọn trên MI50 (`P7`, 5/5 ticket)** — tổng **69/70 ticket** ở giai đoạn nền tảng (`P6-02` chủ động giữ đóng sau kết luận của `P6-01` rằng chi phí điều phối chỉ còn ~2,8 ms/tok < 9%). **Các thử nghiệm tối ưu MI50 (`P8`–`P19`)** được theo dõi trong [Lộ trình tối ưu MI50](docs/MI50_OPTIMIZATION_ROADMAP.md).
+## Yêu cầu môi trường & phiên bản ghim
 
-- **DFlash-2 W4A16** bật bằng `--assistant .local/glimmer-assistant.mi50 --draft-block adaptive`. Gateway hỗ trợ LoRA trên target khi chạy greedy. Với sampling non-greedy, target tự sinh token. Từ `c722bf8`, target xác minh draft theo lịch attention của decode từng token sau khi phát hiện FA2 verify làm lệch token thứ ba ở 256K. FA2 vẫn dùng cho prefill. Các số đo [P10-06](docs/results/p10-06-verify-gemm16-fa2v-mi50.json) và [P10-07](docs/results/p10-07-dflash-quickwins-mi50.json) có trước bản sửa.
-- **[Probe P14 ở 128K và 256K](docs/results/mi50-p14.md)** cho thấy lookup, DFlash-2 và hybrid đều khớp 64 token greedy với target sau sửa. Probe chỉ nạp 2.048 ID cuối trên KV tổng hợp và sinh chuỗi lặp. Chưa đủ dữ liệu để chọn mặc định cho coding thực tế. [Cách đo lại](docs/BUILD.md#so-sánh-speculative-decode-ở-128k-và-256k).
+- **Phần cứng:** Linux x86-64 + 1× AMD Instinct MI50 32 GiB (`gfx906`, 60 CU, Wave64). Luôn chạy `unset HSA_OVERRIDE_GFX_VERSION` trước khi thực thi trên GPU.
+- **Toolchain:** CMake `>= 3.22`, C++20, ROCm (đã kiểm chứng `7.14.0-3`), AMD Clang/HIP (`llvm-readelf`, `llvm-objdump`). Tùy chọn: `libcrypto` (OpenSSL `EVP_sha256`), `liblz4`, OpenMP.
+- **Python:** `3.10`–`3.12` (khuyến nghị `3.12` + `uv`); lõi ghim `numpy==1.26.4` ([requirements.txt](requirements.txt)); gateway dùng [tools/requirements-server.txt](tools/requirements-server.txt) (`fastapi`, `uvicorn`, `pydantic`, `jinja2`, `tokenizers==0.23.3`, `httpx`).
 
-- **Gateway OpenAI-compatible cho coding agent (`tools/server.py`)**: `/v1/chat/completions`, `/v1/responses`, `/v1/models` kiểm chứng bằng `openai` SDK (error envelope chuẩn, `tool_choice`, `stop`, `json_object`/`json_schema`, `prompt_cache_key` tùy ý, `--allow-anonymous`, CORS). Kèm **dashboard giám sát trực tiếp** tại `http://127.0.0.1:8000/dashboard` (request, DFlash-2, KV cache L1/L2, telemetry MI50 và RAS ECC) — xem [SESSION_CACHE.md](docs/SESSION_CACHE.md).
+---
 
-| Muốn làm gì? | Bắt đầu ở đâu? |
-|---|---|
-| Build, chạy test hoặc kiểm mẫu thật | [Hướng dẫn chạy](docs/BUILD.md) |
-| Xem code hiện có và thiết kế dự kiến | [Kiến trúc](docs/ARCHITECTURE.md) |
-| Chọn việc tiếp theo và ghi bằng chứng | [Bảng tiến độ](docs/tickets/README.md) |
-| Xem thứ tự triển khai và cách đo | [Kế hoạch P0–P19](docs/IMPLEMENTATION_PLAN.md) |
-| Lộ trình tối ưu phần cứng MI50 (`P8`–`P19`) | [Tối ưu MI50 P8–P19](docs/MI50_OPTIMIZATION_ROADMAP.md) |
-| Tối ưu một coding agent, đo sửa prompt và decode 128K–256K | [P14](docs/MI50_SINGLE_AGENT_OPTIMIZATION_PLAN.md) · [Kết quả MI50](docs/results/mi50-p14.md) |
-| Attention và verify ở ngữ cảnh dài, lịch segment bất biến theo batch | [P15](docs/MI50_LONG_CONTEXT_PLAN.md) · [Kết quả MI50](docs/results/mi50-p15.md) |
-| Đo FA2, GEMM và decode tới 1M trên MI50 | [P16](docs/tickets/P16-long-context.md) · [Kết quả](docs/results/mi50-p16.md) |
-| Triển khai tối ưu context dài sau P16 | [Kế hoạch P17](docs/MI50_P17_OPTIMIZATION_PLAN.md) · [Checklist](docs/tickets/P17-long-context.md) · [Kết quả](docs/results/mi50-p17.md#nghiệm-thu-p17-07) |
-| Giảm độ trễ cho coding agent | [Kế hoạch P18](docs/MI50_P18_OPTIMIZATION_PLAN.md) · [Kết quả](docs/results/mi50-p18.md) |
-| Giảm prefill khi sửa cuối prompt | [Kế hoạch P19](docs/MI50_P19_OPTIMIZATION_PLAN.md) · [Số đo](docs/results/mi50-p19.md) |
-| Quyết định kiến trúc (`ADR-0001`..`ADR-0003`) | [Chỉ mục ADR](docs/adr/README.md) |
-| Đối chiếu tốc độ & điểm nghẽn với `llama.cpp` | [Benchmark vs llama.cpp](docs/BENCHMARK_VS_LLAMACPP.md) |
+## Lệnh phát triển và khởi chạy nhanh
 
-**LoRA tùy chọn** · [P7](docs/tickets/P7-adapters.md) và [P8-04](docs/tickets/P8-decode-and-lora.md#p8-04) đã kiểm SHA-256 trên host (`lora-test`), tích hợp HIP và tối ưu Split-K v2 FP32 đa-CU cho ba adapter `AtomicChat`, `mrfakename` và `meepen` qua `--adapter` / `--adapter-strength` (mặc định `off`). Trên MI50 (`off=44,12 tok/s`), overhead rank-8 `meepen` giảm **`4,30×`** (`+26,35% → +6,13%`, **`41,57 tok/s`**), `AtomicChat` `42,90 tok/s` (`+2,84%`), `mrfakename` `42,71 tok/s` (`+3,30%`) ([p8-04-lora-eval-mi50.json](docs/results/p8-04-lora-eval-mi50.json)). Đổi adapter hoặc strength sẽ đổi khóa prefix/graph. Khi chạy cùng DFlash-2, chỉ target áp dụng LoRA và quyết định token được chấp nhận. Các số đo phía trên dành cho từng chế độ riêng.
+```bash
+# 1. Thiết lập môi trường Python
+uv venv --python 3.12 .venv && . .venv/bin/activate
+uv pip install -r requirements.txt -r tools/requirements-server.txt
 
-Chạy gateway với DFlash-2 và một adapter uncensored đã cài đặt (ví dụ `meepen`) trên localhost:
+# 2. Build Native MI50 HIP
+R="${ROCM_PATH:-/opt/rocm}"
+cmake -S . -B build-native-hip -DCMAKE_BUILD_TYPE=Release -DMUSE_HIP=ON \
+  -DCMAKE_CXX_COMPILER="$R/lib/llvm/bin/clang++" \
+  -DCMAKE_HIP_COMPILER="$R/lib/llvm/bin/clang++" \
+  -DCMAKE_HIP_COMPILER_ROCM_ROOT="$R" -DCMAKE_PREFIX_PATH="$R" \
+  -DCMAKE_HIP_FLAGS="--rocm-path=$R"
+cmake --build build-native-hip -j"$(nproc)"
 
-```sh
+# 3. Chat tương tác trên terminal
 unset HSA_OVERRIDE_GFX_VERSION
-.venv/bin/python -m tools.server --allow-anonymous --host 127.0.0.1 \
-  --assistant .local/glimmer-assistant.mi50 --draft-block adaptive \
-  --adapter meepen --adapter-strength 1 --temp 0
+.venv/bin/python tools/chat.py --interactive --capacity 32768 --chunk 512 --adaptive-split-k --max-tokens 128
+
+# 4. Khởi chạy HTTP Gateway + Dashboard cục bộ (kèm L1 VRAM cache và DFlash-2)
+unset HSA_OVERRIDE_GFX_VERSION
+.venv/bin/python -m tools.server --allow-anonymous --host 127.0.0.1 --port 8000 \
+  --capacity 32768 --chunk 512 --adaptive-split-k --kv-cache-vram-mib 4096 \
+  --assistant .local/glimmer-assistant.mi50 --draft-block adaptive --warmup
 ```
 
-Đặt `temperature=0` trên request để dùng DFlash-2. Với sampling non-greedy, target vẫn áp dụng adapter. Dùng `muse-run --bench-dflash` để so sánh token với target dùng cùng adapter. Chế độ `--assistant ... --bench` trả `greedy_exact_match: null` khi chưa đối chiếu.
+Chi tiết chuẩn bị artifact `.mi50`, cấu hình API key, preset cho coding agent đơn/đa phiên, LoRA và JSONL `--serve` xem tại [docs/BUILD.md](docs/BUILD.md).
 
-Từ gốc repo, dùng Python 3.10 trở lên để xem checklist mà không cần cài NumPy, ROCm hay tải model.
+---
 
-~~~sh
-python3 -m tools.progress
-python3 -m tools.progress --phase P0
-~~~
+## Kiến trúc và bố cục thư mục
 
-Xem [ADR-0001](docs/adr/ADR-0001-grouped-only-architecture.md) cho số đo tại thời điểm chốt **`grouped` + Global Q4 KV mặc định** (`v_dot4_i32_i8`, `29,3–29,9 tok/s` decode, `24,52 TOPS` / `380,9 tok/s` prefill tại M=128) và loại bỏ hoàn toàn code/test của `meta`, `bf16_lut`, `grouped_row` và `row_split_meta`. Các báo cáo lịch sử đã đo được lưu nguyên tại [docs/results/](docs/results/).
+```text
+.
+├── CMakeLists.txt           # Cấu hình build host, HIP gfx906 (MUSE_HIP) và CPU reference
+├── GLOSSARY.md              # Từ vựng miền và các seam kiến trúc sâu
+├── src/                     # Engine C++20/HIP (W4Layout, ProjectionPlan, AttentionPlan,
+│                            #   MuseEngine, DFlashDrafter, LoraAdapter, SessionCache,
+│                            #   KvTransfer, SessionCoordinator, sampling & microbenchmarks)
+├── tools/                   # HTTP Gateway (server.py, serve_backend.py, atem.py, dashboard.py),
+│                            #   CLI chat, converter/audit .mi50, telemetry MI50 và benchmarks
+├── tests/                   # 18 bộ C++ host + Python unittest (19 bộ CTest)
+├── docs/
+│   ├── ARCHITECTURE.md      # Tài liệu kiến trúc hệ thống hiện tại, tối ưu & công cụ
+│   ├── BUILD.md             # Hướng dẫn build, triển khai và vận hành chi tiết
+│   ├── adr/                 # Quyết định kiến trúc (ADR-0001..ADR-0003)
+│   ├── diagrams/            # Sơ đồ phân cấp thực thi & bộ nhớ MI50 (.drawio)
+│   ├── tickets/             # Checklist tiến độ và bằng chứng (kiểm qua tools.progress)
+│   └── results/             # Dữ liệu đo kiểm và manifest adapter ghim SHA-256
+└── .local/                  # Model .mi50, shard nguồn, adapter cục bộ (gitignored)
+```
+
+---
+
+## Biến môi trường
+
+| Biến | Mục đích | Ví dụ / Ghi chú |
+|---|---|---|
+| `ROCM_PATH`, `HIP_PATH` | Đường dẫn cài đặt ROCm khi build HIP và chạy `check-isa.sh` | `/opt/rocm` |
+| `HSA_OVERRIDE_GFX_VERSION` | **Phải bỏ đặt** (`unset`) trước khi chạy trên MI50 thật | Engine từ chối chạy nếu biến này tồn tại |
+| `MUSE_API_KEYS` | Ánh xạ khóa API → `workspace_id` cho `tools/server.py` (phân cách bằng `,`) | `<token_hex>=project_a` (không commit khóa thật) |
+| `MUSE_CHECK_SWIGLU`, `MUSE_CHECK_NORM`, `MUSE_REFERENCE_LIB` | Tự động thiết lập bởi CTest cho bài kiểm Python đối chiếu C++ | Không cần đặt thủ công khi chạy `ctest` |
+
+---
+
+## Kiểm thử và xác minh
+
+```bash
+# 1. CTest (18 bộ C++ host + 1 bộ Python unittest = 19 bộ)
+cmake --build build-native-hip -j"$(nproc)"
+ctest --test-dir build-native-hip --output-on-failure
+
+# 2. Python unittest độc lập
+.venv/bin/python -m unittest discover -v
+
+# 3. Kiểm tra DAG ticket và bảng tiến độ
+.venv/bin/python -m tools.progress --check
+
+# 4. Kiểm toán tĩnh ISA gfx906 (Wave64, 0 spill, 0 dynamic stack)
+./tools/check-isa.sh build-native-hip/isa
+```

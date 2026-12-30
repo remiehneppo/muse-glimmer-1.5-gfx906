@@ -157,9 +157,11 @@ int main(int argc, char **argv) {
         std::string eval_lora_dir;
         std::string eval_prompts_str;
         std::string eval_decode_logits_dir;
+        int eval_verify_block = 1;
         std::string eval_prompts_file;
         bool startup_breakdown = false;
         bool direct_io = false;
+        DraftSampling draft_sampling = DraftSampling::Off;
         int draft_block = 16;
         bool draft_adaptive = false;
         bool tail_checkpoint = false;
@@ -260,6 +262,8 @@ int main(int argc, char **argv) {
                 adapters_dir = need("--adapters-dir");
             else if (arg == "--adapter-strength")
                 adapter_strength = std::stof(need("--adapter-strength"));
+            else if (arg == "--spec-draft-sampling")
+                draft_sampling = parse_draft_sampling(need("--spec-draft-sampling"));
             else if (arg == "--draft-block") {
                 std::string val = need("--draft-block");
                 draft_block_set = true;
@@ -275,7 +279,11 @@ int main(int argc, char **argv) {
                 mode_str = need("--mode");
             else if (arg == "--kv-mode")
                 kv_mode_str = need("--kv-mode");
-            else if (arg == "--ids")
+            else if (arg == "--ids-file") {
+                std::ifstream input(need("--ids-file"));
+                if (!std::getline(input, ids_str))
+                    throw std::invalid_argument("cannot read prompt IDs");
+            } else if (arg == "--ids")
                 ids_str = need("--ids");
             else if (arg == "--max-tokens")
                 max_tokens = std::stoi(need("--max-tokens"));
@@ -307,6 +315,8 @@ int main(int argc, char **argv) {
                 eval_prompts_str = need("--eval-prompts");
             else if (arg == "--eval-decode-logits")
                 eval_decode_logits_dir = need("--eval-decode-logits");
+            else if (arg == "--eval-verify-block")
+                eval_verify_block = parse_strict_int(need("--eval-verify-block"), "eval-verify-block");
             else if (arg == "--eval-prompts-file")
                 eval_prompts_file = need("--eval-prompts-file");
             else if (arg == "--startup-breakdown")
@@ -403,6 +413,10 @@ int main(int argc, char **argv) {
             return 0;
         }
 
+        if (eval_verify_block != 1 && (eval_decode_logits_dir.empty() || serve ||
+            (eval_verify_block != 4 && eval_verify_block != 8 && eval_verify_block != 16) ||
+            eval_verify_block > chunk))
+            throw std::invalid_argument("--eval-verify-block requires --eval-decode-logits and block 4, 8, or 16 within chunk");
         if (vision_a8 && (!adaptive_split_k || vision_path.empty() || !serve))
             throw std::invalid_argument("--vision-a8 requires --serve --vision and --adaptive-split-k");
         if (agent_checkpoints) {
@@ -415,8 +429,8 @@ int main(int argc, char **argv) {
         }
         if (tail_checkpoint && (!serve || (!ram_mib && !vram_mib)))
             throw std::invalid_argument("--kv-cache-tail-checkpoint requires --serve and a cache budget");
-        if (profile_draft && (!serve || assistant_path.empty()))
-            throw std::invalid_argument("--profile-draft requires --serve and --assistant");
+        if (profile_draft && assistant_path.empty())
+            throw std::invalid_argument("--profile-draft requires --assistant");
         if (cost_policy && !prompt_lookup && assistant_path.empty())
             throw std::invalid_argument("cost policy requires a draft source");
         if ((prompt_lookup || cost_policy) && !adapter_name.empty())
@@ -444,6 +458,8 @@ int main(int argc, char **argv) {
         const bool greedy_default = bench || bench_lora || !eval_lora_dir.empty() ||
                                     probe_generation || (!serve && (!assistant_path.empty() || prompt_lookup));
         const float temp = requested_temp.value_or(greedy_default ? 0.0f : 1.0f);
+        if (!std::isfinite(temp) || !std::isfinite(top_p))
+            throw std::invalid_argument("non-finite sampler configuration");
         if (probe_generation && (serve || probe_prefill || verify_cache_tokens || temp != 0 ||
                                  max_tokens < 2 || probe_pos < DFlashDrafter::kWindow ||
                                  probe_pos > capacity - max_tokens || ids.size() < DFlashDrafter::kWindow ||
@@ -452,8 +468,10 @@ int main(int argc, char **argv) {
                                         "2048 suffix IDs and room for generation");
         SamplerConfig sampler{temp, top_k, top_p, seed};
         const SpeculationOptions speculation{
+            .sampling = draft_sampling,
             .adaptive_block = serve && !draft_block_set ? true : draft_adaptive,
-            .record_gpu_events = !serve || prompt_lookup || cost_policy || profile_draft,
+            .record_gpu_events = (!serve && (temp <= 0 || top_k == 1)) ||
+                                 prompt_lookup || cost_policy || profile_draft,
             .lookup = prompt_lookup,
             .cost_policy = cost_policy,
             .window_prefill = serve,
@@ -1193,12 +1211,13 @@ int main(int argc, char **argv) {
             std::cout << "{\"mode\":\"" << mode_str << "\",\"kv_mode\":\"" << kv_mode_str
                       << "\",\"adaptive_split_k\":" << (adaptive_split_k ? "true" : "false")
                       << ",\"chunk\":" << chunk << ",\"capacity\":" << capacity
+                      << ",\"eval_verify_block\":" << eval_verify_block
                       << ",\"prompts\":[";
             for (size_t i = 0; i < named_prompts.size(); ++i) {
                 const auto &[pname, prefix_len, pids] = named_prompts[i];
                 std::string logits_file = pname + "_logits.bin";
                 auto top1_ids = engine.dump_decode_logits(pids, prefix_len,
-                                                          (out_dir / logits_file).string());
+                                                          (out_dir / logits_file).string(), eval_verify_block);
                 engine.reset();
                 std::vector<int> prefix_ids(pids.begin(), pids.begin() + prefix_len);
                 auto greedy_ids =
@@ -1313,14 +1332,17 @@ int main(int argc, char **argv) {
             while (std::getline(std::cin, line)) {
                 cancelled = 0;
                 coordinator.handle_line(line, std::cout, std::cerr,
-                                        [&] { return cancelled != 0; });
+                                        [&] { return cancelled != 0; }, &std::cin);
             }
             return 0;
         }
         InferenceTrace cli_trace(trace_layers, "cli");
         RunStats stats{};
         std::vector<int> out_ids;
-        if (!dump_dflash_dir.empty() || test_dflash || bench_dflash || !assistant_path.empty()) {
+        const bool sampled_request = !sampler.greedy();
+        const char *fallback = dflash_fallback(sampler, draft_sampling, !assistant_path.empty(),
+                                               chunk, draft_block);
+        if (!dump_dflash_dir.empty() || test_dflash || bench_dflash || !*fallback) {
             if (assistant_path.empty())
                 throw std::invalid_argument("--assistant <path> is required for DFlash modes");
             DFlashDrafter drafter(assistant_path, engine.embed_codes(), engine.embed_meta(),
@@ -1550,8 +1572,13 @@ int main(int argc, char **argv) {
 
             DFlashStats dstats{};
             out_ids = engine.generate_speculative(&drafter, ids, max_tokens, draft_block, sampler,
-                                                 speculation, &dstats);
+                                                 speculation, &dstats, &stats);
             if (bench) {
+                if (sampled_request) {
+                    print_bench_json(std::cout, mode_str, capacity, chunk, stats, out_ids,
+                                     speculation_json(dstats));
+                    return 0;
+                }
                 print_dflash_stats_json(std::cout, dstats, std::nullopt);
                 std::cout << "\n";
                 return 0;
@@ -1581,6 +1608,13 @@ int main(int argc, char **argv) {
         if (bench) {
             std::string extra =
                 startup_breakdown ? format_startup_json(engine.startup_timing()) : std::string{};
+            if (sampled_request && (draft_sampling != DraftSampling::Off || !assistant_path.empty())) {
+                DFlashStats spec{};
+                spec.fallback_reason = fallback;
+                spec.generated_tokens = stats.generated_tokens;
+                spec.decode_ms = stats.decode_ms;
+                extra += speculation_json(spec);
+            }
             print_bench_json(std::cout, mode_str, capacity, chunk, stats, out_ids, extra);
         } else {
             for (size_t i = 0; i < out_ids.size(); ++i) {

@@ -109,27 +109,40 @@ def read_ras_snapshot(dev: Path) -> dict[str, dict[str, int]]:
     if not ras_dir.is_dir():
         return result
     for entry in sorted(ras_dir.glob("*_err_count")):
-        parsed = parse_ras_counts(_read_text(entry))
-        if parsed:
-            result[entry.name] = parsed
+        result[entry.name] = parse_ras_counts(_read_text(entry))
     return result
+
+
+def ecc_complete(snapshot: dict[str, dict[str, int]]) -> bool:
+    return bool(snapshot) and all(set(counts) == {"ce", "ue"} for counts in snapshot.values())
+
+
+def ecc_clean(snapshot: dict[str, dict[str, int]]) -> bool:
+    return ecc_complete(snapshot) and all(
+        value == 0 for counts in snapshot.values() for value in counts.values()
+    )
+
+
+def require_clean_ecc(snapshot: dict[str, dict[str, int]]) -> None:
+    if not ecc_clean(snapshot):
+        raise RuntimeError(f"missing, incomplete or nonzero RAS ECC counters: {snapshot}")
 
 
 def compute_ecc_delta(
     before: dict[str, dict[str, int]], after: dict[str, dict[str, int]]
 ) -> tuple[dict[str, dict[str, int]], bool]:
-    """Compute per-counter ECC deltas and return (delta_map, all_zero)."""
+    """Report deltas, accepting only two complete, clean snapshots."""
     delta: dict[str, dict[str, int]] = {}
-    if not before or not after or set(before.keys()) != set(after.keys()):
+    if not ecc_complete(before) or not ecc_complete(after) or before.keys() != after.keys():
         return delta, False
-    ok = True
+    ok = ecc_clean(before) and ecc_clean(after)
     keys = sorted(set(before) | set(after))
     for key in keys:
         b = before.get(key, {})
         a = after.get(key, {})
         sub: dict[str, int] = {}
         for kind in sorted(set(b) | set(a)):
-            diff = a.get(kind, 0) - b.get(kind, 0)
+            diff = a[kind] - b[kind]
             sub[kind] = diff
             if diff != 0:
                 ok = False
@@ -209,10 +222,7 @@ def inspect_device(sysfs_root: Path = Path("/sys/class/drm"), card: str | None =
     fclk_tbl, fclk_act = parse_dpm_table(_read_text(dev / "pp_dpm_fclk"))
     snap = sample_device(dev)
     ecc = read_ras_snapshot(dev)
-    ecc_available = bool(ecc)
-    ecc_total_nonzero = any(
-        val != 0 for counts in ecc.values() for val in counts.values()
-    )
+    ecc_available = ecc_complete(ecc)
     return {
         "device_path": str(dev),
         "vendor": _read_text(dev / "vendor"),
@@ -230,7 +240,7 @@ def inspect_device(sysfs_root: Path = Path("/sys/class/drm"), card: str | None =
         "pp_od_clk_voltage_present": (dev / "pp_od_clk_voltage").exists(),
         "ecc": ecc,
         "ecc_available": ecc_available,
-        "ecc_clean": ecc_available and not ecc_total_nonzero,
+        "ecc_clean": ecc_clean(ecc),
     }
 
 
@@ -301,6 +311,8 @@ def run_with_telemetry(
     """Execute cmd while polling MI50 sysfs telemetry in a background thread."""
     dev = find_mi50_card(sysfs_root=sysfs_root, card=card)
     ecc_before = read_ras_snapshot(dev)
+    if check_ecc:
+        require_clean_ecc(ecc_before)
     samples: list[dict[str, Any]] = []
     stop_event = threading.Event()
     interval_s = max(0.005, interval_ms / 1000.0)
@@ -316,7 +328,7 @@ def run_with_telemetry(
     t0 = time.monotonic()
     thread.start()
     try:
-        proc = subprocess.run(cmd, env=run_env, text=True, capture_output=True)
+        proc = subprocess.run(cmd, env=run_env, text=True, capture_output=True, check=False)
     finally:
         duration_s = time.monotonic() - t0
         stop_event.set()
@@ -328,7 +340,7 @@ def run_with_telemetry(
     summary["command"] = cmd
     summary["returncode"] = proc.returncode
     if check_ecc and not summary["ecc_ok"]:
-        summary["error"] = "new RAS ECC errors detected during run"
+        summary["error"] = "incomplete or nonzero RAS ECC counters"
     return proc, summary
 
 
@@ -374,7 +386,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(proc.stderr)
         return proc.returncode
     if not summary["ecc_ok"]:
-        sys.stderr.write("mi50_telemetry: ECC error count increased\n")
+        sys.stderr.write("mi50_telemetry: missing or nonzero ECC counters\n")
         return 2
     return 0
 

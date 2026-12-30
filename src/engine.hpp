@@ -135,6 +135,7 @@ class MuseEngine {
     Buffer d_sample_ids_;
     Buffer d_dflash_taps_;
     Buffer d_dflash_swa_backup_;
+    AutoCalibration sampling_calibration_;
     Buffer d_dflash_batch_vals_;
     Buffer d_dflash_batch_ids_;
     Buffer d_dflash_batch_preds_;
@@ -543,7 +544,7 @@ public:
         if (ws_.kv_cache_vram_bytes > 0)
             d_vram_cache_.allocate(ws_.kv_cache_vram_bytes);
         d_scratch_.allocate(ws_.scratch_bytes);
-        d_sample_vals_.allocate(16384 * sizeof(float));
+        d_sample_vals_.allocate((vocab + kFullVocabBlocks) * sizeof(float));
         d_sample_ids_.allocate(16384 * sizeof(int32_t));
         hipLaunchKernelGGL(init_rope_freq, dim3(1), dim3(64), 0, stream_.handle,
                            scratch_ptr<double>(ws_.off_rope_freq));
@@ -752,7 +753,7 @@ public:
     bool forward_chunk(int pos, std::span<const int> ids, bool all_logits = false,
                        TraceData *trace = nullptr, uint16_t *d_taps_out = nullptr,
                        int32_t *d_verify_preds_out = nullptr, bool ids_on_device = false,
-                       int device_m = 0, const char *phase = "prefill") {
+                       int device_m = 0, const char *phase = "prefill", bool verify = false) {
         const auto sv = scratch_views();
         int32_t *d_ids = sv.ids;
         int m = 0;
@@ -820,7 +821,6 @@ public:
             return host;
         };
 
-        const bool verify = all_logits && d_verify_preds_out != nullptr;
         bool use_fused = (trace == nullptr);
         if (use_fused) {
             hipLaunchKernelGGL(batched_rmsnorm_a8, dim3(m), dim3(256), 0, stream_.handle, d_x,
@@ -1094,10 +1094,12 @@ public:
         return logits;
     }
 
-    // Prefill ids[0..prefix_len) and dump M=1 decode logits for each position
+    // Offline teacher forcing: compare M=1 decode with the sampled verify schedule
     // in [prefix_len, ids.size()) to a raw FP32 binary file. Returns per-step argmax IDs.
     std::vector<int> dump_decode_logits(std::span<const int> ids, int prefix_len,
-                                        const std::string &out_bin_path) {
+                                        const std::string &out_bin_path, int block = 1) {
+        if ((block != 1 && block != 4 && block != 8 && block != 16) || block > plan_.chunk)
+            throw std::invalid_argument("expected eval block 1, 4, 8 or 16 within chunk");
         if (prefix_len < 1 || size_t(prefix_len) >= ids.size())
             throw std::invalid_argument("prefix_len must satisfy 1 <= prefix_len < ids.size()");
         reset();
@@ -1109,22 +1111,24 @@ public:
         std::ofstream out(out_bin_path, std::ios::binary | std::ios::trunc);
         if (!out)
             throw std::runtime_error("cannot open logits output: " + out_bin_path);
-        std::vector<float> host_logits(vocab);
+        std::vector<float> host_logits(size_t(block) * vocab);
         std::vector<int> top1_ids;
         top1_ids.reserve(ids.size() - size_t(prefix_len));
-        for (size_t pos = size_t(prefix_len); pos < ids.size(); ++pos) {
-            forward_chunk(int(pos), ids.subspan(pos, 1), false, nullptr);
+        for (size_t pos = size_t(prefix_len); pos < ids.size(); pos += block) {
+            size_t rows = std::min(size_t(block), ids.size() - pos);
+            forward_chunk(int(pos), ids.subspan(pos, rows), true, nullptr, nullptr, nullptr,
+                          false, 0, "decode", block > 1);
+            size_t bytes = rows * vocab * sizeof(float);
             HIP(hipMemcpyAsync(host_logits.data(), scratch_ptr<float>(ws_.off_logits),
-                               size_t(vocab) * sizeof(float), hipMemcpyDeviceToHost,
-                               stream_.handle));
+                               bytes, hipMemcpyDeviceToHost, stream_.handle));
             HIP(hipStreamSynchronize(stream_.handle));
-            out.write(reinterpret_cast<const char *>(host_logits.data()),
-                      static_cast<std::streamsize>(size_t(vocab) * sizeof(float)));
+            out.write(reinterpret_cast<const char *>(host_logits.data()), std::streamsize(bytes));
             if (!out)
                 throw std::runtime_error("failed writing logits output: " + out_bin_path);
-            int best = int(std::max_element(host_logits.begin(), host_logits.end()) -
-                           host_logits.begin());
-            top1_ids.push_back(best);
+            for (size_t r = 0; r < rows; ++r) {
+                auto first = host_logits.begin() + r * vocab;
+                top1_ids.push_back(int(std::max_element(first, first + vocab) - first));
+            }
         }
         return top1_ids;
     }
@@ -1155,12 +1159,11 @@ public:
             hipLaunchKernelGGL(full_vocab_max_stage1, dim3(kFullVocabBlocks), dim3(256), 0,
                                stream_.handle, d_logits, vocab, d_sample_vals_.as<float>(),
                                d_sample_ids_.as<int32_t>());
-            hipLaunchKernelGGL(full_vocab_hist_stage1, dim3(kFullVocabBlocks), dim3(256), 0,
+            hipLaunchKernelGGL(full_vocab_weights, dim3(kFullVocabBlocks), dim3(256), 0,
                                stream_.handle, d_logits, vocab, cfg.temperature,
                                d_sample_vals_.as<float>(), d_sample_vals_.as<float>() + kFullVocabBlocks);
             hipLaunchKernelGGL(full_vocab_pick_stage2, dim3(1), dim3(256), 0, stream_.handle,
-                               d_logits, vocab, cfg.temperature, cfg.top_p,
-                               d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>(),
+                               d_logits, vocab, cfg.top_p,
                                d_sample_vals_.as<float>() + kFullVocabBlocks,
                                scratch_ptr<uint64_t>(ws_.off_rng_state), d_out_id);
             int32_t tok = -1;
@@ -1438,14 +1441,12 @@ public:
                     hipLaunchKernelGGL(full_vocab_max_stage1, dim3(kFullVocabBlocks), dim3(256), 0,
                                        stream_.handle, sv.logits, vocab,
                                        d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>());
-                    hipLaunchKernelGGL(full_vocab_hist_stage1, dim3(kFullVocabBlocks), dim3(256), 0,
+                    hipLaunchKernelGGL(full_vocab_weights, dim3(kFullVocabBlocks), dim3(256), 0,
                                        stream_.handle, sv.logits, vocab, sampler.temperature,
                                        d_sample_vals_.as<float>(),
                                        d_sample_vals_.as<float>() + kFullVocabBlocks);
                     hipLaunchKernelGGL(full_vocab_pick_stage2, dim3(1), dim3(256), 0,
-                                       stream_.handle, sv.logits, vocab, sampler.temperature,
-                                       sampler.top_p, d_sample_vals_.as<float>(),
-                                       d_sample_ids_.as<int32_t>(),
+                                       stream_.handle, sv.logits, vocab, sampler.top_p,
                                        d_sample_vals_.as<float>() + kFullVocabBlocks,
                                        sv.rng_state, sv.out_id);
                 } else {
@@ -1492,7 +1493,7 @@ public:
 
     bool run_decode_device_step(int pos, const SamplerConfig &sampler) {
         const auto splits = splits_for(pos);
-        bool is_greedy = (sampler.temperature <= 0.0f || sampler.top_k == 1);
+        bool is_greedy = sampler.greedy();
         bool can_fused_greedy = is_greedy;
         DecodeGraphKey key{kv_mode_,
                            splits,
@@ -1674,7 +1675,7 @@ public:
         if (emit && !emit(token))
             limit = int(out.size());
 
-        bool is_greedy = (sampler.temperature <= 0.0f || sampler.top_k == 1);
+        bool is_greedy = sampler.greedy();
         bool use_gpu_sampler = is_greedy || (sampler.top_k >= 0 && sampler.top_k <= 64);
         std::vector<double> step_times_ms;
         step_times_ms.reserve(size_t(limit));
@@ -1972,14 +1973,14 @@ public:
         if (!d_dflash_swa_backup_.ptr) {
             d_dflash_swa_backup_.allocate(WorkspacePlan::kLocalLayers * 2u *
                                           size_t(DFlashDrafter::kMaxBlock) * 512u);
-            size_t max_argmax_blocks = verify_argmax_blocks(kPaddedVocab);
+            size_t max_argmax_blocks = std::max(4096u, verify_argmax_blocks(kPaddedVocab));
             d_dflash_batch_vals_.allocate(size_t(DFlashDrafter::kMaxBlock) * max_argmax_blocks *
                                           sizeof(float));
             d_dflash_batch_ids_.allocate(size_t(DFlashDrafter::kMaxBlock) * max_argmax_blocks *
                                          sizeof(int32_t));
-            d_dflash_batch_preds_.allocate(size_t(DFlashDrafter::kMaxBlock) * sizeof(int32_t));
+            d_dflash_batch_preds_.allocate(size_t(DFlashDrafter::kMaxBlock + 1) * sizeof(int32_t));
             h_dflash_drafts_.allocate(size_t(DFlashDrafter::kMaxBlock) * sizeof(int32_t));
-            h_dflash_preds_.allocate(size_t(DFlashDrafter::kMaxBlock) * sizeof(int32_t));
+            h_dflash_preds_.allocate(size_t(DFlashDrafter::kMaxBlock + 1) * sizeof(int32_t));
         }
     }
 
@@ -2060,7 +2061,7 @@ public:
         const SamplerConfig &sampler, SpeculationOptions options, DFlashStats *stats = nullptr,
         RunStats *run_stats = nullptr, std::function<void(bool)> checkpoint = {},
         std::function<bool(int)> emit = {}) {
-        const auto [adaptive_block, record_gpu_events, lookup, cost_policy, window_prefill,
+        auto [sampling, adaptive_block, record_gpu_events, lookup, cost_policy, window_prefill,
                     checkpoint_tokens, tail_checkpoint, forced_cycles] = options;
         if (sampler.temperature < 0.0f || sampler.top_k < 0 || sampler.top_p <= 0.0f ||
             sampler.top_p > 1.0f)
@@ -2071,10 +2072,17 @@ public:
             throw std::invalid_argument("draft_block must be 4, 8, or 16");
         if (plan_.chunk < draft_block)
             throw std::invalid_argument("engine chunk must be >= draft_block");
-        bool is_greedy = (sampler.temperature <= 0.0f || sampler.top_k == 1);
-        if (!is_greedy)
-            throw std::invalid_argument(
-                "speculative decoding requires greedy sampling");
+        bool is_greedy = sampler.greedy();
+        if (is_greedy) {
+            sampling = DraftSampling::Off;
+        } else {
+            if (!drafter || sampling == DraftSampling::Off || forced_cycles ||
+                sampler.top_k < 2 || sampler.top_k > 64)
+                throw std::invalid_argument("unsupported speculative sampling configuration");
+            lookup = false;
+            if (sampling == DraftSampling::Auto)
+                cost_policy = true;
+        }
 
         if (!drafter && !lookup)
             throw std::invalid_argument("missing draft source");
@@ -2142,6 +2150,11 @@ public:
             .adaptive_block = adaptive_block,
             .lookup = lookup,
             .cost_policy = cost_policy,
+            .sampling = sampling,
+            .calibration = sampling == DraftSampling::Auto
+                               ? sampling_calibration_.for_request(
+                                     sampler, InferenceTrace::current != nullptr, gpu_timing)
+                               : nullptr,
         });
 
         struct MuseSpeculativeDriver {
@@ -2158,6 +2171,10 @@ public:
             double sum_sel_ms = 0.0;
             double sum_verify_ms = 0.0;
             double sum_rollback_ms = 0.0;
+            bool sampled = false;
+            double target_ms = 0, rejection_ms = 0, proposal_ms = 0;
+            HipGraphSlot sample_graphs[3][2]{};
+            Event ev_sample{}, ev_reject{};
             Event ev_v0, ev_v1, ev_rb0, ev_rb1, ev_cm0, ev_cm1;
             DFlashTimingEvents dev_ev{};
             bool pending_rb_ev = false;
@@ -2233,7 +2250,36 @@ public:
                     HIP(hipStreamSynchronize(engine.stream_.handle));
             }
 
-            bool verify_block(int verify_pos, int anchor, const SpeculativeStepPlan &step,
+            void sample_rows(int rows, bool probabilistic) {
+                auto stream = engine.stream_.handle;
+                auto *values = engine.d_dflash_batch_vals_.as<float>();
+                auto *ids = engine.d_dflash_batch_ids_.as<int32_t>();
+                auto *preds = engine.d_dflash_batch_preds_.as<int32_t>();
+                auto *samples = drafter->samples();
+                auto enqueue = [&] {
+                    hipLaunchKernelGGL(HIP_KERNEL_NAME(topk_stage1<64>), dim3(64, rows),
+                                       dim3(256), 0, stream,
+                                       engine.scratch_ptr<float>(engine.ws_.off_logits), vocab,
+                                       sampler.top_k, values, ids);
+                    hipLaunchKernelGGL(topk_topp_sample_stage2, dim3(1, rows), dim3(256), 0,
+                                       stream, values, ids, 64 * sampler.top_k, sampler.top_k,
+                                       sampler.temperature, sampler.top_p, nullptr, preds, samples);
+                    if (gpu_timing) HIP(hipEventRecord(ev_sample.handle, stream));
+                    if (probabilistic)
+                        hipLaunchKernelGGL(reject_drafts, dim3(rows - 1), dim3(64), 0, stream,
+                                           samples, drafter->draft_out_dev(), preds);
+                    hipLaunchKernelGGL(matching_prefix, dim3(1), dim3(64), 0, stream, samples,
+                                       drafter->draft_out_dev(), preds, rows, probabilistic);
+                    if (gpu_timing) HIP(hipEventRecord(ev_reject.handle, stream));
+                };
+                // Request-local graphs bind only this sampler's temperature, K and P.
+                auto &graph = sample_graphs[rows == 4 ? 0 : rows == 8 ? 1 : 2][probabilistic];
+                if (gpu_timing || !engine.hip_graph_enabled_ || InferenceTrace::current ||
+                    (!graph.valid() && !graph.capture(stream, enqueue)) || !graph.launch(stream))
+                    enqueue();
+            }
+
+            VerifyResult verify_block(int verify_pos, int anchor, const SpeculativeStepPlan &step,
                               std::span<const int> drafts, std::vector<int> &verify_ids,
                               std::vector<int32_t> &preds) {
                 const int cur_block = step.choice.block;
@@ -2243,9 +2289,15 @@ public:
                 int32_t *h_preds = engine.h_dflash_preds_.as<int32_t>();
 
                 const bool device_draft = !step.is_forced && !from_lookup;
+                bool probabilistic = step.choice.source == DraftSource::Probabilistic;
+                if (sampled)
+                    hipLaunchKernelGGL(prepare_spec_samples, dim3(1), dim3(64), 0,
+                                       engine.stream_.handle, drafter->samples(),
+                                       engine.scratch_ptr<uint64_t>(engine.ws_.off_rng_state),
+                                       sampler.temperature);
                 if (device_draft) {
                     drafter->draft_block_async(engine.stream_.handle, anchor, cur_block,
-                                               gpu_timing ? &dev_ev : nullptr);
+                                               gpu_timing ? &dev_ev : nullptr, probabilistic);
                     hipLaunchKernelGGL(dflash_pack_verify_ids_kernel, dim3(1), dim3(64), 0,
                                        engine.stream_.handle, int32_t(anchor),
                                        drafter->draft_out_dev(), cur_block,
@@ -2269,27 +2321,35 @@ public:
                 try {
                     auto host_ids = device_draft ? std::span<const int>{}
                                                  : std::span<const int>(verify_ids);
-                    bool logits = engine.forward_chunk(
+                    engine.forward_chunk(
                         verify_pos, host_ids, true, nullptr, d_taps,
-                        engine.d_dflash_batch_preds_.as<int32_t>(), device_draft, cur_block);
+                        sampled ? nullptr : engine.d_dflash_batch_preds_.as<int32_t>(),
+                        device_draft, cur_block, "verify", true);
                     if (gpu_timing)
                         HIP(hipEventRecord(ev_v1.handle, engine.stream_.handle));
-                    if (device_draft) {
+                    if (sampled) sample_rows(cur_block, probabilistic);
+                    if (device_draft && !sampled) {
                         HIP(hipMemcpyAsync(engine.h_dflash_drafts_.ptr, drafter->draft_out_dev(),
                                            size_t(cur_block - 1) * sizeof(int32_t),
                                            hipMemcpyDeviceToHost, engine.stream_.handle));
                     }
                     HIP(hipMemcpyAsync(h_preds, engine.d_dflash_batch_preds_.ptr,
-                                       size_t(cur_block) * sizeof(int32_t), hipMemcpyDeviceToHost,
+                                       size_t(cur_block + sampled) * sizeof(int32_t), hipMemcpyDeviceToHost,
                                        engine.stream_.handle));
                     HIP(hipStreamSynchronize(engine.stream_.handle));
-                    if (device_draft) {
+                    if (sampled) {
+                        if (h_preds[cur_block] < 0 || h_preds[cur_block] >= cur_block)
+                            throw std::runtime_error("invalid GPU match count");
+                        std::copy_n(h_preds, h_preds[cur_block], verify_ids.begin() + 1);
+                    } else if (device_draft) {
                         std::copy_n(engine.h_dflash_drafts_.as<int32_t>(), cur_block - 1,
                                     verify_ids.begin() + 1);
                     }
                     std::copy_n(h_preds, cur_block, preds.begin());
-                    engine.prefix_.forward(verify_ids,
-                                           [&](int, std::span<const int>) { return logits; });
+                    // Workspace row zero is not the last committed row.
+                    int valid = sampled ? h_preds[cur_block] + 1 : cur_block;
+                    engine.prefix_.forward(std::span(verify_ids).first(valid),
+                                           [](int, std::span<const int>) { return false; });
                 } catch (...) {
                     engine.prefix_.reset();
                     throw;
@@ -2302,12 +2362,23 @@ public:
                         sum_sel_ms += event_ms(dev_ev.ev_head.handle, dev_ev.ev_sel.handle);
                     }
                     sum_verify_ms += event_ms(ev_v0.handle, ev_v1.handle);
+                    if (sampled) {
+                        target_ms += event_ms(ev_v1.handle, ev_sample.handle);
+                        if (probabilistic) {
+                            proposal_ms += event_ms(dev_ev.ev_head.handle, dev_ev.ev_sel.handle);
+                            rejection_ms += event_ms(ev_sample.handle, ev_reject.handle);
+                        }
+                    }
                 }
-                return need_swa_backup;
+                return {need_swa_backup, sampled ? h_preds[cur_block] : -1};
             }
 
             void rollback_and_commit(int verify_pos, int kv_commit, int cur_block,
                                      bool need_swa_backup, bool sync_for_cost) {
+                if (sampled)
+                    HIP(hipMemcpyAsync(engine.scratch_ptr<uint64_t>(engine.ws_.off_rng_state),
+                                       &drafter->samples()->after[kv_commit - 1], sizeof(uint64_t),
+                                       hipMemcpyDeviceToDevice, engine.stream_.handle));
                 if (kv_commit < cur_block) {
                     if (gpu_timing)
                         HIP(hipEventRecord(ev_rb0.handle, engine.stream_.handle));
@@ -2357,6 +2428,7 @@ public:
             .sum_sel_ms = 0.0,
             .sum_verify_ms = 0.0,
             .sum_rollback_ms = 0.0,
+            .sampled = !is_greedy,
             .ev_v0 = {},
             .ev_v1 = {},
             .ev_rb0 = {},
@@ -2377,6 +2449,18 @@ public:
             peak_vram_bytes_ = std::max(peak_vram_bytes_, total_vram - free_vram);
         }
         if (stats) {
+            if (!is_greedy && summary.cycles)
+                stats->sampling_mode = !summary.probabilistic_cycles ? "greedy" :
+                    summary.probabilistic_cycles == summary.cycles ? "probabilistic" : "mixed";
+            if (!summary.cycles)
+                stats->fallback_reason = scheduler.total_bypass_steps() ? "cooldown" : "target";
+            stats->accepted_tokens = summary.matched_emitted;
+            stats->rejected_tokens = summary.rejected;
+            stats->verified_emitted = summary.verified_emitted;
+            stats->timed = gpu_timing;
+            stats->draft_sample_ms = driver.proposal_ms;
+            stats->target_sample_ms = driver.target_ms;
+            stats->rejection_ms = driver.rejection_ms;
             stats->skipped_prefill_tokens = skip;
             stats->calibration_cycles = scheduler.calibration_cycles();
             stats->calibration_ms = scheduler.calibration_ms();

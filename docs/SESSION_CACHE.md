@@ -88,6 +88,10 @@ Khi DFlash hoạt động, JSONL trả thêm `dflash_skipped_prefill_tokens`. Đ
 {"clear_cache":"all"}
 ```
 
+Gateway đếm cả body truyền theo chunk và trả 413 khi vượt 16 MiB. Mỗi yêu cầu sinh giữ chỗ từ trước khi xử lý prompt đến khi kết thúc phản hồi, kể cả SSE. Tối đa 32 chỗ chờ ngoài lượt đang chạy. Khi đầy, gateway trả 429. ID đang dùng trong cùng workspace trả 409. Hai workspace được dùng cùng ID. Hủy lượt chờ qua `POST /v1/requests/{request_id}/cancel` giải phóng lượt mà không cần đợi GPU. API Responses trả trạng thái `cancelled` và không lưu lịch sử thành công.
+
+Khi JSONL không gửi lại seed, lần rút token đầu vẫn làm thay đổi RNG dù độ dài KV giữ nguyên. Khi chuyển phiên, coordinator lưu lại checkpoint đã đổi để lần khôi phục tiếp tục đúng con trỏ.
+
 Khi stream, mỗi dòng token có `token` và `request_id`, sau cùng là bản ghi thống kê có `out_ids`. Dùng `reset:true` kèm prompt để xóa checkpoint của phiên và chạy lạnh. Với seed tường minh, mỗi request HTTP khởi tạo lại sampler. KV chỉ chứa token đã forward. Snapshot thiếu logits chỉ dùng cho append. Checkpoint định kỳ nằm ở cuối chunk đi qua mốc để giữ nguyên lịch forward.
 
 Radix tree so sánh ID trực tiếp. Block chỉ dùng chung khi cùng workspace, model, tokenizer, layout, arithmetic, attention, LoRA và lịch chunk đến hết forward tạo block. Chỉ sao chép block mới hoặc thay đổi, gồm block biên chưa đầy. Mỗi snapshot giữ tối đa 2.048 token local, với vị trí vật lý modulo kích thước vòng. Ngân sách tính payload, logits, ID, lịch, tham chiếu và ước lượng bảo thủ cho metadata. Bộ đệm pinned tái sử dụng tối đa 256 MiB, scratch nén, lịch sử HTTP và RAM tiến trình nằm ngoài ngân sách cache. Nếu CMake tìm thấy liblz4, `--kv-cache-compression lz4` giữ bản nén khi tiết kiệm ít nhất 5% trên block.

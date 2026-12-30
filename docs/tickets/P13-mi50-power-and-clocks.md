@@ -11,6 +11,7 @@
 Phụ thuộc: P0-05
 
 - [x] Tạo `tools/mi50_telemetry.py` lấy mẫu `20 ms` từ sysfs (`pp_dpm_sclk`, `pp_dpm_mclk`, `pp_dpm_fclk`, `power1_input` dự phòng `power1_average`, `in0_input`, `temp1/2/3` và toàn bộ `ras/*_err_count`).
+- [x] Kiểm tra CE và UE đầy đủ, bằng 0 cả trước và sau tải. Từ chối bộ đếm thiếu hoặc lỗi cũ không tăng.
 - [x] Hỗ trợ bọc lệnh chạy `muse-run` để tính công suất trung bình, `SCLK` trung vị, `J/tok`, `tok/J` và báo lỗi ngay nếu phát sinh bất kỳ lỗi ECC nào.
 - [x] Kiểm thử unit test cho bộ phân tích sysfs giả lập và chạy thử trên MI50 ghi nhận baseline `pp512` và decode `8K`.
 

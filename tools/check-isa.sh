@@ -7,7 +7,9 @@ rm -rf "$out"
 mkdir -p "$out"
 revision=$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("tools/target.json").read_text())["revision"])')
 
-for unit in probe unpack norm swiglu gemm w4a16 lm_head attention kv_q4 muse_run; do
+for unit in probe unpack norm swiglu gemm w4a16 lm_head attention kv_q4 muse_run spec_sampling; do
+    source_file="src/$unit.hip.cpp"
+    if [[ $unit == spec_sampling ]]; then source_file="tests/spec_sampling.hip.cpp"; fi
     stem="$out/$unit"
     flags=()
     if [[ $unit != probe && $unit != unpack ]]; then
@@ -17,7 +19,7 @@ for unit in probe unpack norm swiglu gemm w4a16 lm_head attention kv_q4 muse_run
         flags=(-ffp-contract=off "-DMUSE_REVISION=\"$revision\"")
     fi
     "$R/lib/llvm/bin/clang++" --rocm-path="$R" --offload-arch=gfx906 -O3 -std=gnu++20 \
-        "${flags[@]}" -Isrc -x hip --offload-device-only --no-gpu-bundle-output "src/$unit.hip.cpp" -o "$stem.hsaco"
+        "${flags[@]}" -Isrc -x hip --offload-device-only --no-gpu-bundle-output "$source_file" -o "$stem.hsaco"
     "$R/lib/llvm/bin/llvm-readelf" -hn "$stem.hsaco" > "$stem.metadata"
     "$R/lib/llvm/bin/llvm-objdump" -d "$stem.hsaco" > "$stem.isa"
     grep -q 'gfx906' "$stem.metadata"
@@ -78,6 +80,10 @@ for heads in 2 4; do
         />:/ {active = index($0, name)}
         active && $1 == "v_dot2_f32_f16" {found = 1}
         END {exit !found}' "$out/attention.isa"
+done
+
+for kernel in prepare_spec_samples reject_drafts matching_prefix dflash_selector_walk_kernel topk_topp_sample_stage2; do
+    grep -q "$kernel" "$out/muse_run.metadata"
 done
 
 # Only the FP32 prefill schedule may run in the engine.

@@ -26,6 +26,7 @@ DEFAULT_MODEL_NAME = "muse-glimmer-1.5-30b"
 DEFAULT_KV_CACHE_RAM_MIB = 16384
 DEFAULT_KV_CACHE_VRAM_MIB = 0
 DEFAULT_KV_CACHE_MAX_SESSIONS = 32
+MAX_QUEUED_REQUESTS = 32
 
 
 @dataclasses.dataclass
@@ -56,6 +57,8 @@ class EngineConfig:
     adapter_strength: float | None = None
     assistant: Path | None = None
     draft_block: str = "adaptive"
+    spec_draft_sampling: str = "off"
+    profile_draft: bool = False
     prompt_lookup: bool = False
     draft_policy: str | None = None
     agent_checkpoints: bool = False
@@ -132,6 +135,10 @@ class EngineConfig:
             cmd.extend(["--adapter-strength", str(self.adapter_strength)])
         if self.assistant is not None:
             cmd.extend(["--assistant", str(self.assistant)])
+        if self.profile_draft:
+            cmd.append("--profile-draft")
+        if self.spec_draft_sampling != "off":
+            cmd.extend(["--spec-draft-sampling", self.spec_draft_sampling])
         if self.prompt_lookup:
             cmd.append("--prompt-lookup")
         if self.agent_checkpoints:
@@ -166,6 +173,9 @@ SPECULATION_STAT_KEYS: tuple[str, ...] = (
     "lookup_ms",
     "verify_ms",
     "draft_source",
+    "spec_sampling_mode", "spec_fallback_reason", "draft_sample_ms", "target_sample_ms",
+    "rejection_ms", "accepted_tokens", "rejected_tokens", "tokens_per_cycle",
+    "spec_ms_per_token", "spec_speedup",
     "recomputed_tokens",
     "checkpoint_restore_ms",
     "ms_per_emitted_token",
@@ -491,6 +501,7 @@ def build_request_entry(
         entry[spec.dict_key] = (
             raw if spec.recent_round < 0 else round(float(raw), spec.recent_round)
         )
+    entry.update({k: st[k] for k in SPECULATION_STAT_KEYS if k in st})
     return entry
 
 
@@ -524,6 +535,7 @@ def build_health(
             "assistant": bool(config.assistant is not None),
             "prompt_lookup": config.prompt_lookup,
             "draft_policy": config.draft_policy,
+            "spec_draft_sampling": config.spec_draft_sampling,
             "agent_checkpoints": config.agent_checkpoints,
             "kv_cache_tail_checkpoint": config.kv_cache_tail_checkpoint,
             "draft_block": config.draft_block
@@ -583,6 +595,10 @@ def format_metrics_prometheus(
         for k, v in metrics.last_speculation.items()
         if isinstance(v, (int, float))
     )
+    if "spec_sampling_mode" in metrics.last_speculation:
+        mode = metrics.last_speculation["spec_sampling_mode"]
+        reason = metrics.last_speculation.get("spec_fallback_reason", "")
+        lines.append(f'muse_spec_sampling_info{{mode="{mode}",fallback="{reason}"}} 1')
     lines.extend(
         f"{prom} {metrics_dict_obj[key]}" for key, prom in _DFLASH_PROM_ORDER
     )
@@ -633,6 +649,7 @@ class GenerationBackend(Protocol):
         tokenizer_ms: float = 0.0,
         endpoint: str = "internal",
         model_name: str = "",
+        text_stops: bool = False,
     ) -> AsyncIterator[tuple[str, Any]]: ...
     def health(self, responses_in_ram: int) -> dict[str, Any]: ...
     def metrics_dict(self, responses_in_ram: int) -> dict[str, Any]: ...
@@ -653,10 +670,9 @@ class MuseServeBackend:
         self._active_request_id: str | None = None
         self._active_workspace_id: str | None = None
         self._cancel_sent_for: str | None = None
-        self._stop_reason_for: dict[str, str] = {}
-        self._queued_waiters: dict[str, tuple[str, threading.Event]] = {}
+        self._stop_reason_for: dict[tuple[str, str], str] = {}
+        self._queued_waiters: dict[tuple[str, str], tuple[asyncio.Task[bool], threading.Event]] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
-        self._queued_requests = 0
         self.tokenizer_ms = 0.0
         self.queue_ms = 0.0
         self.suffix_ms = 0.0
@@ -786,20 +802,28 @@ class MuseServeBackend:
 
     def stop_request(self, request_id: str, workspace_id: str | None = None) -> bool:
         """Send SIGUSR1 because a configured stop sequence matched (counts as completed)."""
-        self._stop_reason_for[request_id] = "stop_sequence"
         ok = self.cancel_request(request_id, workspace_id=workspace_id)
-        if not ok:
-            self._stop_reason_for.pop(request_id, None)
+        if (ok and self._active_workspace_id is not None
+                and workspace_id in (None, self._active_workspace_id)
+                and self._cancel_sent_for == request_id):
+            self._stop_reason_for[(self._active_workspace_id, request_id)] = "stop_sequence"
         return ok
 
     def cancel_request(self, request_id: str, workspace_id: str | None = None) -> bool:
-        """Cancel a queued waiter or send SIGUSR1 to the currently active request."""
-        waiter = self._queued_waiters.get(request_id)
+        """Cancel a queued lock acquisition or signal the active worker."""
+        if workspace_id is None:
+            if self._active_request_id == request_id:
+                workspace_id = self._active_workspace_id
+            else:
+                owners = [ws for ws, rid in self._queued_waiters if rid == request_id]
+                if len(owners) != 1:
+                    return False
+                workspace_id = owners[0]
+        waiter = self._queued_waiters.get((workspace_id, request_id))
         if waiter is not None:
-            w_ws, ev = waiter
-            if workspace_id is not None and w_ws != workspace_id:
-                return False
-            ev.set()
+            acquisition, cancelled = waiter
+            cancelled.set()
+            acquisition.cancel()
             event("cancel", request_id=request_id, phase="queued")
             return True
         if self._active_request_id != request_id:
@@ -905,6 +929,7 @@ class MuseServeBackend:
         tokenizer_ms: float = 0.0,
         endpoint: str = "internal",
         model_name: str = "",
+        text_stops: bool = False,
     ) -> AsyncIterator[tuple[str, Any]]:
         """Yield `("token", int)` lines in real time, then `("final", GenerationResult)`."""
         validate_safe_id(request_id, "request_id")
@@ -934,17 +959,25 @@ class MuseServeBackend:
             "stream": True,
         }
 
+        token_consumed = asyncio.Event()
+        if text_stops and self.config.assistant and self.config.spec_draft_sampling != "off":
+            payload["token_ack"] = True
         if rgb:
             payload["rgb_frames"] = rgb.hex()
         loop = asyncio.get_running_loop()
         out_q: asyncio.Queue[tuple[str, Any] | None] = asyncio.Queue()
         client_cancelled = threading.Event()
         queued_at = time.perf_counter()
+        key = (workspace_id, request_id)
+        if key in self._queued_waiters or key == (self._active_workspace_id, self._active_request_id):
+            raise BackendError("duplicate request ID", code="duplicate_request_id")
+        if len(self._queued_waiters) >= MAX_QUEUED_REQUESTS:
+            raise BackendError("gateway queue is full", code="queue_full")
         self.metrics.requests_total += 1
-        self._queued_requests += 1
-        self._queued_waiters[request_id] = (workspace_id, client_cancelled)
+        acquisition = asyncio.create_task(self._lock.acquire())
+        self._queued_waiters[key] = (acquisition, client_cancelled)
         event("queued", request_id=request_id, endpoint=endpoint, prompt_tokens=len(ids),
-              queued=self._queued_requests, tokenizer_ms=round(tokenizer_ms, 3))
+              queued=len(self._queued_waiters), tokenizer_ms=round(tokenizer_ms, 3))
 
         async def _runner() -> None:
             acquired = False
@@ -953,12 +986,13 @@ class MuseServeBackend:
             protocol_synced = True
             queue_ms = 0.0
             try:
-                await self._lock.acquire()
-                acquired = True
-                self._queued_waiters.pop(request_id, None)
-                self._active_runner = asyncio.current_task()
+                try:
+                    acquired = await acquisition
+                except asyncio.CancelledError:
+                    if not client_cancelled.is_set():
+                        raise
+                self._queued_waiters.pop(key, None)
                 queue_ms = (time.perf_counter() - queued_at) * 1000
-                self._queued_requests -= 1
                 if client_cancelled.is_set():
                     self.metrics.requests_cancelled += 1
                     self._record_request_entry(
@@ -973,8 +1007,11 @@ class MuseServeBackend:
                         tokenizer_ms=tokenizer_ms,
                     )
                     recorded = True
+                    out_q.put_nowait(("final", GenerationResult(
+                        request_id, [], {"generated_tokens": 0}, cancelled=True)))
                     return
 
+                self._active_runner = asyncio.current_task()
                 self.start()
                 with self._proc_lock:
                     proc = self._proc
@@ -1131,7 +1168,7 @@ class MuseServeBackend:
                             client_cancelled.is_set()
                             or self._cancel_sent_for == request_id
                         ):
-                            stop_reason = self._stop_reason_for.pop(request_id, None)
+                            stop_reason = self._stop_reason_for.pop(key, None)
                             is_stop_seq = stop_reason == "stop_sequence"
                             if is_stop_seq:
                                 self.metrics.requests_succeeded += 1
@@ -1177,7 +1214,7 @@ class MuseServeBackend:
                         obj["pipe_write_ms"] = write_ms
                         self.suffix_ms = obj.get("suffix_ms", 0.0)
                         self._record_final_stats(obj, prompt_fallback=len(ids))
-                        stop_reason = self._stop_reason_for.pop(request_id, None)
+                        stop_reason = self._stop_reason_for.pop(key, None)
                         is_stop_seq = stop_reason == "stop_sequence"
                         was_cancelled = (
                             not is_stop_seq
@@ -1229,8 +1266,19 @@ class MuseServeBackend:
                                 event("first_token", request_id=request_id,
                                       elapsed_ms=round((meta["first_token_at"] - queued_at) * 1000, 3))
                             meta["generated_tokens"] += 1
+                        token_consumed.clear()
                         if not client_cancelled.is_set():
                             out_q.put_nowait(("token", int(obj["token"])))
+                        if obj.get("ack") and payload.get("token_ack"):
+                            while not client_cancelled.is_set() and self._cancel_sent_for != request_id:
+                                try:
+                                    await asyncio.wait_for(token_consumed.wait(), timeout=0.2)
+                                    break
+                                except TimeoutError:
+                                    continue
+                            stop = client_cancelled.is_set() or self._cancel_sent_for == request_id
+                            proc.stdin.write("stop\n" if stop else "next\n")
+                            proc.stdin.flush()
             except BackendError as exc:
                 self.metrics.requests_failed += 1
                 event("request_error", level=logging.ERROR, request_id=request_id,
@@ -1270,11 +1318,9 @@ class MuseServeBackend:
                     recorded = True
                 out_q.put_nowait(("error", BackendError(str(exc))))
             finally:
-                self._queued_waiters.pop(request_id, None)
-                self._stop_reason_for.pop(request_id, None)
-                if not acquired:
-                    self._queued_requests = max(0, self._queued_requests - 1)
-                else:
+                self._queued_waiters.pop(key, None)
+                self._stop_reason_for.pop(key, None)
+                if acquired:
                     if proc_started and not protocol_synced:
                         await asyncio.to_thread(self._force_kill_unlocked)
                     self._active_request_id = None
@@ -1318,13 +1364,18 @@ class MuseServeBackend:
                 if kind == "error":
                     raise val
                 yield kind, val
+                if kind == "token":
+                    token_consumed.set()
         except (asyncio.CancelledError, GeneratorExit):
             client_cancelled.set()
             if self._active_runner is runner_task:
                 self.cancel_request(request_id, workspace_id)
             raise
         finally:
-            if not runner_task.done() and client_cancelled.is_set():
+            if not runner_task.done() and not acquisition.done():
+                client_cancelled.set()
+                acquisition.cancel()
+            elif not runner_task.done() and client_cancelled.is_set():
                 # Keep draining safely inside runner_task so the lock is held until EOF/final JSON.
                 pass
             elif not runner_task.done():
@@ -1346,7 +1397,7 @@ class MuseServeBackend:
             alive=alive,
             pid=pid,
             busy=self._active_request_id is not None,
-            queued=self._queued_requests,
+            queued=len(self._queued_waiters),
             responses_in_ram=responses_in_ram,
         )
 
@@ -1356,7 +1407,7 @@ class MuseServeBackend:
             metrics=self.metrics,
             alive=self.is_alive(),
             active=self._active_request_id is not None,
-            queued=self._queued_requests,
+            queued=len(self._queued_waiters),
             tokenizer_ms=self.tokenizer_ms,
             queue_ms=self.queue_ms,
             suffix_ms=self.suffix_ms,

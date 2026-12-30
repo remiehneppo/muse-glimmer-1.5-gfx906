@@ -84,10 +84,8 @@ class DashboardTelemetry:
                         mi50_telemetry._read_text(dev / "pp_dpm_fclk")
                     )
                     ecc = mi50_telemetry.read_ras_snapshot(dev)
-                    ecc_available = bool(ecc)
-                    ecc_clean = ecc_available and all(
-                        val == 0 for counts in ecc.values() for val in counts.values()
-                    )
+                    ecc_available = mi50_telemetry.ecc_complete(ecc)
+                    ecc_clean = mi50_telemetry.ecc_clean(ecc)
                     self._gpu_cached = {
                         "available": True,
                         "device_path": str(dev),

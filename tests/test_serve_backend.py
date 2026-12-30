@@ -26,6 +26,7 @@ class ServeBackendStdlibTests(unittest.TestCase):
             kv_cache_vram_mib=2048,
             assistant=Path("assistant.mi50"),
             draft_block="8",
+            spec_draft_sampling="probabilistic",
         )
         cmd = adv.build_command()
         for flag in (
@@ -39,6 +40,7 @@ class ServeBackendStdlibTests(unittest.TestCase):
             self.assertIn(flag, cmd)
         self.assertEqual(cmd[cmd.index("--kv-cache-vram-mib") + 1], "2048")
         self.assertEqual(cmd[cmd.index("--draft-policy") + 1], "cost")
+        self.assertEqual(cmd[cmd.index("--spec-draft-sampling") + 1], "probabilistic")
         self.assertEqual(cmd[cmd.index("--draft-block") + 1], "8")
 
         with self.assertRaisesRegex(ValueError, "cache budget"):
@@ -76,6 +78,10 @@ class ServeBackendStdlibTests(unittest.TestCase):
             "suffix_ms": 0.556,
             "lookup_hits": 5,
             "draft_source": "lookup",
+            "spec_sampling_mode": "off",
+            "spec_speedup": None,
+            "verify_ms": None,
+            "accepted_tokens": 7,
             "dflash": True,
             "dflash_cycles": 6,
             "dflash_accept_rate": 0.66666,
@@ -88,6 +94,9 @@ class ServeBackendStdlibTests(unittest.TestCase):
         self.assertTrue(metrics.last_dflash_active)
         self.assertEqual(metrics.last_dflash_cycles, 6)
         self.assertEqual(metrics.last_speculation["lookup_hits"], 5)
+        self.assertIsNone(metrics.last_speculation["spec_speedup"])
+        self.assertIsNone(metrics.last_speculation["verify_ms"])
+        self.assertEqual(metrics.last_speculation["accepted_tokens"], 7)
 
         # Inactive dflash must not overwrite prior dflash stats.
         serve_backend.record_final_stats(
@@ -110,6 +119,7 @@ class ServeBackendStdlibTests(unittest.TestCase):
             tokenizer_ms=2.224,
             stats=stats,
         )
+        self.assertIsNone(entry["verify_ms"])
         self.assertEqual(entry["cached_tokens"], 60)
         self.assertEqual(entry["ttft_ms"], 12.35)
         self.assertEqual(entry["vram_hits"], 3)
@@ -143,6 +153,11 @@ class ServeBackendStdlibTests(unittest.TestCase):
         self.assertIn("muse_kv_cache_evictions 4", prom)
         self.assertIn("muse_dflash_cycles 6", prom)
         self.assertIn("muse_responses_in_ram 7", prom)
+        metrics.last_speculation = {"verify_ms": None}
+        self.assertNotIn("muse_verify_ms", serve_backend.format_metrics_prometheus(d, metrics))
+        metrics.last_speculation = {"verify_ms": 0.0}
+        self.assertIn("muse_verify_ms 0.0", serve_backend.format_metrics_prometheus(d, metrics))
+        metrics.last_speculation = {}
 
         health = serve_backend.build_health(
             config=cfg,

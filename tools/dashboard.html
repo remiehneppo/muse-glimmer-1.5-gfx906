@@ -1984,6 +1984,17 @@
           ["VRAM / RAM Hits", `${fmtInt(req.vram_hits)} / ${fmtInt(req.ram_hits)}`],
           ["Demotions", fmtInt(req.vram_demotions)],
         ];
+        if (req.spec_sampling_mode) {
+          fields.push(
+            ["Sampling", req.spec_sampling_mode],
+            ["Lý do bỏ qua", req.spec_fallback_reason || "—"],
+            ["Draft / Target / Rejection (ms)", [req.draft_sample_ms, req.target_sample_ms, req.rejection_ms].map(v => v == null ? "—" : fmtNum(v, 2)).join(" / ")],
+            ["Chấp nhận / Từ chối", `${req.accepted_tokens} / ${req.rejected_tokens}`],
+            ["Token / chu kỳ", fmtNum(req.tokens_per_cycle, 2)],
+            ["ms / token", fmtNum(req.spec_ms_per_token, 2)],
+            ["Tăng tốc", req.spec_speedup == null ? "—" : fmtNum(req.spec_speedup, 2) + "×"]
+          );
+        }
         if (req.dflash) {
           fields.push(
             ["DFlash cycles", fmtInt(req.dflash_cycles)],
@@ -2225,8 +2236,8 @@
 
         // DFlash panel
         $("dfStatusBadge").className = m.dflash_active ? "badge ok" : (eng.assistant ? "badge info" : "badge");
-        $("dfStatusBadge").textContent = m.dflash_active ? "Đang hoạt động" : (eng.assistant ? "Chờ request greedy" : "Tắt");
-        $("dfPolicy").textContent = eng.assistant ? (eng.draft_block || "adaptive") : "—";
+        $("dfStatusBadge").textContent = m.dflash_active ? "Đang hoạt động" : (eng.assistant ? m.spec_fallback_reason || "Sẵn sàng" : "Tắt");
+        $("dfPolicy").textContent = eng.assistant ? [eng.draft_block || "adaptive", m.spec_sampling_mode || eng.spec_draft_sampling].filter(Boolean).join(" · ") : "—";
         $("dfAccept").textContent = m.dflash_cycles > 0 ? `${fmtNum(m.dflash_accept_rate * 100, 1)}%` : "—";
         $("dfMtc").textContent = m.dflash_cycles > 0 ? fmtNum(m.dflash_mean_tokens_per_cycle, 2) : "—";
         $("dfCycles").textContent = fmtInt(m.dflash_cycles);

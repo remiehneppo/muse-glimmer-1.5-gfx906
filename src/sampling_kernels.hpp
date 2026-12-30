@@ -1,9 +1,11 @@
 #pragma once
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 
 #ifdef __HIPCC__
 #include <hip/hip_runtime.h>
+#include "spec_sampling.hpp"
 
 namespace muse {
 
@@ -101,18 +103,17 @@ __global__ void topk_stage1(const float *logits, int n, int top_k, float *out_va
     int stride = gridDim.x * 256;
     int start = int(blockIdx.x) * 256 + tid;
 
-    // Load up to 16 elements per thread into registers when gridDim=64 (202048 / (64*256) = 12.33 <= 16).
-    constexpr int MaxPerThread = 16;
-    float t_vals[MaxPerThread];
-    int32_t t_ids[MaxPerThread];
+    logits += size_t(blockIdx.y) * n;
+    out_vals += blockIdx.y * gridDim.x * top_k;
+    out_ids += blockIdx.y * gridDim.x * top_k;
+    // The 64-block grid needs at most 13 coalesced loads per lane.
+    __shared__ float values[16][256];
     int count = 0;
-    for (int idx = start; idx < n && count < MaxPerThread; idx += stride) {
+    for (int idx = start; idx < n && count < 16; idx += stride) {
         float v = logits[idx];
-        t_vals[count] = isfinite(v) ? v : -INFINITY;
-        t_ids[count] = idx;
-        ++count;
+        values[count++][tid] = isfinite(v) ? v : -INFINITY;
     }
-
+    unsigned removed = 0;
     __shared__ float s_val[256];
     __shared__ int32_t s_id[256];
 
@@ -121,37 +122,41 @@ __global__ void topk_stage1(const float *logits, int n, int top_k, float *out_va
         float bv = -INFINITY;
         int32_t bi = INT32_MAX;
         for (int c = 0; c < count; ++c) {
-            if (t_vals[c] > bv || (t_vals[c] == bv && t_ids[c] < bi)) {
-                bv = t_vals[c];
-                bi = t_ids[c];
+            float v = values[c][tid];
+            if (!(removed & (1u << c)) && (best_loc < 0 || v > bv)) {
+                bv = v;
+                bi = start + c * stride;
                 best_loc = c;
             }
         }
-        s_val[tid] = bv;
-        s_id[tid] = bi;
-        __syncthreads();
-
-        for (int step = 128; step > 0; step >>= 1) {
-            if (tid < step) {
-                float ov = s_val[tid + step];
-                int32_t oi = s_id[tid + step];
-                if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_id[tid])) {
-                    s_val[tid] = ov;
-                    s_id[tid] = oi;
-                }
+        int local_id = bi;
+        for (int d = 32; d; d >>= 1) {
+            float v = __shfl_down(bv, d, 64);
+            int id = __shfl_down(bi, d, 64);
+            if (v > bv || (v == bv && id < bi)) {
+                bv = v;
+                bi = id;
             }
-            __syncthreads();
         }
+        if (!(tid & 63)) {
+            s_val[tid >> 6] = bv;
+            s_id[tid >> 6] = bi;
+        }
+        __syncthreads();
         float win_v = s_val[0];
-        int32_t win_i = s_id[0];
+        int win_i = s_id[0];
+        for (int w = 1; w < 4; ++w) {
+            if (s_val[w] > win_v || (s_val[w] == win_v && s_id[w] < win_i)) {
+                win_v = s_val[w];
+                win_i = s_id[w];
+            }
+        }
         if (tid == 0) {
             out_vals[int(blockIdx.x) * top_k + r] = win_v;
             out_ids[int(blockIdx.x) * top_k + r] = win_i;
         }
-        if (best_loc >= 0 && t_ids[best_loc] == win_i) {
-            t_vals[best_loc] = -INFINITY;
-            t_ids[best_loc] = INT32_MAX;
-        }
+        if (best_loc >= 0 && local_id == win_i)
+            removed |= 1u << best_loc;
         __syncthreads();
     }
 }
@@ -160,7 +165,12 @@ __global__ void topk_stage1(const float *logits, int n, int top_k, float *out_va
 // applies temperature, softmax, top_p nucleus cutoff, advances xorshift64* RNG on GPU, and writes 1 token ID.
 __global__ void topk_topp_sample_stage2(const float *cand_vals, const int32_t *cand_ids,
                                         int total_cands, int top_k, float temp, float top_p,
-                                        uint64_t *rng_state, int32_t *out_id) {
+                                        uint64_t *rng_state, int32_t *out_id,
+                                        SpecSamples *batch = nullptr) {
+    int row = blockIdx.y;
+    cand_vals += row * total_cands;
+    cand_ids += row * total_cands;
+    out_id += row;
     int tid = threadIdx.x;
     // Stage 1 emits <= 64 blocks x 64 candidates. Keep dynamically
     // indexed slots in LDS, coalesced across the 256 threads.
@@ -252,14 +262,24 @@ __global__ void topk_topp_sample_stage2(const float *cand_vals, const int32_t *c
                 break;
             }
         }
-        // Advance xorshift64* RNG state on GPU -> uniform u in [0, 1)
-        uint64_t s = *rng_state;
-        s ^= s >> 12;
-        s ^= s << 25;
-        s ^= s >> 27;
-        *rng_state = s;
-        uint64_t rnd = s * 0x2545F4914F6CDD1DULL;
-        double u = double(rnd >> 11) * (1.0 / double(1ULL << 53));
+        double u;
+        if (batch) {
+            u = batch->target[row];
+            auto &p = batch->p[row];
+            // Match the scalar draw's FP32 cutoff and FP64 CDF, including
+            // rounding residue assigned to the last retained token.
+            double left = kept_sum;
+            for (int r = 0; r < 64; ++r) {
+                double mass = r >= keep ? 0. : r == keep - 1 ? left
+                                                              : fmin(left, double(top_vals[r]));
+                p.ids[r] = r < keep ? top_ids[r] : -1;
+                p.mass[r] = mass / kept_sum;
+                left -= mass;
+            }
+        } else {
+            *rng_state = next_target_state(*rng_state);
+            u = uniform53(*rng_state * 0x2545F4914F6CDD1DULL);
+        }
         double target = u * double(kept_sum);
         double cum = 0.0;
         int32_t chosen = top_ids[keep - 1];
@@ -275,10 +295,7 @@ __global__ void topk_topp_sample_stage2(const float *cand_vals, const int32_t *c
 }
 
 // --- HIP-Graph-capturable 3-kernel full-vocab temperature + top_p GPU sampler ---
-// Uses existing scratch (64 block maxes + 64*128=8192 hist bins <= 16384 floats).
 constexpr int kFullVocabBlocks = 64;
-constexpr int kFullVocabBins = 128;
-constexpr float kFullVocabBinWidth = 0.125f;
 
 __launch_bounds__(256)
 __global__ void full_vocab_max_stage1(const float *__restrict__ logits, int n,
@@ -321,214 +338,106 @@ __global__ void full_vocab_max_stage1(const float *__restrict__ logits, int n,
 }
 
 __launch_bounds__(256)
-__global__ void full_vocab_hist_stage1(const float *__restrict__ logits, int n, float temp,
-                                       const float *__restrict__ block_max,
-                                       float *__restrict__ hist_out) {
-    int tid = threadIdx.x;
-    int bid = blockIdx.x;
-    __shared__ float sh_hist[kFullVocabBins];
-    __shared__ float s_bmax[kFullVocabBlocks];
-    if (tid < kFullVocabBins)
-        sh_hist[tid] = 0.0f;
-    if (tid < kFullVocabBlocks)
-        s_bmax[tid] = block_max[tid];
-    __syncthreads();
-
-    float max_v = -INFINITY;
+__global__ void full_vocab_weights(const float *logits, int n, float temp,
+                                   const float *block_max, float *weights) {
+    float peak = -INFINITY;
     for (int i = 0; i < kFullVocabBlocks; ++i)
-        max_v = fmaxf(max_v, s_bmax[i]);
-
-    float inv_t = 1.0f / temp;
-    float inv_bw = 1.0f / kFullVocabBinWidth;
-    if (isfinite(max_v)) {
-        int stride = kFullVocabBlocks * 256;
-        for (int idx = bid * 256 + tid; idx < n; idx += stride) {
-            float v = logits[idx];
-            if (!isfinite(v))
-                continue;
-            float z = (max_v - v) * inv_t;
-            int bin = int(z * inv_bw);
-            if (bin < 0)
-                bin = 0;
-            else if (bin >= kFullVocabBins)
-                bin = kFullVocabBins - 1;
-            float p = expf(-z);
-            atomicAdd(&sh_hist[bin], p);
-        }
-    }
-    __syncthreads();
-    if (tid < kFullVocabBins)
-        hist_out[bid * kFullVocabBins + tid] = sh_hist[tid];
+        peak = fmaxf(peak, block_max[i]);
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += kFullVocabBlocks * 256)
+        weights[i] = isfinite(logits[i]) ? expf((logits[i] - peak) / temp) : 0.f;
 }
 
+// Higher keys rank first. Canonicalize signed zero, then break ties by smaller ID.
+__device__ inline uint64_t nucleus_key(float x, unsigned id) {
+    unsigned bits = x == 0.f ? 0 : __float_as_uint(x);
+    unsigned ordered = (bits >> 31) ? ~bits : bits ^ 0x80000000u;
+    return (uint64_t(ordered) << 32) | ~id;
+}
+
+__device__ inline double nucleus_sum(double value, double *partial) {
+    int t = threadIdx.x;
+    partial[t] = value;
+    __syncthreads();
+    for (int stride = 128; stride; stride /= 2) {
+        if (t < stride)
+            partial[t] += partial[t + stride];
+        __syncthreads();
+    }
+    double sum = partial[0];
+    __syncthreads();
+    return sum;
+}
+
+// Find the highest inclusive cutoff whose mass reaches P. All lanes visit
+// the same radix bits and use a fixed reduction order, including under graph replay.
 __launch_bounds__(256)
-__global__ void full_vocab_pick_stage2(const float *__restrict__ logits, int n, float temp,
-                                       float top_p, const float *__restrict__ block_max,
-                                       const int32_t *__restrict__ block_argmax,
-                                       const float *__restrict__ hist_in,
-                                       uint64_t *__restrict__ rng_state,
-                                       int32_t *__restrict__ out_id) {
-    int tid = threadIdx.x;
-    __shared__ float s_total_bin[kFullVocabBins];
-    __shared__ float s_blk_mass[kFullVocabBlocks];
-    __shared__ float s_pref[256];
-    __shared__ float s_max_v;
-    __shared__ int32_t s_argmax;
-    __shared__ int s_cut_bin;
-    __shared__ int s_win_blk;
-    __shared__ float s_rem_target;
-    __shared__ int32_t s_win_tid;
-    __shared__ float s_win_prev;
-
-    if (tid < kFullVocabBins) {
-        float acc = 0.0f;
-        for (int b = 0; b < kFullVocabBlocks; ++b)
-            acc += hist_in[b * kFullVocabBins + tid];
-        s_total_bin[tid] = acc;
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-        float max_v = -INFINITY;
-        int32_t argmax_id = INT32_MAX;
-        for (int b = 0; b < kFullVocabBlocks; ++b) {
-            float bv = block_max[b];
-            int32_t bi = block_argmax[b];
-            if (bv > max_v || (bv == max_v && bi < argmax_id)) {
-                max_v = bv;
-                argmax_id = bi;
-            }
-        }
-        s_max_v = max_v;
-        s_argmax = (argmax_id >= 0 && argmax_id != INT32_MAX) ? argmax_id : 0;
-        float total_mass = 0.0f;
-        for (int i = 0; i < kFullVocabBins; ++i)
-            total_mass += s_total_bin[i];
-        int cut = kFullVocabBins - 1;
-        float kept = total_mass;
-        if (top_p < 1.0f && total_mass > 0.0f) {
-            float thr = top_p * total_mass;
-            float cum = 0.0f;
-            for (int i = 0; i < kFullVocabBins; ++i) {
-                cum += s_total_bin[i];
-                if (cum >= thr) {
-                    cut = i;
-                    kept = cum;
-                    break;
-                }
-            }
-        }
-        s_cut_bin = cut;
-        uint64_t s = *rng_state;
-        s ^= s >> 12;
-        s ^= s << 25;
-        s ^= s >> 27;
-        *rng_state = s;
-        uint64_t rnd = s * 0x2545F4914F6CDD1DULL;
-        double u = double(rnd >> 11) * (1.0 / double(1ULL << 53));
-        s_rem_target = float(u * double(kept));
-    }
-    __syncthreads();
-
-    if (!isfinite(s_max_v)) {
-        if (tid == 0)
-            *out_id = 0;
-        return;
-    }
-
-    int cut_bin = s_cut_bin;
-    if (tid < kFullVocabBlocks) {
-        float acc = 0.0f;
-        for (int i = 0; i <= cut_bin; ++i)
-            acc += hist_in[tid * kFullVocabBins + i];
-        s_blk_mass[tid] = acc;
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-        float target = s_rem_target;
-        float acc = 0.0f;
-        int win = kFullVocabBlocks - 1;
-        for (int b = 0; b < kFullVocabBlocks; ++b) {
-            if (acc + s_blk_mass[b] >= target && s_blk_mass[b] > 0.0f) {
-                win = b;
-                break;
-            }
-            acc += s_blk_mass[b];
-        }
-        s_win_blk = win;
-        s_rem_target = fmaxf(0.0f, target - acc);
-    }
-    __syncthreads();
-
-    int win_blk = s_win_blk;
-    float max_v = s_max_v;
-    float inv_t = 1.0f / temp;
-    float inv_bw = 1.0f / kFullVocabBinWidth;
-    int stride = kFullVocabBlocks * 256;
-    float my_mass = 0.0f;
-    for (int idx = win_blk * 256 + tid; idx < n; idx += stride) {
-        float v = logits[idx];
-        if (!isfinite(v))
-            continue;
-        float z = (max_v - v) * inv_t;
-        int bin = int(z * inv_bw);
-        if (bin < 0)
-            bin = 0;
-        else if (bin >= kFullVocabBins)
-            bin = kFullVocabBins - 1;
-        if (bin <= cut_bin)
-            my_mass += expf(-z);
-    }
-    s_pref[tid] = my_mass;
-    __syncthreads();
-
-    if (tid == 0) {
-        float target = s_rem_target;
-        float acc = 0.0f;
-        int win_t = -1;
-        float prev = 0.0f;
-        for (int t = 0; t < 256; ++t) {
-            if (s_pref[t] > 0.0f) {
-                if (acc + s_pref[t] >= target) {
-                    win_t = t;
-                    prev = acc;
-                    break;
-                }
-                acc += s_pref[t];
-            }
-        }
-        s_win_tid = win_t;
-        s_win_prev = prev;
-        if (win_t < 0)
-            *out_id = s_argmax;
-    }
-    __syncthreads();
-
-    if (tid == s_win_tid) {
-        float target = s_rem_target;
-        float acc = s_win_prev;
-        int32_t chosen = s_argmax;
-        for (int idx = win_blk * 256 + tid; idx < n; idx += stride) {
-            float v = logits[idx];
-            if (!isfinite(v))
+__global__ void full_vocab_pick_stage2(const float *logits, int n, float top_p,
+                                       const float *weights, uint64_t *rng_state, int32_t *out_id) {
+    int t = threadIdx.x;
+    __shared__ double partial[256];
+    __shared__ double draw;
+    __shared__ int winner;
+    double mass = 0;
+    for (int i = t; i < n; i += 256)
+        mass += weights[i];
+    double total = nucleus_sum(mass, partial);
+    uint64_t cutoff = 0;
+    if (top_p < 1.f && total > 0) {
+        double threshold = top_p * total;
+        // Leading one bits in ~id are common to every candidate.
+        int id_bits = 32 - __clz(unsigned(n));
+        for (int bit = 63; bit >= 0; --bit) {
+            uint64_t trial = cutoff | (uint64_t(1) << bit);
+            if (bit < 32 && bit >= id_bits) {
+                cutoff = trial;
                 continue;
-            float z = (max_v - v) * inv_t;
-            int bin = int(z * inv_bw);
-            if (bin < 0)
-                bin = 0;
-            else if (bin >= kFullVocabBins)
-                bin = kFullVocabBins - 1;
-            if (bin <= cut_bin) {
-                float p = expf(-z);
-                if (acc + p >= target) {
-                    chosen = idx;
+            }
+            double above = 0;
+            for (int i = t; i < n; i += 256)
+                if (nucleus_key(logits[i], i) >= trial)
+                    above += weights[i];
+            if (nucleus_sum(above, partial) >= threshold)
+                cutoff = trial;
+        }
+    }
+    mass = 0;
+    for (int i = t; i < n; i += 256)
+        if (nucleus_key(logits[i], i) >= cutoff)
+            mass += weights[i];
+    partial[t] = mass;
+    __syncthreads();
+    if (!t) {
+        auto state = next_target_state(*rng_state);
+        *rng_state = state;
+        double kept = 0;
+        for (int j = 0; j < 256; ++j)
+            kept += partial[j];
+        double u = uniform53(state * 0x2545F4914F6CDD1DULL) * kept;
+        winner = -1;
+        *out_id = 0;
+        for (int j = 0; j < 256; ++j) {
+            if (partial[j] > 0) {
+                winner = j;
+                draw = u;
+                if (u < partial[j])
                     break;
-                }
-                acc += p;
+                u -= partial[j];
             }
         }
-        *out_id = chosen;
+    }
+    __syncthreads();
+    if (t == winner) {
+        double remaining = draw;
+        int selected = 0;
+        for (int i = t; i < n; i += 256) {
+            if (weights[i] > 0 && nucleus_key(logits[i], i) >= cutoff) {
+                selected = i;
+                remaining -= weights[i];
+                if (remaining < 0)
+                    break;
+            }
+        }
+        *out_id = selected;
     }
 }
 

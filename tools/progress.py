@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1] / "docs"
 MARKER = "<!-- progress -->"
 OPTIONAL = {"P5", "P6", "P7"}
-OPTIMIZATION = {"P8", "P9", "P10", "P11", "P12", "P13", "P14", "P15", "P16", "P17", "P18", "P19"}
+OPTIMIZATION = {"P8", "P9", "P10", "P11", "P12", "P13", "P14", "P15", "P16", "P17", "P18", "P19", "P20"}
 
 
 @dataclass

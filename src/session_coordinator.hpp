@@ -1,5 +1,6 @@
 #pragma once
 #include "plan.hpp"
+#include "spec_sampling.hpp"
 #include "inference_trace.hpp"
 #include "vision_layout.hpp"
 #include "prefix.hpp"
@@ -40,13 +41,6 @@ struct StartupTiming {
     bool direct_io = false;
 };
 
-struct SamplerConfig {
-    float temperature = 0.0f;
-    int top_k = 0;
-    float top_p = 1.0f;
-    uint64_t seed = 906;
-};
-
 struct RunStats {
     double cold_start_ms = 0.0;
     double prefill_ms = 0.0;
@@ -67,6 +61,7 @@ struct RunStats {
 };
 
 struct SpeculationOptions {
+    DraftSampling sampling = DraftSampling::Off;
     bool adaptive_block = false;
     bool record_gpu_events = true;
     bool lookup = false;
@@ -78,6 +73,10 @@ struct SpeculationOptions {
 };
 
 struct DFlashStats {
+    const char *sampling_mode = "off", *fallback_reason = "";
+    int accepted_tokens = 0, rejected_tokens = 0, verified_emitted = 0;
+    bool timed = false;
+    double draft_sample_ms = 0, target_sample_ms = 0, rejection_ms = 0;
     int skipped_prefill_tokens = 0;
     int calibration_cycles = 0;
     double calibration_ms = 0;
@@ -252,6 +251,7 @@ struct ServeRequest {
     std::string clear_cache;
     bool trace_layers = false;
     bool stream = false;
+    bool token_ack = false;
     bool reset = false;
     std::vector<int> ids;
     int max_tokens = 0;
@@ -275,6 +275,7 @@ inline ServeRequest parse_serve_request(const std::string &line, int default_max
     std::string val;
     req.trace_layers = extract_json_number_str(line, "trace_layers", val) && val == "true";
     req.stream = extract_json_number_str(line, "stream", val) && val == "true";
+    req.token_ack = req.stream && extract_json_number_str(line, "token_ack", val) && val == "true";
     req.reset = extract_json_number_str(line, "reset", val) && val == "true";
     if (!req.clear_cache.empty())
         return req;
@@ -333,14 +334,24 @@ inline std::string format_startup_json(const StartupTiming &st) {
 
 inline std::string speculation_json(const DFlashStats &st) {
     std::ostringstream os;
-    os << ",\"lookup_hits\":" << st.lookup_hits
+    os << ",\"spec_sampling_mode\":\"" << st.sampling_mode << "\""
+       << ",\"spec_fallback_reason\":\"" << st.fallback_reason << "\""
+       << ",\"draft_sample_ms\":" << (st.timed ? std::to_string(st.draft_sample_ms) : "null")
+       << ",\"target_sample_ms\":" << (st.timed ? std::to_string(st.target_sample_ms) : "null")
+       << ",\"rejection_ms\":" << (st.timed ? std::to_string(st.rejection_ms) : "null")
+       << ",\"accepted_tokens\":" << st.accepted_tokens
+       << ",\"rejected_tokens\":" << st.rejected_tokens
+       << ",\"tokens_per_cycle\":" << double(st.verified_emitted) / std::max(1, st.cycles)
+       << ",\"spec_ms_per_token\":" << st.decode_ms / std::max(1, st.generated_tokens - 1)
+       << ",\"spec_speedup\":null"
+       << ",\"lookup_hits\":" << st.lookup_hits
        << ",\"lookup_accepted\":" << st.lookup_accepted
        << ",\"calibration_cycles\":" << st.calibration_cycles
        << ",\"calibration_ms\":" << st.calibration_ms
        << ",\"block_cycles\":{\"4\":" << st.block_cycles[0] << ",\"8\":" << st.block_cycles[1]
        << ",\"16\":" << st.block_cycles[2] << "}"
        << ",\"lookup_ms\":" << st.lookup_ms
-       << ",\"verify_ms\":" << st.target_verify_ms
+       << ",\"verify_ms\":" << (st.timed ? std::to_string(st.target_verify_ms) : "null")
        << ",\"draft_source\":\"" << st.source() << "\""
        << ",\"ms_per_emitted_token\":" << st.decode_ms / std::max(1, st.generated_tokens - 1);
     return os.str();
@@ -439,7 +450,8 @@ class SessionCoordinator {
     int saved_position() const { return saved_; }
 
     bool handle_line(const std::string &line, std::ostream &out, std::ostream &err,
-                     const std::function<bool()> &is_cancelled = {}) {
+                     const std::function<bool()> &is_cancelled = {},
+                     std::istream *acks = nullptr) {
         if (line.find_first_not_of(" \t\r") == std::string::npos)
             return false;
         auto cancelled = [&] { return is_cancelled && is_cancelled(); };
@@ -451,6 +463,8 @@ class SessionCoordinator {
         try {
             const ServeRequest req =
                 parse_serve_request(line, cfg_.default_max_tokens, cfg_.default_sampler);
+            if (req.token_ack && !acks)
+                throw std::invalid_argument("no token acknowledgement stream");
             InferenceTrace trace(cfg_.trace_layers || req.trace_layers, req.request_id);
             if (!req.clear_cache.empty()) {
                 if (req.clear_cache == "all")
@@ -561,18 +575,26 @@ class SessionCoordinator {
             };
             auto emit_cb = [&](int token) {
                 if (req.stream)
-                    out << "{\"request_id\":\"" << req.request_id << "\",\"token\":" << token << "}"
-                        << std::endl;
+                    out << "{\"request_id\":\"" << req.request_id << "\",\"token\":" << token
+                        << (req.token_ack ? ",\"ack\":true}" : "}") << std::endl;
+                // The gateway alone can recognize text stops across tokenizer boundaries.
+                if (req.token_ack) {
+                    std::string ack;
+                    if (!std::getline(*acks, ack) || ack == "stop") return false;
+                    if (ack != "next") throw std::invalid_argument("invalid token acknowledgement");
+                }
                 return !cancelled();
             };
 
-            const bool req_greedy = (req.sampler.temperature <= 0.0f || req.sampler.top_k == 1);
+            const bool req_greedy = req.sampler.greedy();
             const int needed_chunk = cfg_.serve_draft_adaptive ? 16 : cfg_.serve_draft_block;
-            const bool use_dflash =
-                !image && engine_.has_drafter() && req_greedy && cfg_.chunk >= needed_chunk &&
-                (engine_.prefix_position() == 0 || engine_.drafter_aligned());
             RunStats st{};
             DFlashStats df_st{};
+            const char *reason = dflash_fallback(
+                req.sampler, cfg_.speculation.sampling, engine_.has_drafter(), cfg_.chunk,
+                needed_chunk, image, !engine_.prefix_position() || engine_.drafter_aligned());
+            const bool use_dflash = !*reason;
+            df_st.fallback_reason = reason;
             std::vector<int> out_ids;
             const bool speculate =
                 use_dflash ||
@@ -591,6 +613,10 @@ class SessionCoordinator {
                 out_ids = engine_.generate_turn(req.ids, req.max_tokens, req.sampler, &st,
                                                   checkpoint_cb, emit_cb);
             }
+            // A one-token turn (also EOS or callback stop) consumes a draw
+            // without forwarding another token. Refresh the checkpoint on switch.
+            if (!req_greedy && !out_ids.empty() && saved_ == engine_.prefix_position())
+                saved_ = 0;
             if (image) {
                 engine_.clear_vision();
                 engine_.reset_all();
@@ -615,7 +641,7 @@ class SessionCoordinator {
                 df_st.generated_tokens = st.generated_tokens;
             }
             if (cfg_.prompt_lookup || cfg_.cost_policy || cfg_.agent_checkpoints ||
-                cfg_.profile_draft) {
+                cfg_.profile_draft || engine_.has_drafter() || cfg_.speculation.sampling != DraftSampling::Off) {
                 extra << speculation_json(df_st)
                       << ",\"recomputed_tokens\":" << st.prefill_tokens_run
                       << ",\"checkpoint_restore_ms\":" << restore_ms;

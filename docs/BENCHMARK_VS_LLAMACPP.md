@@ -14,8 +14,8 @@ Tài liệu ghi nhận kết quả đo thực tế ngày **26/12/2026** trên c�
   - Vì `convert_hf_to_gguf.py` chưa đọc trực tiếp `fractional_q4` nhóm 256 của Meta, phép đo dùng file GGUF tổng hợp `Q4_0` khớp 100% kiến trúc `muse-glimmer` (`52` lớp, `27,85B` tham số, `14,60 GiB` / `15.673.149.440 B`, SWA 2048 theo tỷ lệ `3:1`, `qk_norm`, `attn_gate`, `softcap=20`). Với mô hình dense, kết quả phản ánh đúng tốc độ thực thi và dung lượng VRAM, không dùng đánh giá chất lượng văn bản.
   - Dữ liệu đo gốc lưu tại [llamacpp-q4_0-mi50.json](results/llamacpp-q4_0-mi50.json) (trạng thái tạm dừng trước khi hoàn tất mốc `d=131072`).
 - **MI-Kernel (`grouped` W4A8)**: dùng `build-native-hip/muse-run` trên `.local/glimmer-target.mi50` (`14,36 GB` Meta QAT `fractional_q4` gốc, commit `63ca5e8`). Số liệu đối chiếu lấy từ các báo cáo đã kiểm chứng trên cùng MI50:
-  - Ngắn hạn (`d=0`): [p3c-prefill-check-mi50.json](results/p3c-prefill-check-mi50.json), [p3c-hip-graph-mi50.json](results/p3c-hip-graph-mi50.json), [p3c-decode-profile-mi50.json](results/p3c-decode-profile-mi50.json), [p4-prefix-graph-q4-mi50.json](results/p4-prefix-graph-q4-mi50.json).
-  - Ngữ cảnh dài & VRAM: [p4-context-matrix-mi50.jsonl](results/p4-context-matrix-mi50.jsonl), [p4-recall-8k-mi50.jsonl](results/p4-recall-8k-mi50.jsonl), [p4-vram-matrix-mi50.json](results/p4-vram-matrix-mi50.json), [p4-kv-q4-bench-mi50.json](results/p4-kv-q4-bench-mi50.json).
+  - Ngắn hạn (`d=0`): [p3c-prefill-check-mi50.jsonl](results/p3c-prefill-check-mi50.jsonl), [p3c-hip-graph-mi50.json](results/p3c-hip-graph-mi50.json), [p3c-decode-profile-mi50.jsonl](results/p3c-decode-profile-mi50.jsonl), [p4-prefix-graph-q4-mi50.jsonl](results/p4-prefix-graph-q4-mi50.jsonl).
+  - Ngữ cảnh dài & VRAM: [p4-context-matrix-mi50.jsonl](results/p4-context-matrix-mi50.jsonl), [p4-recall-8k-mi50.jsonl](results/p4-recall-8k-mi50.jsonl), [p4-vram-matrix-mi50.jsonl](results/p4-vram-matrix-mi50.jsonl), [p4-kv-q4-bench-mi50.jsonl](results/p4-kv-q4-bench-mi50.jsonl).
   - Speculative DFlash-2: [p5-dflash-bench-mi50.json](results/p5-dflash-bench-mi50.json).
 
 ---
@@ -61,7 +61,7 @@ Tài liệu ghi nhận kết quả đo thực tế ngày **26/12/2026** trên c�
    - Trong [src/attention.hpp](../src/attention.hpp), `segment_size = 2048` (`decode_splits(pos) = pos / 2048 + 1`).
    - Với Global Attention (`kGlobalQ4HeadsPerBlock = 8`), lưới launch là `dim3(32 / 8, 1, splits) = (4, 1, splits)`. Tại `pos = 4096..8191`, chỉ có **12–16 workgroup** chạy trên **60 CU** của MI50 (lãng phí ~75% CU!).
    - Với 39 lớp SWA (`splits = 1`, `kHeadsPerBlock = 4`), khi cửa sổ 2048 đầy (từ `pos >= 2048`), mỗi lớp chỉ launch **8 workgroup** (`32 / 4`) để quét toàn bộ 2048 slot FP16 trên 60 CU! Điều này giải thích tại sao ở `pos = 4.463`, thời gian không chỉ tăng từ 13 lớp global mà còn từ **39 lớp SWA** khi chuyển từ đọc vài token sang đầy 2048 token.
-   - Bảng đo độc lập [p4-kv-q4-bench-mi50.json](results/p4-kv-q4-bench-mi50.json) cũng xác nhận `attention_global_q4<8>` tại `8K` chỉ đạt **`3,62 GB/s`** (`1,45 ms`/lớp × 13 ≈ `18,8 ms`) và tại `64K` đạt `13,73 GB/s` (`3,06 ms`/lớp × 13 ≈ `39,7 ms`).
+   - Bảng đo độc lập [p4-kv-q4-bench-mi50.jsonl](results/p4-kv-q4-bench-mi50.jsonl) cũng xác nhận `attention_global_q4<8>` tại `8K` chỉ đạt **`3,62 GB/s`** (`1,45 ms`/lớp × 13 ≈ `18,8 ms`) và tại `64K` đạt `13,73 GB/s` (`3,06 ms`/lớp × 13 ≈ `39,7 ms`).
 2. **Hướng nghiên cứu đề xuất**:
    - Giảm `segment_size` cho Global (hoặc chọn `splits` động theo `pos` để tổng số workgroup `>= 60` ngay từ `2K–8K`, ví dụ `segment_size = 256` hoặc `512`, kết hợp `HeadsPerBlock = 2` hoặc `4` khi `pos` nhỏ).
    - Bật **split-K cho SWA-2048** khi chiều dài cửa sổ hiệu dụng `>= 512..2048` (39 lớp × 8 block = quá ít workgroup trên 60 CU).
@@ -69,7 +69,7 @@ Tài liệu ghi nhận kết quả đo thực tế ngày **26/12/2026** trên c�
 
 ### Ưu tiên 2 · Decode ngắn hạn (`~15–20%` chậm hơn: `29,0–29,9` vs `34,4–35,1 tok/s`)
 
-Theo [p3c-decode-profile-mi50.json](results/p3c-decode-profile-mi50.json) (`projected_52_op_ms = 30,72 ms`, tổng step `33,47–34,28 ms`):
+Theo [p3c-decode-profile-mi50.jsonl](results/p3c-decode-profile-mi50.jsonl) (`projected_52_op_ms = 30,72 ms`, tổng step `33,47–34,28 ms`):
 
 1. **Kernel norm/residual 1 workgroup (`4,26 ms/tok`)**: `post_attn_us = 40,45 µs` và `post_ffn_us = 41,38–41,89 µs` do `batched_post_norm_res_pre_norm_a8` chạy `dim3(1), dim3(256)` — chỉ dùng **1 CU trên 60 CU** để đọc/ghi `6656` phần tử × 2 × 52 lần (`~4,26 ms/tok`). Tương tự `in_norm` và `final_norm` nếu chỉ dùng 1 block.
 2. **Tách `swiglu` + `a8` + `down` (`~1,38 ms/tok` phụ trội)**: `swiglu_us = 11,46 µs` + `a8_us = 15,07 µs` × 52 ≈ `1,38 ms/tok`. Ngoài ra GEMV `gate_up` (`215 µs`) + `down` (`119 µs`) tốn thêm băng thông đọc metadata `fractional_q4` (scale + offset FP16 nhóm 256) và ghi trung gian.

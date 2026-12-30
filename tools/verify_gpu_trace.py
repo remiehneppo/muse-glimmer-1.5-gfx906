@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
+from .checkpoint import REVISION, trace_source
 from .score import SHARD_ROWS
 from .trace import compare
 
@@ -16,7 +17,7 @@ from .trace import compare
 def _shape_for_key(key, m):
     if key.endswith(".q"):
         return (m, 32, 128)
-    if key.endswith(".k") or key.endswith(".v"):
+    if key.endswith((".k", ".v")):
         return (m, 2, 128)
     if key.endswith(".gated"):
         return (m, 4096)
@@ -25,22 +26,47 @@ def _shape_for_key(key, m):
     return (m, 6656)
 
 
+def validate_dump_revision(meta, fixture_revision):
+    revision = meta.get("revision")
+    if revision != REVISION or revision != fixture_revision:
+        raise ValueError(
+            f"revision mismatch: GPU {revision}, fixture {fixture_revision}, pin {REVISION}"
+        )
+    return revision
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mi50_model", type=Path)
-    parser.add_argument("ref_fixture", type=Path, help="e.g. .local/fixtures/vi/grouped")
-    parser.add_argument("--binary", type=Path, default=Path("build-native-hip/muse-run"))
+    parser.add_argument(
+        "ref_fixture", type=Path, help="e.g. .local/fixtures/vi/grouped"
+    )
+    parser.add_argument(
+        "--binary", type=Path, default=Path("build-native-hip/muse-run")
+    )
     parser.add_argument("--mode", choices=("grouped",), default="grouped")
     parser.add_argument("--kv-mode", choices=("fp16", "q4"), default="q4")
     parser.add_argument("--capacity", type=int, default=8192)
     parser.add_argument("--chunk", type=int, default=64)
     parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument(
+        "--require-exact",
+        action="store_true",
+        help="Require byte parity for matching schedules",
+    )
+    parser.add_argument(
+        "--require-top1",
+        action="store_true",
+        help="Fail on a last-token top-1 mismatch",
+    )
     args = parser.parse_args()
 
     with np.load(args.ref_fixture / "blocks.npz") as f:
         ids = f["ids"].astype("i4")
-        source = str(f["source"])
-        revision = str(f["revision"])
+        fixture_revision = str(f["revision"])
+        fixture_mode = str(f["mode"])
+        if "-kv-" in fixture_mode and fixture_mode != f"{args.mode}-kv-{args.kv_mode}":
+            parser.error("fixture and GPU KV modes differ")
 
     with TemporaryDirectory(prefix="muse_gpu_trace_") as tmp:
         tmp_path = Path(tmp)
@@ -70,6 +96,7 @@ def main():
         subprocess.run(cmd, env=env, check=True)
 
         meta = json.loads((dump_dir / "meta.json").read_text())
+        revision = validate_dump_revision(meta, fixture_revision)
         m = int(meta["m"])
         trace = {}
         for key in meta["keys"]:
@@ -85,7 +112,7 @@ def main():
         np.savez(
             cand_dir / "blocks.npz",
             ids=ids,
-            source=source,
+            source=trace_source(),
             revision=revision,
             mode=f"hip-{args.mode}-a8-{'swaFP16-globalQ4' if args.kv_mode == 'q4' else 'fp16kv'}",
             **trace,
@@ -99,12 +126,16 @@ def main():
                 cand_dir / f"head-{start // SHARD_ROWS}.npz", logits=rows, nll=loss
             )
 
-        report = compare(args.ref_fixture, cand_dir, require_exact=False)
+        report = compare(args.ref_fixture, cand_dir, require_exact=args.require_exact)
+        reference_id, gpu_id = report["logits"]["last_top1"]
+        report["top1_match"] = reference_id == gpu_id
         text = json.dumps(report, indent=2, allow_nan=False)
         if args.out is not None:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(text + "\n")
         print(text)
+        if args.require_top1 and not report["top1_match"]:
+            raise SystemExit("last-token top-1 mismatch")
 
 
 if __name__ == "__main__":

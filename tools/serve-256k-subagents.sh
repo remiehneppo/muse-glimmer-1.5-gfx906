@@ -37,6 +37,7 @@ KV_CACHE_RAM_MIB="${MUSE_KV_CACHE_RAM_MIB:-24576}"    # 24 GiB L2 Host RAM (2 Gi
 KV_CACHE_BLOCK_TOKENS=512                             # Aligned with --chunk for Radix sharing
 KV_CACHE_CHECKPOINT_TOKENS="${MUSE_KV_CHECKPOINT_TOKENS:-32768}"
 KV_CACHE_MIN_TOKENS=512
+SPEC_DRAFT_SAMPLING="${MUSE_SPEC_DRAFT_SAMPLING:-off}"
 DRAFT_BLOCK="${MUSE_DRAFT_BLOCK:-adaptive}"
 
 USE_ASSISTANT=1
@@ -78,12 +79,13 @@ Options:
   --checkpoint-tokens N        Intermediate checkpoint interval (default: 32768)
   --tail-checkpoint            Also save checkpoint immediately before final prefill chunk
   --no-assistant               Disable DFlash-2 W4A16 drafter (frees ~1.85 GiB VRAM)
+  --spec-draft-sampling off|greedy|probabilistic|auto  Sampled DFlash-2 (default: off)
   --draft-block adaptive|16|8|4  DFlash-2 block mode (default: adaptive)
   --adapter NAME               LoRA adapter: meepen|AtomicChat|mrfakename (default: mrfakename)
   --adapter-strength FLOAT     LoRA strength (default: 0.75)
   --no-lora                    Disable LoRA adapter
   --api-keys-file PATH         Require API keys from a JSON key -> workspace mapping
-  --allow-anonymous            Allow anonymous access (default on tailscale and loopback without keys)
+  --allow-anonymous            Allow anonymous access (default only on loopback without keys)
   --cors-origin ORIGIN         Allowed CORS origin (repeatable; disabled by default)
   --skip-ecc-check             Skip pre-flight RAS ECC sysfs check
   --trace                      Time every layer, bypassing HIP Graph for all requests
@@ -111,6 +113,7 @@ while [[ $# -gt 0 ]]; do
         --checkpoint-tokens) KV_CACHE_CHECKPOINT_TOKENS="$2"; shift 2 ;;
         --tail-checkpoint) TAIL_CHECKPOINT=1; shift ;;
         --no-assistant) USE_ASSISTANT=0; shift ;;
+        --spec-draft-sampling) SPEC_DRAFT_SAMPLING="$2"; shift 2 ;;
         --draft-block) DRAFT_BLOCK="$2"; shift 2 ;;
         --adapter) ADAPTER="$2"; shift 2 ;;
         --adapter-strength) ADAPTER_STRENGTH="$2"; shift 2 ;;
@@ -134,8 +137,6 @@ if [[ "$HOST" == "tailscale" ]]; then
         echo "ERROR: Tailscale IPv4 unavailable. Connect Tailscale or use --host 127.0.0.1." >&2
         exit 1
     fi
-    # Explicit API key settings still take precedence below.
-    ALLOW_ANONYMOUS=1
 fi
 
 # --- Pre-flight file checks ---
@@ -226,7 +227,7 @@ TOTAL_NEEDED_VRAM_MIB=$((BASE_VRAM_MIB + KV_CACHE_VRAM_MIB))
 
 # Clamp L2 RAM budget safely if host available RAM is lower than requested.
 SAFE_RAM_CAP_MIB=$(( (AVAIL_RAM_MIB > 4096) ? (AVAIL_RAM_MIB - 4096) : 0 ))
-if (( KV_CACHE_RAM_MIB > SAFE_RAM_CAP_MIB && SAFE_RAM_CAP_MIB >= 4096 )); then
+if (( KV_CACHE_RAM_MIB > SAFE_RAM_CAP_MIB )); then
     echo "WARN: clamping L2 RAM cache from ${KV_CACHE_RAM_MIB} MiB to ${SAFE_RAM_CAP_MIB} MiB (available RAM: ${AVAIL_RAM_MIB} MiB)" >&2
     KV_CACHE_RAM_MIB="$SAFE_RAM_CAP_MIB"
 fi
@@ -257,6 +258,7 @@ CMD=(
     --kv-mode q4
     --capacity "$CAPACITY"
     --chunk "$CHUNK"
+    --spec-draft-sampling "$SPEC_DRAFT_SAMPLING"
     --temp "$TEMP" --top-k "$TOP_K" --top-p "$TOP_P" --seed "$SEED"
     --max-tokens "$MAX_TOKENS"
     --adaptive-split-k
@@ -305,11 +307,11 @@ cat <<EOF
   VRAM Budget:   base~${BASE_VRAM_MIB} MiB + L1 cache ${KV_CACHE_VRAM_MIB} MiB = ~${TOTAL_NEEDED_VRAM_MIB} MiB
   L2 RAM Cache:  ${KV_CACHE_RAM_MIB} MiB (2 GiB pinned zero-memcpy DMA + pageable overflow)
   Checkpoints:   every ${KV_CACHE_CHECKPOINT_TOKENS} tokens (+ end-of-turn & session-switch snapshot)
-  DFlash-2:      $( [[ "$USE_ASSISTANT" -eq 1 ]] && echo "greedy requests only (block=${DRAFT_BLOCK})" || echo "disabled" )
+  DFlash-2:      $( [[ "$USE_ASSISTANT" -eq 1 ]] && echo "sampling=${SPEC_DRAFT_SAMPLING} (block=${DRAFT_BLOCK})" || echo "disabled" )
   LoRA Adapter:  $( [[ -n "$ADAPTER" ]] && echo "${ADAPTER} (strength=${ADAPTER_STRENGTH})" || echo "disabled" )
   Endpoint:      http://${HOST}:${PORT}/v1  |  Dashboard: http://${HOST}:${PORT}/dashboard
   Subagent Tip:  Pass distinct X-Session-Id (e.g. subagent-1, subagent-2, subagent-3) per agent.
-                 Set temperature=0 to engage DFlash-2 when loaded.
+                 Sampled DFlash-2 requires top_k=2..64 and an enabled sampling mode.
 EOF
 
 if (( FREE_VRAM_MIB < BASE_VRAM_MIB )); then

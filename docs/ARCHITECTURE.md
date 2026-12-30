@@ -1,174 +1,346 @@
-# Kiến trúc MI50 Native W4A8
+# Kiến trúc hệ thống MI-Kernel (`muse-glimmer-1.5-gfx906`)
 
-## Phần đã có trong repo
+Tài liệu này mô tả thiết kế kỹ thuật hiện tại của hệ thống suy luận cục bộ **Meta `Muse-Glimmer-1.5-30B-INT4`** trên một GPU **AMD Instinct MI50 32 GiB (`gfx906`)**, bao gồm kiến trúc phần mềm, các quyết định kỹ thuật đã chốt, công thức toán học và kernel tính toán, cơ chế quản lý bộ nhớ/KV cache, danh mục tham số tối ưu hệ thống và bộ công cụ tính toán/kiểm định.
 
-| Mã nguồn | Phạm vi đã triển khai |
-|---|---|
-| [quant.py](../tools/quant.py) | `interleave` đổi thứ tự nibble. `activation` trả mã INT8 và scale FP16 theo token. `project` tính tổng nhóm nội bộ, trả ma trận FP32 [M,N]. Hàm group_sums trả tổng INT32 và deinterleave đảo layout |
-| [checkpoint.py](../tools/checkpoint.py) | Xác minh manifest ghim, đọc theo hàng. Đã kiểm SHA256 ba shard và biên từng tensor |
-| [convert.py](../tools/convert.py) và [container.py](../tools/container.py) | Ghi streaming và kiểm toàn bộ file .mi50 trên CPU |
-| [decode.py](../tools/decode.py) | Giải mã FP32, FP64 và cast BF16 theo RTNE |
-| [rows.py](../tools/rows.py) | Gộp và đảo Q/K/V/gate, FFN hai vùng hoặc xen cặp trên CPU |
-| [check_meta.py](../tools/check_meta.py) | Đọc header ba shard và mẫu 64 hàng gate lớp 0 qua HTTP Range. Đảo layout mẫu và đối chiếu phép chiếu với FP64 dùng chung A8 |
-| [plan.hpp](../src/plan.hpp) và [attention.hpp](../src/attention.hpp) | Kiểm giới hạn context, tính số slot, khoảng chỉ số ring và phân đoạn global. Chưa cấp phát KV hoặc tính softmax |
-| [generation.hpp](../src/generation.hpp) | `extends` so tiền tố ID. `generate` gọi callback để lấy token, dừng ở 200001, 200008 hoặc giới hạn sinh. [Test host](../tests/host.cpp) dùng callback giả |
-| [device.hpp](../src/device.hpp) và [probe.hip.cpp](../src/probe.hip.cpp) | Xác minh MI50 (`gfx906`, chấp nhận PCI `0x66a0`), kiểm phép cộng, dot4, dot2 và đo launch, copy, đọc HBM trên MI50 |
-| [reference.py](../tools/reference.py) và [reference.cpp](../src/reference.cpp) | Trace CPU 52 lớp (`grouped`), tùy chọn tăng tốc projection bằng OpenMP |
-| [kv.py](../tools/kv.py) và [trace.py](../tools/trace.py) | Q4 KV nhóm 32 và so từng điểm giữa hai fixture |
-| [norm.hip.cpp](../src/norm.hip.cpp) và [bench_norm.py](../tools/bench_norm.py) | RMSNorm, A8 và tổng nhóm, chạy tách hoặc gộp trên MI50 |
-| [unpack.hpp](../src/unpack.hpp) và [unpack.hip.cpp](../src/unpack.hip.cpp) | Hàm tách mã dùng chung với `grouped`. Đã đo 32/64/128 bit trên MI50 |
-| [gemv.hpp](../src/gemv.hpp) | Kernel `grouped` (`tiled_gemv`, `gemv`) trên MI50 |
-| [gemm.hpp](../src/gemm.hpp), [gemm.hip.cpp](../src/gemm.hip.cpp) và [dispatch_gemm.hpp](../src/dispatch_gemm.hpp) | Kernel small-M (`gemm_splitg_smallm` 1-bar/2-bar `M=4,8,16`, `interleaved_gemv` `M=1..4`) và GEMM prefill `grouped` (`8x16`/`8x64`/`16x16`/`16x32`/`16x64`/`32x64`/`64x64` XOR-swizzle `kFastSwiz64`, 0 spill) + bảng chọn kernel |
-| [container.hpp](../src/container.hpp) và [workspace.hpp](../src/workspace.hpp) | Reader container `.mi50` v1 (kiểm SHA-256, layout) và cấp phát tĩnh VRAM weights/KV/scratch |
-| [attention_kernels.hpp](../src/attention_kernels.hpp), [wave_attention.hpp](../src/wave_attention.hpp), [prefill_attention.hpp](../src/prefill_attention.hpp) và [attention.hip.cpp](../src/attention.hip.cpp) | QK norm, half-split RoPE FP64, SWA ring FP16, `wave_attention` / `wave_attention_verify`, `prefill_attention_fa2_s` (`TileQ=4, TileK=32/64`, FA2 prefill) và split-K global trên MI50 |
-| [kv_q4_kernels.hpp](../src/kv_q4_kernels.hpp) và [kv_q4.hip.cpp](../src/kv_q4.hip.cpp) | KV global Q4 nhóm 32 (`KvQ4Group` 20 B), kernel ghi/đọc tile dùng chung 1/2/4/8 head và benchmark đến 1M token trên MI50 |
-| [lm_head_kernels.hpp](../src/lm_head_kernels.hpp) và [lm_head.hip.cpp](../src/lm_head.hip.cpp) | Embedding norm, softcap, LM head argmax gộp 8-lane & `VerifyArgmaxStore` trên MI50 (4 byte D2H) |
-| [engine_kernels.hpp](../src/engine_kernels.hpp), [engine.hpp](../src/engine.hpp) và [muse_run.hip.cpp](../src/muse_run.hip.cpp) | Engine 52 lớp trên MI50: fusion `post_norm_res_pre_norm_a8`, SwiGLU 78-block, decode giữ trạng thái GPU, HIP Graphs, `--serve` và DFlash-2 tích hợp |
-| [kv_transfer.hpp](../src/kv_transfer.hpp), [session_cache.hpp](../src/session_cache.hpp) và [server.py](../tools/server.py) | Chuyển block KV, Radix LRU cache nhiều phiên trên host RAM (kèm snapshot ring assistant `40 MiB`) và FastAPI OpenAI-compatible gateway |
-| [verify_gpu_trace.py](../tools/verify_gpu_trace.py) và [chat.py](../tools/chat.py) | Đối chiếu trace 52 lớp GPU với chuẩn CPU và CLI sinh văn bản một lượt / `--interactive` |
-| [fetch_assistant.py](../tools/fetch_assistant.py), [convert_assistant.py](../tools/convert_assistant.py) và [dflash_ref.py](../tools/dflash_ref.py) | Tải, đóng gói 107 section `.local/glimmer-assistant.mi50` (36 W4 + 45 BF16) và chuẩn BF16 NumPy DFlash-2 |
-| [w4a16_kernels.hpp](../src/w4a16_kernels.hpp), [dflash_kernels.hpp](../src/dflash_kernels.hpp) và [dflash.hpp](../src/dflash.hpp) | Drafter DFlash-2 v2: W4A16 repacked `w4a16_splitg_fdot2`, gộp `qkv`, GQA-4 `fdot2` split-K, HIP Graph `graphs_[3][3]`, `AdaptiveDraftPolicy`, top-16 CandidateSelector, tap capture và rollback ring trên MI50 |
-| [lora.hpp](../src/lora.hpp), [lora_kernels.hpp](../src/lora_kernels.hpp), [lora.cpp](../tests/lora.cpp) và [eval_lora_gpu.py](../tools/eval_lora_gpu.py) | Loader GGUF/PEFT ghim SHA-256, kernel HIP FP32 Split-K v2 Wave64 (`lora_a_proj_splitk_kernel` / `lora_b_add_splitk_kernel`) cho `embed_tokens`/`o_proj`/`down_proj`, tích hợp `PrefixKey`/`DecodeGraphKey` và đánh giá `grouped` + Q4 KV trên MI50 |
-| [score.py](../tools/score.py) | So hai bộ logits đã có cùng chuỗi ID. [Test](../tests/test_score.py) dùng fixture tổng hợp |
+Xem thêm:
+- [Hướng dẫn build, cấu hình và khởi chạy hệ thống](BUILD.md)
+- [Bảng thuật ngữ miền & ranh giới module](../GLOSSARY.md)
+- [Chỉ mục Quyết định Kiến trúc (ADR)](adr/README.md)
+- [Sơ đồ phân cấp thực thi & bộ nhớ MI50 (draw.io)](diagrams/H01-mi50-execution-and-memory-hierarchy.drawio)
 
-Các mục dưới đây mô tả hợp đồng của model và thiết kế đích. Xem [checklist](tickets/README.md) để phân biệt phần đã kiểm trên host, phần đã cross-compile và phần cần chạy trên GPU.
+---
 
-## Nguồn và phạm vi
+## 1. Tổng quan hệ thống và nền tảng phần cứng
 
-Hai checkpoint QAT của Meta là nguồn trọng số nền. P7 thử LoRA rời cho target. Converter chỉ đổi cách lưu, không tìm lại lưới, scale hay offset. Lượng tử activation và KV trong lúc suy luận theo recipe của target là thao tác riêng.
+**MI-Kernel** là engine suy luận C++20/HIP viết trực tiếp cho kiến trúc **GCN5 / Vega 20 (`gfx906`)** kết hợp cổng HTTP OpenAI-compatible bằng Python/FastAPI (`tools/server.py`). Hệ thống giữ nguyên hoàn toàn trọng số QAT INT4 gốc của Meta mà không lượng tử hóa lại, hỗ trợ ngữ cảnh lên đến **1.048.576 token (1M)** trên một card 32 GiB, kèm hai mở rộng tùy chọn: bộ nháp suy đoán **DFlash-2 W4A16/BF16** (`--assistant`) và **GPU LoRA FP32** (`--adapter`).
 
-Target [meta-models/Muse-Glimmer-1.5-30B-INT4 tại a40eef9](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/tree/a40eef960bfbb0afd41ced4ba1fc168f46d968bf). Shard 1–3 chứa phần text. Bỏ shard 4 chứa vision. [Cấu hình](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/blob/a40eef960bfbb0afd41ced4ba1fc168f46d968bf/config.json), [layout](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/blob/a40eef960bfbb0afd41ced4ba1fc168f46d968bf/packed_quant_config.json) và [recipe QAT](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/blob/a40eef960bfbb0afd41ced4ba1fc168f46d968bf/qat_quantization_spec.json) là chuẩn đối chiếu. Dùng tokenizer và template cùng revision.
+### 1.1. Đặc tính phần cứng mục tiêu (AMD Instinct MI50 32 GiB)
 
-Target có 52 block, hidden 6656, FFN 19968, vocab 202048. Có 418 ma trận × 3 tensor (packed, scale, offset) và 209 vector norm, tổng cộng 1463 tensor trước gộp. Payload text nguồn là 14.364.686.336 byte, xấp xỉ 13,38 GiB, chưa tính header, padding, KV hay scratch.
-
-| Ma trận | Số lượng | Shape [N, K] trước khi pack |
-|---|---:|---|
-| Embedding và lm_head độc lập | 2 | [202048, 6656] |
-| Q và gate attention | 104 | [4096, 6656] |
-| K và V | 104 | [256, 6656] |
-| O | 52 | [6656, 4096] |
-| Gate và up FFN | 104 | [19968, 6656] |
-| Down FFN | 52 | [6656, 19968] |
-
-## Hợp đồng số học
-
-- **W4.** Mỗi hàng chia nhóm 256 theo K. Cột chẵn nằm ở nibble thấp. Mã 0–15, scale và offset phân số FP16. Giải mã bằng `(q + offset) * scale` trong FP32. Chuẩn dequant Meta có bước cast BF16. Giữ nguyên bit của cả ba tensor khi repack.
-- **A8.** Mỗi token có một `sx = fp16(max(amax / 127, 2^-24))` trên toàn K. Làm tròn `x / sx` đến số nguyên gần nhất, hòa chọn số chẵn, chặn trong [-127,127]. Tính tổng mã INT32 riêng từng nhóm 256. Kernel GEMV grouped dùng lại tổng giữa các hàng trọng số. Bộ đo RMSNorm dùng 256 luồng cho một vector, cộng bình phương FP32 theo cây trong LDS. Mỗi wave 64 luồng tính tổng mã của từng nhóm 256. Đường gộp tính amax cục bộ khi ghi norm, vẫn giữ đầu ra FP32 để kiểm từng phần tử. Chỉ áp centered một lần khi đọc trọng số BF16 gốc đã mở rộng sang FP32.
-- **Projection.** [Chuẩn CPU](../tools/quant.py) tính `sx * Σg scale[g] * (dot_i32[g] + offset[g] * sum_i32[g])` với tích lũy ngoài nhóm FP32. Theo [ADR-0001](adr/ADR-0001-grouped-only-architecture.md), toàn bộ runtime MI50 chỉ giữ nhánh **`grouped`** (`v_dot4_i32_i8`). Embedding chỉ giải mã hàng được chọn.
-
-## Layout và kernel dự kiến
-
-Converter ngoại tuyến tạo `glimmer-target.mi50`. Mỗi 256 weight dùng 128 byte mã và 4 byte metadata. Layout tham chiếu tách mảng mã và mảng cặp FP16 (scale, offset). Trong mỗi từ 32 bit, byte i chứa `q[i] | (q[i+4] << 4)` với i từ 0 đến 3. Hai phép tách nibble tạo hai toán hạng cho dot4. Layout 1 nối Q, K, V, gate theo thứ tự này. FFN xen gate hàng i rồi up hàng i, áp dụng cho cả mã và metadata. Embedding và lm_head có vùng riêng.
-
-Định dạng thử nghiệm v1 dùng header 168 byte little-endian, revision 40 byte ASCII và 629 mục gồm 210 vùng mã, 210 vùng metadata và 209 norm BF16. Mỗi mục lưu tên UTF-8, dtype, shape, offset tuyệt đối và độ dài tính theo byte. SHA256 bảo vệ riêng phần đầu, bảng mục và từng vùng. Vùng dữ liệu bắt đầu tại bội số 4096, mỗi tensor tại bội số 256, padding bằng 0. Xem [mô tả trường](../tools/container.py) và [lệnh kiểm](BUILD.md#converter-cpu).
-
-Định dạng trên đĩa phải có version, revision nguồn, checksum, shape, dtype, offset và chiều dài từng vùng. Ghi little-endian với offset tường minh, không ghi trực tiếp struct C++. Thử căn vùng dữ liệu 4096 byte và tensor 256 byte. Chốt layout sau benchmark, cho phép loader từ chối version không tương thích.
-
-[MI50](https://rocm.docs.amd.com/en/docs-7.2.3/reference/gpu-arch-specs.html) có 60 CU, Wave64 và 64 KiB LDS/CU. Dùng C++20/HIP, tích vô hướng bằng `v_dot4_i32_i8`. Một wave thực hiện reduction trong các nhóm lane. Khi nhiều wave cùng tính một kết quả, dùng LDS và barrier trong workgroup hoặc tách kernel để gộp giữa các workgroup.
-
-### Layout và chuyên biệt hóa theo shape
-
-M là số hàng activation. N và K là số hàng và số cột của weight trước khi pack. Dùng template C++ cho các kích thước phổ biến. Với tile cuối thiếu hàng, phải giới hạn cả chỉ số đọc và ghi trong vùng hợp lệ.
-
-| Phép chiếu | N × K | Thứ tự hàng cần kiểm |
+| Thông số phần cứng | Giá trị thực tế | Hệ quả thiết kế trực tiếp |
 |---|---|---|
-| QKVG | 8704 × 6656 | Q, K, V, gate |
-| O | 6656 × 4096 | Thứ tự head sau attention |
-| Gate/up | 39936 × 6656 | Hai vùng riêng hoặc từng cặp cùng chỉ số |
-| Down | 6656 × 19968 | Đầu vào sau SwiGLU |
-| LM head | 202048 × 6656 | Thứ tự token ID |
+| Kiến trúc & PCI ID | `gfx906` (`0x1002:0x66a0`), 60 CU, Wave64 | `device.hpp::require_mi50()` xác minh đúng 60 CU, Wave64, 30–32 GiB VRAM và cấm đặt `HSA_OVERRIDE_GFX_VERSION`. |
+| Dung lượng & băng thông HBM2 | `32.732 MiB` khả dụng, thực đo `~770,5 GB/s` | Đủ chứa trọng số target `~13,38 GiB` + KV Global Q4 tới 1M token (`~18,65 GiB` tổng) hoặc dành `4–12 GiB` cho L1 KV Session Cache. |
+| LDS & thanh ghi VGPR | `64 KiB` LDS/CU; `256` VGPR/SIMD (cấp theo bội 4) | Nấc occupancy cứng: `<= 64 VGPR` (`16 waves/CU`), `65..84 VGPR` (`12 waves/CU`), `85..128 VGPR` (`8 waves/CU`). Mọi kernel bắt buộc `0` register spill. |
+| Tập lệnh tăng tốc | `v_dot4_i32_i8` (`sdot4`), `v_dot2_f32_f16` (`fdot2`), `v_pk_fma_f16`, DPP | Target W4A8 dùng `v_dot4_i32_i8`; DFlash-2 W4A16 dùng `v_dot2_f32_f16` và `v_pk_fma_f16`; giảm tổng nội bộ wave ưu tiên DPP/`ds_swizzle` thay vì LDS. |
+| Kết nối host & nguồn | PCIe Gen3 x16 (`~12,4 GB/s`), VBIOS cap `178,0 W` | Coalesced DMA với pinned pool L2 đạt `~11,7–11,9 GB/s`; công cụ telemetry giám sát công suất và bắt buộc RAS ECC = 0 lỗi. |
 
-[Gate/up theo cặp](BUILD.md#gate-và-up-theo-cặp) dùng hàng 2i cho gate và 2i+1 cho up trong v1. Mỗi nhóm 32 lane tính một cặp, mỗi lane đọc tám mã A8 cho cả hai hàng và giữ hai tổng riêng. Một block 128 luồng xử lý tối đa bốn cặp. Đầu ra vẫn xen cặp FP32 trước SiLU. Bộ đo chạy độc lập với profile GEMV.
+### 1.2. Kiến trúc tổng thể luồng dữ liệu
 
-[SwiGLU trước down](BUILD.md#swiglu-và-a8-trước-down) ghi z FP32 theo thứ tự `(gate × sigmoid(gate)) × up`. Đường gộp tính luôn cực đại trị tuyệt đối cho mỗi nhóm 256 phần tử. Đường tách đọc lại z trong kernel riêng. Sau khi 78 nhóm hoàn thành trên cùng stream, mỗi workgroup của kernel A8 đọc đủ 78 cực đại để tính cùng một scale FP16 cho toàn token. Mỗi nhóm ghi 256 mã INT8 và một tổng INT32. Chỉ luồng đầu của nhóm đầu ghi scale chung.
+```mermaid
+flowchart TB
+    Client["Client / OpenAI SDK / Coding Agent"] -->|"HTTP / SSE (Bearer -> workspace_id)"| Server["tools/server.py (FastAPI + Auth + Limits)"]
+    Server -->|"ATEM Jinja + Tokenizer SHA-256"| Atem["tools/atem.py"]
+    Server -->|"Metrics + Telemetry SSE"| Dash["tools/dashboard.py + dashboard.html"]
+    Server -->|"GenerationBackend protocol"| Backend["tools/serve_backend.py (MuseServeBackend)"]
+    Backend -->|"JSONL stdin/stdout + SIGUSR1 cancel"| Coord["src/session_coordinator.hpp (SessionCoordinator)"]
 
-[Down và post-norm](BUILD.md#down-và-post-norm) chiếu A8 từ 19.968 về 6.656 phần tử. Mỗi block HIP xử lý bốn hàng và có thể ghi luôn tổng bình phương của bốn đầu ra FP32 đã nhân sx. Sau khi kết thúc launch, một workgroup 256 luồng gộp đủ 1.664 tổng, chia cho 6.656 rồi cộng epsilon 1e-8 trước căn bậc hai. Post-norm dùng hệ số 1 + weight và cộng residual sau attention đúng một lần.
+    Coord -->|"ServeEnginePort"| Engine["src/engine.hpp (MuseEngine - 52 layers)"]
+    Coord -->|"KvTierPort"| Cache["src/session_cache.hpp (Radix LRU L1/L2)"]
 
-[Bộ đo FFN](BUILD.md#ffn-từ-residual-đến-residual) dùng chung kernel với các bộ đo thành phần. Các phép chiếu đọc scale A8 từ bộ nhớ thiết bị sau kernel lượng tử hóa trên cùng stream. Đầu vào down của mỗi nhánh lấy từ SwiGLU của chính nhánh đó. Báo cáo grouped có thêm phép đối chứng giữ nguyên A8 của Meta để tách ảnh hưởng của các bước trước down.
+    Engine -->|"ProjectionPlan / W4Layout"| GEMM["src/dispatch_gemm.hpp + gemm.hpp + gemv.hpp"]
+    Engine -->|"AttentionPlan"| Attn["src/attention.hpp + prefill_attention.hpp + wave_attention.hpp + sparse_attention.hpp"]
+    Engine -->|"Global Q4 / SWA FP16"| KV["src/kv_q4_kernels.hpp + attention_kernels.hpp"]
+    Engine -->|"SpeculativeDriverPort"| Spec["src/speculative_scheduler.hpp + dflash.hpp (W4A16)"]
+    Engine -->|"Optional FP32 Split-K"| LoRA["src/lora.hpp + lora_kernels.hpp"]
+    Engine -->|"HipGraphSlot"| Graph["src/hip_graph_slot.hpp + sampling_kernels.hpp"]
 
-Thử layout riêng cho GEMV (M=1), small-M (2–16), GEMM prefill (M>16), embedding và LM head. Đây là phân vùng khởi đầu. Đo cả hai phía của mỗi ngưỡng. Embedding cần truy cập một hàng, LM head thường quét toàn vocab. Mỗi tensor có mã layout và quy tắc đảo hoán vị. Chỉ giữ thêm bản sao cho ma trận có lợi ích toàn bước sau khi tính chi phí nạp, VRAM, KV và scratch ở context mục tiêu.
+    Cache -->|"SlabAllocator 256B"| L1["L1 HBM2 VRAM Pool (kv_scatter_gather_planes)"]
+    Cache -->|"PinnedHostPool / Pageable + LZ4"| L2["L2 Host DDR4 RAM (Coalesced PCIe DMA)"]
+    Engine -->|"WeightUpload (1 FD + pread + EVP_sha256)"| Cnt[".local/glimmer-target.mi50 (+ assistant.mi50)"]
+```
 
-### Nhánh `grouped` duy nhất cho MI50 ([ADR-0001](adr/ADR-0001-grouped-only-architecture.md))
+---
 
-Theo [ADR-0001](adr/ADR-0001-grouped-only-architecture.md), target W4A8 trên MI50 sử dụng duy nhất công thức **`grouped`** (`v_dot4_i32_i8` với bố trí `mi50-v1`), cùng `interleaved_gemv` cho các phép chiếu trong lớp khi `M=1..4` và `gemm_prefill` từ `M=5` với đầu vào A8 căn 16 byte. Với dữ liệu đã hoán vị nhưng A8 lệch căn, dùng `small_m_gemm` cho `M=1..4`. Các nhánh thử nghiệm `meta`, `bf16_lut`, `grouped_row`, `row_split_meta` và các bộ đo/test riêng của chúng đã được gỡ bỏ khỏi repo.
+## 2. Bản đồ module và ranh giới kiến trúc hiện tại
 
-[Bộ nạp trọng số target](../src/weight_upload.hpp) nhận danh sách tensor và offset VRAM từ engine. Hai vùng RAM ghim 16 MiB luân phiên đọc tệp và truyền dữ liệu sang GPU. HIP event bảo vệ từng vùng cho đến khi DMA hoàn tất. Với `--verify-sha`, loader cập nhật SHA-256 theo từng khối và so sánh sau mỗi tensor. Loader luôn đọc lại tối đa 256 byte đầu và cuối vùng trọng số để đối chiếu trước khi đổi layout.
+Sau đợt tái cấu trúc làm sâu module (deep modules), toàn bộ logic lập lịch, quy hoạch bộ nhớ và điều phối phiên đều có thể kiểm thử độc lập trên host CPU qua CTest mà không cần GPU.
 
-Sau khi xác minh upload, [engine](../src/engine.hpp) hoán vị từng nhóm 256 trọng số trong các ma trận QKVG, O, gate/up và down cùng LM head. Mỗi tile chứa 128 hàng. Tại nhóm `g`, các hàng liên tiếp nằm cạnh nhau. Mã INT4 và cặp scale/offset dùng cùng [hàm tính vị trí](../src/bench_input.hpp). File `.mi50` giữ nguyên. Embedding vẫn lưu theo hàng. LM head dùng chung cho target W4A8 và drafter W4A16, đệm 64 hàng bằng 0 trên VRAM trước khi hoán vị. Chỉ 202.048 hàng thật tham gia tính logits và chọn token. [Bộ chuyển đổi trên GPU](../src/dispatch_gemm.hpp) dùng tạm 16 MiB khi khởi tạo. Decode, small-M và prefill dùng chung một bản trọng số trên VRAM.
+### 2.1. Core C++20/HIP Engine (`src/`)
 
-Khi decode, O projection dùng 16 lane cho mỗi hàng, tính hai nhóm 256 song song và cộng theo thứ tự gốc. Các phép chiếu khác dùng 8 lane mỗi hàng. Kernel A8 trước O dùng 16 wave cho 4.096 phần tử.
+| Nhóm | Tệp nguồn | Vai trò chính |
+|---|---|---|
+| **Hợp đồng & Quy hoạch** | `src/plan.hpp`, `src/workspace.hpp`, `src/device.hpp`, `src/hip_bench.hpp` | Hằng số model (`window=2048`, `max_context=1M`, `vocab=202048`, `eos=200001`, `eot=200008`); quy hoạch offset VRAM `WorkspacePlan` + `ExtraVramBudget` chống tràn số; kiểm tra phần cứng `require_mi50()`; RAII `Buffer`, `PinnedBuffer`, `Stream`, `Event`. |
+| **W4A8 Layout & GEMM/GEMV** | `src/w4_layout.hpp`, `src/a8.hpp`, `src/dispatch_gemm.hpp`, `src/gemm.hpp`, `src/gemv.hpp`, `src/norm_a8.hpp`, `src/swiglu_a8.hpp` | Thư viện thống nhất `W4Layout` (`Params`, `weight_group<128>`, `unpack_word`, `lane_dot`, `repack_w4_projection`); bộ chọn kernel `ProjectionPlan`; các kernel `interleaved_gemv`, `gemm_splitg_smallm`, `small_m_gemm`, `gemm_prefill`, `launch_gate_swiglu`; RMSNorm + A8 và SwiGLU + A8 gộp. |
+| **Attention & KV Q4** | `src/attention.hpp`, `src/attention_kernels.hpp`, `src/prefill_attention.hpp`, `src/wave_attention.hpp`, `src/kv_q4_kernels.hpp`, `src/gqa_tile_q4.hpp`, `src/sparse_attention.hpp`, `src/sparse_audit.hpp` | Bộ lập lịch thuần host `AttentionPolicy` & `next_attention_step()`; QK norm, bảng RoPE FP64 tính sẵn, SWA ring FP16; Global Q4 KV (`KvQ4Group`, 20 B/32 phần tử); FA2 prefill (`TileQ=4`), Wave64 decode/verify, Invariant Octave Segments và Block-Sparse Global prefill. |
+| **LM Head, Sampling & Graph** | `src/lm_head_kernels.hpp`, `src/sampling_kernels.hpp`, `src/hip_graph_slot.hpp` | Chiếu vocab `202.048` đệm `202.112` hàng (`kPaddedVocab`), `VerifyArgmaxStore`, greedy 2-stage (4 byte D2H), sampler full-vocab temperature/`top_p` không spill chụp được trong HIP Graph (`full_vocab_pick_stage2`), `decode_step_epilogue`, wrapper RAII `HipGraphSlot`. |
+| **Speculative & DFlash-2** | `src/speculative_scheduler.hpp`, `src/dflash.hpp`, `src/dflash_kernels.hpp`, `src/w4a16_kernels.hpp` | Bộ lập lịch `SpeculativeScheduler` (`AdaptiveDraftPolicy`, `PromptLookup`, `DraftCosts`, `SpeculativeDriverPort`); drafter 5 lớp W4A16/BF16 `DFlashDrafter` (`w4a16_splitg_fdot2`, `CandidateSelector` top-16, HIP Graph `graphs_[3][6]`). |
+| **GPU LoRA** | `src/lora.hpp`, `src/lora_kernels.hpp` | Bộ nạp GGUF/PEFT kiểm SHA-256 ghim sẵn (`AtomicChat`, `mrfakename`, `meepen`), pre-transpose `B`, kernel FP32 Split-K v2 Wave64 zero-LDS (`lora_a_proj_splitk_kernel`, `lora_b_add_splitk_kernel`, `embed_lookup_lora_norm`). |
+| **Container, I/O & Session Cache** | `src/container.hpp`, `src/weight_upload.hpp`, `src/prefix.hpp`, `src/vram_pool.hpp`, `src/session_cache.hpp`, `src/kv_transfer.hpp`, `src/session_coordinator.hpp`, `src/verify_cache.hpp` | Reader `.mi50` v1 kiểm SHA-256; nạp đa luồng 1 FD `pread()` + `O_DIRECT` + OpenSSL `EVP_sha256`; `PrefixState` có `ring_watermark_`; `SlabAllocator` 256 B; `SessionCache` Radix LRU L1/L2 qua `KvTierPort`; `KvTransfer` coalesced DMA; `SessionCoordinator` & codec JSONL `--serve`. |
+| **Engine & Entry Points** | `src/engine.hpp`, `src/muse_run.hip.cpp` | `MuseEngine` (đồ thị 52 lớp, `DecodeGraphKey`, quản lý prefix/LoRA/DFlash) và binary CLI/serve chính `muse-run`. |
+| **Microbenchmarks & CPU Ref** | `src/probe.hip.cpp`, `src/unpack.hip.cpp`, `src/norm.hip.cpp`, `src/swiglu.hip.cpp`, `src/gemm.hip.cpp`, `src/attention.hip.cpp`, `src/kv_q4.hip.cpp`, `src/lm_head.hip.cpp`, `src/w4a16.hip.cpp`, `src/check_norm.cpp`, `src/check_swiglu.cpp`, `src/reference.cpp` | 9 binary kiểm chứng/đo kernel HIP độc lập, 2 binary đối chiếu host CPU và thư viện chia sẻ OpenMP `libmuse-reference.so`. |
 
-Với hàng A8 và bước hàng đều căn 16 byte, [bộ chọn kernel](../src/dispatch_gemm.hpp) ưu tiên `gemm_splitg_smallm` (đọc trọng số repacked, tùy chọn `OneBarrier` giảm bằng double-buffered LDS `red_lds[2][SplitG-1]`, bit-exact `memcmp == 0`) ở các mốc DFlash verify (`M=4` toàn bộ `1bar_pf`; `M=8` `o`/`gate_up` `2bar_pf` + `qkvg`/`down` `2bar_npf`; `M=16` `gate_up` `2bar_pf` + `qkvg`/`o`/`down` `1bar_pf`), `interleaved_gemv` cho `M=1..3`, tile 8×16/16×32 cho các shape small-M khác (`M=5..16`), tile 32×64 cho `M=19..32` và `gemm_prefill<64, 64>` XOR-swizzle (`kFastSwiz64`: `16 KiB` LDS, `84 VGPR`, `12w/CU`, `0` bank conflict, `P12-01`) từ `M=33` trở lên. Với 17–18 hàng, dùng tile 16×32 và xử lý 1–2 hàng dư bằng GEMV. GEMV dùng chung trọng số cho tối đa 4 hàng, với bộ tích lũy FP32 riêng cho từng hàng. N luôn chia hết cho 128 ở bốn phép chiếu đã hoán vị. Nếu sau các tile 64×64 đầy đủ còn 1–32 hàng, chạy riêng phần dư bằng GEMV hoặc tile nhỏ theo số hàng còn lại. Với 33–63 hàng dư, chạy chung một lần. Luồng thừa đọc A8 và tổng nhóm ở hàng hợp lệ cuối cùng, bỏ qua đọc scale đầu vào và ghi kết quả. Tile 64×64 đầy đủ vẫn bỏ qua kiểm tra biên hàng. Xem [kết quả đo tại các ngưỡng](results/mi50-round5.json) và [P10-06](results/p10-06-verify-gemm16-fa2v-mi50.json).
+### 2.2. Python Gateway, Converter và Công cụ vận hành (`tools/`)
 
-Ở tile 64×64, trục X của grid chạy theo hàng token để các workgroup liền nhau có thể tái sử dụng trọng số. Lần đồng bộ sau bước con thứ ba đã bảo vệ buffer đầu tiên. Kernel có thể bắt đầu nạp nhóm mới ngay sau bước thứ tư. [Đo A/B cho phần dư](results/mi50-round7-tails.jsonl) bao gồm cả trường hợp chỉ có một tile.
+| Nhóm | Tệp nguồn | Vai trò chính |
+|---|---|---|
+| **HTTP Gateway & UI** | `tools/server.py`, `tools/serve_backend.py`, `tools/atem.py`, `tools/dashboard.py`, `tools/dashboard.html` | FastAPI OpenAI-compatible (`/v1/chat/completions`, `/v1/responses`, `/v1/models`), `GenerationBackend` protocol (`MuseServeBackend` & `InMemoryBackend`), template Meta ATEM + parser tool calls/reasoning, dashboard offline `/dashboard`. |
+| **CLI Tương tác** | `tools/chat.py` | Giao diện dòng lệnh một lượt hoặc `--interactive` (giữ phiên qua `muse-run --serve`). |
+| **Tải, Chuyển đổi & Kiểm toán** | `tools/target.json`, `tools/assistant.json`, `tools/fetch_target.py`, `tools/fetch_assistant.py`, `tools/checkpoint.py`, `tools/convert.py`, `tools/convert_assistant.py`, `tools/container.py`, `tools/audit_artifact.py`, `tools/check_meta.py`, `tools/check_tokenizer.py` | Manifest ghim revision/SHA-256, tải shard từ Hugging Face, đóng gói `.mi50` v1 nguyên tử (atomic) và kiểm toán đảo ngược từng byte với safetensors nguồn. |
+| **Toán học & Tham chiếu CPU** | `tools/quant.py`, `tools/decode.py`, `tools/rows.py`, `tools/kv.py`, `tools/reference.py`, `tools/dflash_ref.py`, `tools/adapters.py`, `tools/trace.py`, `tools/score.py` | Tham chiếu CPU bit-exact cho W4A8 `grouped`, Q4 KV, trace 52 lớp, DFlash-2 BF16 NumPy, parser LoRA GGUF/PEFT và tính KL/cosine/top-1. |
+| **Cổng kiểm định & Telemetry** | `tools/check-isa.sh`, `tools/verify_optimization_gates.py`, `tools/mi50_telemetry.py`, `tools/verify_gpu_trace.py`, `tools/eval_attention_quality.py`, `tools/eval_lora_gpu.py` | Kiểm tra tĩnh ISA `gfx906` Wave64/zero-spill, giám sát xung nhịp/công suất/nhiệt/RAS ECC fail-closed, đối chiếu trace GPU 52 lớp và cổng chất lượng holdout/needle. |
 
-## Graph target
+---
 
-[Trace CPU](BUILD.md#trace-cpu-52-lớp) chạy `grouped` trực tiếp qua `project(interleave(packed), ...)` hoặc `libmuse-reference.so` với `OMP`, dùng chung activation A8, residual FP32, KV local BF16/FP16 và KV global Q4 nhóm 32.
+## 3. Các quyết định kỹ thuật cốt lõi
 
-Bốn norm có trọng số trong mỗi block dùng hệ số 1 + weight. Final norm dùng weight trực tiếp. Embedding và QK norm không có trọng số.
+### 3.1. Chốt nhánh `grouped` W4A8 và Global Q4 KV mặc định (`ADR-0001`)
+- **Bảo toàn trọng số Meta QAT:** Trọng số nền lấy từ `meta-models/Muse-Glimmer-1.5-30B-INT4` tại revision `a40eef960bfbb0afd41ced4ba1fc168f46d968bf` (chỉ 3 shard text, bỏ shard 4 vision; payload gốc `14.364.686.336` byte $\approx 13,38$ GiB). Converter chỉ đổi thứ tự nibble/hàng cho Wave64, tuyệt đối không tìm lại scale/offset hay re-quantize.
+- **Một đường thực thi duy nhất:** `muse-run` chỉ chấp nhận `--mode grouped` (sử dụng `v_dot4_i32_i8`). Toàn bộ nhánh thử nghiệm cũ (`meta`, `bf16_lut`, `grouped_row`, `row_split_meta`) đã bị loại bỏ.
+- **Global Q4 KV mặc định (`--kv-mode q4`):** Khớp đúng recipe QAT của Meta: 39 lớp local SWA giữ FP16 (`512 B/tok` mỗi lớp cho K+V), 13 lớp global (`i % 4 == 3`) dùng Q4 nhóm 32 (`160 B/tok` mỗi lớp cho K+V). Giảm dung lượng VRAM tại 1M token từ `27.806 MiB` (FP16) xuống `18.654 MiB` (tiết kiệm `9.152 MiB`), giữ nguyên tùy chọn `--kv-mode fp16` để đối chứng.
 
-1. Tra embedding, chuẩn hóa rồi vào 52 block. Xử lý hệ số RMSNorm centered đúng một lần. Epsilon thường 1e-5, post-norm 1e-8.
-2. Sau input norm, lượng tử A8 chung cho Q/K/V/gate. GQA 32 Q và 2 KV head, mỗi head 128 chiều. Chuẩn hóa Q/K theo head, áp hệ số Q 3,87 đúng một lần. Giữ thứ tự half-split của Meta.
-3. Block đánh số từ 0. Block có `i % 4 == 3` dùng global NoPE. 39 block còn lại dùng RoPE theta 500000 và cửa sổ 2048. Nhân kết quả attention với sigmoid(gate) trước A8 và O. Post-norm rồi cộng residual.
-4. Pre-FFN norm → A8 → gate/up → SwiGLU → A8 → down → post-norm → residual. Sau block cuối, final norm → A8 → lm_head, áp output multiplier 0,19611613513818404 và softcap 20. Kiểm tra từng điểm với graph tham chiếu trước khi fuse.
+### 3.2. Tính xác định số học (Determinism) và ranh giới `--adaptive-split-k`
+- Toàn bộ đơn vị tính toán biên dịch với `-ffp-contract=off` để ngăn FMA contraction làm lệch thứ tự cộng dấu phẩy động.
+- **Chế độ mặc định (fixed schedule):** Giữ nguyên thứ tự cộng FP32 cố định (SWA 1 split, Global chia theo đoạn `2.048` khóa), khớp 100% trace CPU 52 lớp qua `tools/verify_gpu_trace.py`.
+- **Chế độ hiệu năng (`--adaptive-split-k`):** Chỉ bật khi người dùng truyền cờ tường minh. Khi bật, hệ thống dùng Wave64 split-K attention, FlashAttention-2 prefill (`TileQ=4`), Invariant Octave Segments từ `pos >= 16384`, và cho phép các cờ phụ `--inv-compact`, `--fuse-gate-up`, `--sparse-prefill`.
+- **Bất biến xác minh (Verify Invariance):** Khi xác minh block suy đoán (DFlash-2 hoặc Prompt Lookup), target **không dùng FA2 prefill** (vốn từng gây lệch token greedy thứ 3 tại 256K) mà chạy đúng lịch attention của decode M=1 (`wave_attention_verify` hoặc `Fa2Inv` theo đoạn cố định lũy thừa 2), đảm bảo `greedy_exact_match` với target chạy đơn.
 
-### LM head và sampling
+### 3.3. Kỷ luật kernel `gfx906` trên ROCm 7.14
+- Mọi kernel trong cả 10 đơn vị HIP (`probe`, `unpack`, `norm`, `swiglu`, `gemm`, `w4a16`, `lm_head`, `attention`, `kv_q4`, `muse_run`) phải vượt qua `./tools/check-isa.sh`:
+  - Kiến trúc `gfx906`, `wavefront_size == 64`.
+  - `private_segment_fixed_size == 0`, `uses_dynamic_stack == false`, `vgpr_spill_count == 0`.
+  - Kiểm tra chặt chẽ các kernel thực tế được triển khai có mặt trong `muse_run.metadata`, đồng thời **cấm rò rỉ** các kernel chỉ dùng benchmark (`wave_attention<__half, 2|4, true>`, `prefill_attention<..., true>`, `gqa_tile_attention_q4`) vào binary `muse_run`.
+- Tối ưu hóa đặc thù ROCm 7.14: căn `__launch_bounds__` khớp `amdgpu_waves_per_eu` để tránh cảnh báo bộ lập lịch, dùng `bound_ctrl` trên lệnh DPP, phát lệnh `v_pk_fma_f16` qua `__builtin_elementwise_fma`, thay thế shuffle tốn chu kỳ ở `w4a16`/`kv_q4` bằng DPP/`ds_swizzle`, và tính trước bảng tần số RoPE FP64 (`off_rope_freq`, 64 phần tử) ngay khi khởi tạo workspace thay vì tính `pow`/`sin`/`cos` lặp lại trên từng token.
 
-Prefill thông thường chỉ chiếu vị trí cuối. Khi cần trace, chấm PPL hoặc verify, trả đủ các vị trí cần thiết. Trên đường verify DFlash-2, `VerifyArgmaxStore` trong `muse_run`/`engine.hpp` ghi thẳng ID argmax từng slot và bỏ qua ghi `12,9 MiB` logits ra VRAM (`P10-01`). Greedy gộp projection với argmax cục bộ rồi chọn toàn cục sau multiplier và softcap, hòa chọn ID nhỏ hơn. Sampling chạy top-k và lấy mẫu trên GPU theo cấu hình đã hỗ trợ, dùng đường logits đầy đủ nếu phép lọc cần cả phân phối. Giữ trạng thái RNG và token trên GPU, chỉ trả ID khi sinh thường. So với logits đầy đủ trên cùng dữ liệu và seed.
+### 3.4. Lưu trữ `.mi50` v1 kết hợp nạp song song (`ADR-0003`)
+- Phân rã khởi động cho thấy bước GPU repack `weight_group<128>` chỉ tốn `~82 ms`, trong khi nút thắt thật nằm ở `open` lặp lại 629 lần và SHA-256 đơn luồng.
+- Do đó, hệ thống giữ định dạng `.mi50` v1 ổn định và tối ưu trực tiếp bộ nạp (`src/weight_upload.hpp`): mở **1 file descriptor POSIX**, dùng **4 luồng đọc `pread()` song song** vào bộ đệm pinned, dùng **OpenSSL `EVP_sha256`** khi có `libcrypto` (`MUSE_OPENSSL=1`), và hỗ trợ `--direct-io` tự căn biên 4096 byte tránh `EINVAL` trên tensor căn 256 byte.
+- Kết quả trên NVMe: `warm_no_sha = 2,72 s`, `warm_sha = 6,76 s` (`12,6×` nhanh hơn `84,96 s` cũ), `cold --direct-io = 9,93 s` (`1,65 GB/s`, đạt `92%` trần ổ NVMe). Định dạng `.mi50` v2 trong `ADR-0003` tiếp tục ở trạng thái đề xuất (tạm hoãn).
 
-### Lịch chạy
+### 3.5. Phân tầng KV Session Cache L1/L2 và giới hạn single-worker (`ADR-0002`)
+- Một tiến trình `muse-run --serve` quản lý trọn vẹn 1 GPU MI50 theo mô hình xử lý tuần tự `B=1` (cờ `--batch-slots > 1` hiện chỉ mở cho `--vram-matrix`, phần batched decode `P11-04/05` tạm hoãn cho kịch bản single-agent).
+- Tận dụng `~17,5 GiB` HBM2 dư ở cấu hình chuẩn bằng **L1 HBM2 Session Pool** (`--kv-cache-vram-mib`), quản lý chung bằng `SlabAllocator` 256-byte coalescing. Khi L1 đầy, block LRU tự động giáng cấp (demote) xuống **L2 Host RAM** (ưu tiên `PinnedHostPool` tối đa `2 GiB` zero-memcpy DMA, tự dự phòng về pageable `std::vector` + tùy chọn nén `lz4` khi tiết kiệm `>= 5%`).
+- `KvTransfer` gom nhiều block vào `KvBlockBatch` (tối đa 32 block/lô) và chạy kernel `kv_scatter_gather_planes_kernel` có xoay chunk theo `(plane * 7 + block * 13) % nchunks` để tránh hiện tượng HBM2 partition camping — đẩy tốc độ D2D lên `~726,75 GB/s` (khôi phục 8K trên L1 mất `~0,5 ms`, trên L2 RAM mất `~9,86 ms` tại `11,75 GB/s`, nhanh gấp `3,06×` cơ chế cũ).
 
-Khởi đầu bằng một HIP stream, cấp phát workspace trước decode, không cấp phát hay đồng bộ host theo layer. Truyền vị trí, độ dài và trạng thái sampler qua buffer thiết bị. Đo khoảng trống giữa launch trước khi thử HIP Graphs với shape cố định. Khi shape, địa chỉ hoặc cấu hình thay đổi, dùng đường chạy thường hoặc capture lại. Chỉ thử persistent kernel nếu vẫn còn chi phí điều phối đáng kể sau các bước trên.
+### 3.6. Cô lập DFlash-2, LoRA và bảo mật Gateway
+- **DFlash-2** giữ hoàn toàn W4A16/BF16, không áp lượng tử A8, mặc định chỉ bật cho greedy, có thể bật sampling theo [ADR-0004](adr/ADR-0004-dflash-sampling.md). Khi có LoRA, drafter không nạp ma trận LoRA nhưng vẫn nhận tap từ target đã gắn LoRA; quyết định chấp nhận token luôn do target nắm giữ.
+- **LoRA** được mã hóa vào cả `PrefixKey` lẫn `DecodeGraphKey` (`lora` pointer + `lora_sha256` + `lora_scale`). Khi tắt hoặc `strength == 0`, đường chạy không phát sinh bất kỳ kernel phụ nào.
+- **Gateway (`tools/server.py`)** áp dụng nguyên tắc bảo mật mặc định đóng: CORS tắt mặc định (chỉ mở khi truyền `--cors-origin`), xác thực API key bằng so sánh thời gian hằng (constant-time) ánh xạ sang `workspace_id`, cách ly hoàn toàn KV cache và lịch sử `/v1/responses` giữa các workspace, yêu cầu xác thực trên `/dashboard/api/state` và `/dashboard/api/stream`, giới hạn cứng body `16 MiB`, hàng đợi `32` request và tối đa `8` luồng SSE dashboard đồng thời.
 
-Khi decode dùng bộ lấy mẫu GPU, `decode_step_epilogue` ghi token kế tiếp vào cả buffer thiết bị và một ô `hipHostMallocMapped` có địa chỉ cố định trong vòng đời engine. Host đọc ô sau `hipStreamSynchronize` rồi mới quyết định tiếp tục. Bước này giữ thứ tự cập nhật prefix, RNG và kiểm tra dừng của callback. Xem [phản biện P8](P8_REVIEW.md) về rủi ro chạy trước hai bước.
+---
 
-## Thiết kế KV và ngữ cảnh
+## 4. Mô hình toán học và Pipeline tính toán
 
-Chuẩn QAT Meta dùng BF16 cho 39 lớp SWA (cửa sổ 2048 token) và Q4 nhóm 32 cho 13 lớp global (K sau QK norm và V sau projection, `20 B / 32` phần tử). Theo [ADR-0001](adr/ADR-0001-grouped-only-architecture.md), `MuseEngine` và `muse-run` **mặc định bật Global Q4 KV (`--kv-mode q4`)** kết hợp SWA FP16 (`swa-fp16-global-q4`), vẫn giữ `--kv-mode fp16` làm tùy chọn kiểm chứng.
+### 4.1. Cấu trúc mạng Target (52 lớp)
 
-[Plan](../src/plan.hpp) cấp SWA `min(capacity, 2048 + chunk)` slot mỗi lớp để ghi trước chunk mà vẫn giữ lịch sử. [Key ranges](../src/attention.hpp) tách tối đa hai vùng khi vòng đệm quay đầu. Global giữ toàn bộ prefix. Tại 1.048.576 token, 13 lớp global chỉ tốn 4,0625 GiB với Q4 (tổng VRAM với workspace `~18,65 GiB`, so với `27,81 GiB` của FP16) nên chạy trọn context 1M trên MI50 32 GiB ([p4-vram-matrix-mi50.json](results/p4-vram-matrix-mi50.json)).
+| Tham số kiến trúc | Giá trị | Ghi chú |
+|---|---|---|
+| Số lớp Transformer | `52` (`0..51`) | `39` lớp local SWA (`i % 4 != 3`, cửa sổ `2048`, RoPE `theta = 500000.0`); `13` lớp global (`i % 4 == 3`, NoPE, toàn bộ prefix). |
+| Kích thước ẩn / FFN / Vocab | `hidden = 6656`, `FFN = 19968`, `vocab = 202048` | `lm_head` đệm 64 hàng 0 trên VRAM thành `kPaddedVocab = 202112` để chia hết cho `128`. |
+| Đầu Attention (GQA) | `32` Q heads, `2` KV heads, `head_dim = 128` | Tỷ lệ GQA `16:1`; Q có thêm cổng `gate` nhân `sigmoid(gate)` trước `o_proj`. |
+| Các ma trận trọng số W4 | `qkvg [8704, 6656]`, `o [6656, 4096]`, `gate_up [39936, 6656]`, `down [6656, 19968]`, `embed/lm_head [202048, 6656]` | Tổng 418 ma trận gốc (`1463` tensor), gộp còn `629` mục trong `.mi50` v1 (`210` codes + `210` meta + `209` BF16 norm). |
+| Chuẩn hóa & Hệ số | RMSNorm `1 + weight` (4 norm/block), `weight` (final norm); `eps = 1e-5` (pre/qk/embed/final), `1e-8` (post-norm) | Q scale sau QK norm: `3.87`; LM head output multiplier: `0.19611613513818404`; logit softcap: `20.0 * tanh(x / 20.0)`. |
+| Token đặc biệt | `BOS = 200000`, `EOS = 200001`, `EOT = 200008` | Dừng sinh ngay khi chạm `EOS`, `EOT`, `max_tokens` hoặc `stop` string. |
 
-Khi nạp nhiều token, [prefill attention](../src/prefill_attention.hpp) dùng chung một tile tám cặp K/V cho 16 query head thuộc cùng KV head. Khi bật `--adaptive-split-k`, đường prefill (`m >= 16`) chạy FlashAttention-2 `prefill_attention_fa2_s` (`TileQ=4`, `Block=512`, `16w/CU`, `62–63 VGPR`, zero spill, `TileK=64` cho `m >= 128` và `TileK=32` cho `16 <= m < 128`, `v_exp_f32` + zero-LDS DPP `dpp_sum_8`, `P9-03`). Khi xác minh draft từ DFlash-2 hoặc lookup, target dùng lịch split riêng của từng vị trí như decode M=1. Đường adaptive nhiều split dùng `wave_attention_verify`, các block nhiều token còn lại dùng `ordered_attention`. Đường FA2 verify trước đây làm lệch token greedy trong [probe 256K](results/mi50-p14.md). Trên lịch cố định, mỗi block xử lý một phần KV cho hai token khi `m >= 512` hoặc khi Global Q4 có `m >= 128` và ít nhất 16 split; các trường hợp còn lại xử lý một token. Khoảng khóa chung tính theo vị trí tuyệt đối, mỗi wave lọc cả hai biên của phần KV theo token trước khi tính softmax. Chỉ lúc đọc cache mới quy đổi sang vị trí vòng SWA. Các biến thể TileQ 4/8 và tích vô hướng `fdot2` có bù cho SWA chỉ có trong `muse-attn`. Kernel dùng 16 lane cho mỗi query head khi `m × splits < 96`, 8 lane ở các kích thước lớn hơn. Thứ tự cộng trong tích vô hướng và thứ tự đọc khóa giữ nguyên so với kernel cũ. Với điểm hữu hạn, một trong hai hệ số softmax luôn bằng 1. Kernel tính hệ số còn lại bằng `expf(-fabsf(score - peak))` và chỉ nhân lại tổng cùng vector tích lũy khi gặp cực đại mới. Nếu có nhiều phần, mỗi block [gộp split-K](../src/attention_kernels.hpp) có 128 luồng, mỗi luồng phụ trách một thành phần đầu ra.
+### 4.2. Hợp đồng số học W4A8 (`grouped`) và Repack `weight_group<128>`
+- **Mã hóa W4 (`fractional_q4`):** Mỗi hàng trọng số chia thành nhóm `256` cột (`groups = K / 256`: `16` cho `o`, `26` cho `qkvg`/`gate_up`/`head`, `78` cho `down`). Mỗi nhóm chiếm `128 B` mã INT4 (`32` từ 32-bit, trong mỗi từ byte `i` chứa `q[i] | (q[i+4] << 4)`) và `4 B` metadata `Params{fp16 scale, fp16 offset}`.
+- **Lượng tử hóa A8 động theo token:**
+  $$s_x = \text{fp16}\!\left(\max\!\left(\frac{\max_j |x_j|}{127},\; 2^{-24}\right)\right), \quad a_j = \text{clamp}\!\left(\text{round\_to\_even}\!\left(\frac{x_j}{s_x}\right), -127, 127\right)$$
+  Mỗi nhóm 256 phần tử tính đồng thời tổng mã nguyên $S_g = \sum_{j \in g} a_j \in \text{INT32}$ để tái sử dụng cho mọi hàng trọng số.
+- **Tích vô hướng `grouped`:**
+  $$y = s_x \cdot \sum_{g=0}^{G-1} \text{scale}_g \cdot \left(\underbrace{\sum_{j \in g} q_{g,j} a_{g,j}}_{\text{v\_dot4\_i32\_i8}} + \text{offset}_g \cdot S_g\right)$$
+  Tổng ngoài nhóm tích lũy bằng FP32 tuần tự theo `g`.
+- **Hoán vị bộ nhớ trên VRAM (`weight_group<128>`):** Khi nạp xong `.mi50` v1, `repack_w4_projection` chuyển nhóm `(row, g)` về chỉ số `(row / 128) * (128 * G) + g * 128 + (row % 128)` để các lane trong cùng Wave64 đọc các hàng liền kề đạt coalesced 128-bit load. Decode, verify và prefill dùng chung một bản trọng số duy nhất trên VRAM.
 
-Với đúng 4 split và LoRA tắt, decode gộp reduce, gate và A8 trong `attention_reduce_a8`. Một block 1.024 luồng xử lý 32 head theo thứ tự split cũ. Profiler tính cả A8 trong thời gian split-K ở đường này. LoRA cần đầu ra FP32 sau gate nên vẫn dùng hai kernel riêng. Prefill, trace và verify cũng giữ đường riêng.
+### 4.3. Bảng điều phối phép chiếu (`ProjectionPlan` — `src/dispatch_gemm.hpp`)
 
-Khi decode một token theo lịch cố định, [ordered_attention](../src/prefill_attention.hpp) dùng bốn wave với Global Q4 và tám wave với FP16 cho mỗi head và mỗi phân vùng tối đa 2.048 khóa. Với Q4, mỗi lane giải mã bốn thành phần V liền nhau trong một từ 32 bit. Khi prefill với TileQ 2, mỗi lane giải mã hai thành phần K và V liền nhau. Kernel tính song song điểm và cực đại tích lũy, rồi dùng hai wave cập nhật softmax và vector đầu ra theo thứ tự khóa cũ. [Đo đối đầu với llama.cpp](results/mi50-vs-llama.md) dùng chunk 512 cho cả hai lịch.
+Với ma trận đã repack (`Rows = 128`) và con trỏ A8 căn 16 byte, `plan_projection(m, n, k)` quyết định chuỗi kernel tối đa 3 đoạn (segment) như sau:
 
-Khi bật `--adaptive-split-k` và chạy một token, [lịch split-K](../src/attention.hpp) chia độc lập cửa sổ SWA và chuỗi global. Tại vị trí 8.192, mỗi lớp SWA có 32 phần KV, mỗi lớp global có 64. Cặp số này và chế độ KV thuộc khóa HIP Graph. Với lịch adaptive, Global Q4 chuyển từ 128 lên 256 phần tại vị trí 131.072, Global FP16 vẫn chuyển tại 65.536. Hai kernel thử nghiệm [GQA theo tile](../src/gqa_tile_q4.hpp) dùng `fdot2` hoặc `sdot4` chỉ có trong `muse-kv-q4`. Từ vị trí 32, [kernel Wave64](../src/wave_attention.hpp) xử lý bốn khóa FP16 hoặc tám khóa Q4 song song trong mỗi wave, gộp softmax theo tile và trả partial cho cùng kernel reduce. Khi global Q4 có từ 64 phần, mỗi wave dùng chung K/V cho hai Q head kề nhau trong cùng nhóm GQA. Mỗi head vẫn có trạng thái softmax riêng. Thứ tự phép toán của lịch adaptive có thể làm lệch chuỗi token so với lịch mặc định. Với lịch mặc định hoặc prefill nhiều token, mỗi lớp SWA chạy một phần, lớp global chia theo đoạn 2.048 khóa. Khi xác minh một block DFlash, engine dùng lịch decode tương ứng với từng vị trí truy vấn, kể cả khi block vượt qua ngưỡng đổi lịch. Hai đường dùng chung vùng nhớ partial theo nhu cầu lớn hơn. Xem [đo kiểm decode MI50 và kế hoạch tối ưu](MI50_DECODE_PLAN.md).
+| Điều kiện số hàng `M` | Kernel được chọn | Đặc điểm phần cứng & lý do |
+|---|---|---|
+| `M >= 64` và `M % 64 <= 32` | `Prefill64x64Full` cho phần bội 64, xử lý phần dư riêng | Tách phần dư nhỏ rẻ hơn chạy cả tile 64×64 có kiểm tra biên; tile đầy đủ tắt kiểm tra biên. |
+| `M >= 64` và `M % 64 > 32` (hoặc `33..63`) | `Prefill64x64` (`kFastSwiz64`, XOR-swizzle LDS) | `16 KiB` LDS, `84 VGPR` (`12 waves/CU`), `0` bank conflict, grid đặt trục X theo token để tái sử dụng trọng số trong L2. |
+| `M % 64 == 0` với `--fuse-gate-up` (target prefill, không LoRA) | `launch_gate_swiglu` (`gemm_prefill<64,64,4,4,...,FusedSwiGLU=true>`) | Gộp phép chiếu `gate_up [39936, 6656]` với SwiGLU ngay trong register trước khi ghi `z`, giảm mạnh lưu lượng HBM2. |
+| `M ∈ [19, 32]` | `Prefill32x64` | Tile cân bằng occupancy cho lô trung bình. |
+| `M ∈ {17, 18}` | `Prefill16x32` (16 hàng) + `InterleavedGemv` (1–2 hàng) | Rẻ hơn một launch `32x64` lãng phí gần nửa tile. |
+| `M ∈ [9, 16]` (`N % 32 == 0`) | `SplitGSmallM16_2Bar` (`gate_up`) / `SplitGSmallM16_1Bar` (`qkvg`/`o`/`down`) | Tối ưu riêng cho DFlash-2 verify `M=16`; giảm đồng bộ bằng double-buffered LDS (`OneBarrier`), bit-exact `memcmp == 0`. |
+| `M ∈ [5, 8]` (`N % 32 == 0`) | `SplitGSmallM8_Pf` (`o`, `gate_up`) / `SplitGSmallM8_NoPf` (`qkvg`, `down`) | Tối ưu riêng cho DFlash-2 verify `M=8`. |
+| `M == 4` (`N % 32 == 0`) | `SplitGSmallM4_1Bar` | Tối ưu cho DFlash-2 verify `M=4`. |
+| `M ∈ [1, 3]` | `InterleavedGemv<Groups, M>` | `o_proj` (`Groups=16`) dùng 16 lane/hàng (tính song song 2 nhóm rồi cộng đúng thứ tự gốc bằng DPP `0x108`); các lớp khác dùng 8 lane/hàng. |
+| Fallback (chưa repack hoặc A8 lệch căn 16 B) | `SmallM2Lds` / `SmallM4Lds` / `Prefill8x16..64x64` / `gemm_ref` | Bảo toàn tính đúng cho microbenchmark và các trường hợp biên. |
 
-Với SWA FP16 trên lịch adaptive, từ 16 split (vị trí 1.024) một wave xử lý hai Q head kề nhau của cùng KV head. Chúng dùng chung các lần tải K/V. Query vẫn là FP32, tile giữ hai khóa mỗi nhóm 16 lane và thứ tự giảm tổng giữ nguyên. Với 4 hoặc 8 split chỉ chạy một Q head mỗi wave. Số head được xác định từ lịch split hiện có trong khóa HIP Graph. [Đo P9-01](results/p9-01-mi50.md) so với các biến thể `fdot2` trong benchmark.
+### 4.4. Attention, Global Q4 KV và bộ lập lịch `AttentionPlan` (`src/attention.hpp`)
 
-### GQA và prefix cache
+- **Cấu trúc Global Q4 KV (`src/kv_q4_kernels.hpp`):** Mỗi nhóm 32 chiều được lượng tử hóa tuyến tính vào `KvQ4Group` đúng `20 byte` (`uint32_t codes[4]` + `uint16_t scale_bits` + `uint16_t offset_bits`), tức `4 nhóm × 20 B × 2 KV heads = 160 B/token` cho mỗi mặt phẳng K hoặc V (so với `512 B/token` ở FP16). Hàm lượng tử hóa có bảo vệ chống tràn FP16 offset (`min_s_for_offset = |lo| / 65000.0`) và kẹp giá trị không hữu hạn (`NaN`/`Inf` → `0`).
+- **Lịch Split-K trong `adaptive_splits(pos, global_q4, inv_shift)`:**
 
-- **Chia sẻ KV.** Cho 1, 2, 4 hoặc 8 Q head cùng KV head dùng chung tile trong workgroup. Với Q4, thử giải mã một lần rồi dùng lại. Kết hợp chia đoạn global và gộp softmax bằng max, tổng mũ và tổng vector có trọng số của từng đoạn. So với một head/workgroup theo context, kiểm mặt nạ, LDS, VGPR, số workgroup và thời gian.
-- **Tái sử dụng trong phiên.** Lưu chuỗi ID đã thực sự ghi KV và vị trí tuyệt đối. Chỉ xử lý hậu tố nếu toàn bộ lịch sử đã ghi là tiền tố chính xác của prompt mới và model, tokenizer, chế độ KV còn khớp. Token vừa lấy mẫu nhưng chưa ghi KV vẫn thuộc hậu tố. Nếu hậu tố rỗng, dùng lại logits cuối hợp lệ hoặc tính lại. Nếu prompt ngắn hơn, phân nhánh, đổi cấu hình hoặc reset, xóa trạng thái và tính lại. Không lùi con trỏ qua dữ liệu SWA đã bị ghi đè. Hoãn snapshot và chia sẻ nhiều phiên.
+| Khoảng vị trí `pos` | SWA Local Splits | Global Splits (`FP16`) | Global Splits (`GlobalQ4`) | Ghi chú |
+|---|---:|---:|---:|---|
+| `< 32` | `1` | `1` | `1` | Đường đơn, không cần reduce |
+| `32 .. 511` | `4` | `4` | `4` | Khi `splits == 4` và LoRA tắt, dùng `attention_reduce_a8` gộp reduce + gate + A8 trong 1 block 1024 luồng |
+| `512 .. 1023` | `8` | `8` | `8` | Wave64 1 Q-head/wave |
+| `1024 .. 2047` | `16` | `16` | `16` | SWA bắt đầu chia sẻ K/V cho 2 Q-head/wave |
+| `2048 .. 4095` | `32` | `32` | `32` | SWA bão hòa ở 32 split (cửa sổ 2048) |
+| `4096 .. 16383` | `32` | `64` | `64` | Global Q4 chia sẻ K/V cho 2 Q-head/wave |
+| `>= 16384` | `32` | `128` (`<64K`), `256` (`<256K`), `512` (`>=256K`) | `2^inv_shift` (`256` mặc định, `512` nếu `--inv-shift 9`), độ dài mỗi segment `seg_keys = 2^(bit_width(pos+1) - inv_shift)` | **Invariant Octave Segments (`Fa2Inv`)**: giữ biên segment bất biến giữa decode `M=1` và verify `M<=16`. Bật `--inv-compact` để cắt các tile Wave64 trống ở đầu mỗi octave. |
 
-[PrefixState](../src/prefix.hpp) đã được tích hợp vào [MuseEngine](../src/engine.hpp) cùng KV GPU, hỗ trợ tái sử dụng hậu tố trên SWA ring/global qua các lượt `--serve` và kiểm chứng trên MI50 ([p3c-prefix-reuse-mi50.json](results/p3c-prefix-reuse-mi50.json)). `prepare` trả số token có thể dùng lại; nếu trả 0, engine bắt đầu lại từ vị trí 0. Chỉ đọc logits đã lưu khi toàn bộ prompt trùng với lịch sử và logits còn hiệu lực. Mỗi lần `forward` ghi tối đa một chunk và cập nhật metadata sau khi callback ghi KV thành công.
+- **Prefill Attention:**
+  - Mặc định (fixed): `ordered_attention` giữ thứ tự giảm tổng cố định (`1` split SWA, `pos/2048 + 1` split Global).
+  - Bật `--adaptive-split-k` (`m >= 16`): FlashAttention-2 `prefill_attention_fa2_s` (`TileQ=4`, `Block=512`, `16 waves/CU`, `62–63 VGPR`, `0` spill, `TileK=64` cho `m >= 128` và `TileK=32` cho `16 <= m < 128`, dùng `v_exp_f32` và DPP `dpp_sum_8` không LDS).
+  - Bật thêm `--sparse-prefill <K|adaptive>` (chỉ trên Global Q4, `pos >= 16384`, `m >= 128`, `capacity <= 262144`, `chunk <= 512`): chọn top-K block 64-token (`kSparseSplits = 8`, luôn giữ bắt buộc block sink + 8 block recent + block hiện tại), với chế độ `adaptive` chọn ngân sách `128` (`<32K`), `192` (`<64K`), `256` (`>=64K`). Các lớp đặt bit `1` trong `--sparse-dense-mask` vẫn chạy dense.
+- **Reducer:** `select_attention_reducer()` chọn `FusedA8` (decode M=1, `splits == 4`, không LoRA), `Long` (decode M=1, `splits >= 256` và chia hết 64), hoặc `Short` cho các trường hợp còn lại.
 
-## Adapter LoRA tùy chọn
+### 4.5. DFlash-2 Speculative Drafter W4A16/BF16 & `SpeculativeScheduler`
+- **Kiến trúc drafter (`src/dflash.hpp`):** Revision `1966a87abdb368b106ae19d1382667ecf6d0b928`, `5` lớp Transformer (`32 Q : 8 KV`, `head_dim=128`, cửa sổ SWA BF16 `2048`, `107` section trong `.local/glimmer-assistant.mi50`), dùng chung trực tiếp `embed_tokens` và `lm_head` VRAM của target (tốn thêm `~1,8 GiB` trọng số + `40 MiB` KV ring + `~15 MiB` scratch).
+- **Cơ chế hoạt động:**
+  1. Thu 5 tầng đặc trưng (taps) từ target sau các lớp `0, 12, 24, 36, 48` (`5 × 6656 = 33.280` chiều), chiếu vào không gian ẩn qua `fc` và ghi vào SWA ring BF16 của assistant (`commit_context`, batch `64`).
+  2. Khi sinh draft khối `B ∈ {4, 8, 16}` (vị trí 0 là token neo, các vị trí `1..B-1` điền `kMaskTokenId = 201818`), chạy 5 lớp W4A16 repacked (`w4a16_splitg_fdot2`, `16 waves/CU`, dùng `FastF16Dequant` `0x64006400` trên đường suy luận nóng và exact-BF16 trên đường trace/commit), dynamic 2-tap grouped conv (`conv_proj_dim = 1664`), GQA-4 `fdot2` split-K, và `CandidateSelector` top-16 (rank `256`) bằng 3 kernel song song (`dflash_topk_stage1`, `dflash_topk_stage2_merge`, `dflash_selector_walk`). Toàn bộ pha draft được chụp trong mảng HIP Graph `graphs_[3][6]` theo `(block_size, splits, probabilistic)`.
+  3. Với greedy, target xác minh khối `B` token trong 1 lượt forward với `VerifyArgmaxStore` (bỏ ghi `12,9 MiB` logits đầy đủ), khớp prefix, khôi phục các slot SWA bị ghi thừa qua `dflash_restore_swa_slots_kernel` và gọi `PrefixState::rollback_restored_ring`.
+  4. Với sampling, target ghi logits theo hàng vào workspace dùng chung. `src/sampling_kernels.hpp` lọc Top-K, Top-P theo thứ tự FP32 của target. `src/spec_sampling.hpp` chuẩn bị RNG, tính phần dư trên Wave64 và tìm prefix khớp. Host nhận tối đa 16 ID và một số đếm (68 byte), rồi commit RNG và KV theo số token phát. Chỉ token trước vị trí dự đoán cuối cùng đã đi qua forward.
+- **Bộ lập lịch `SpeculativeScheduler` (`src/speculative_scheduler.hpp`):**
+  - **`AdaptiveDraftPolicy` (mặc định khi `--draft-block adaptive`):** Theo dõi tỷ lệ chấp nhận qua EMA (`alpha = 0.35`, khởi tạo `0.45`, giữ tối thiểu 2 chu kỳ trước khi đổi bậc):
+    - `16 → 8` khi `ema < 0.20`; `8 → 4` khi `ema < 0.24`, `8 → 16` khi `ema >= 0.52`;
+    - `4 → bypass` (8 bước decode đơn lẻ) khi `ema < 0.18`, `4 → 8` khi `ema >= 0.55`.
+  - **Short-tail & capacity guards:** Khi số token cần sinh còn lại `<= 2`, chạy decode đơn (tránh lãng phí 1 chu kỳ draft); `<= 3` kẹp block `<= 4`; `<= 7` kẹp block `<= 8`.
+  - **`PromptLookup` (`--prompt-lookup`):** Chỉ mục băm 4 độ dài n-gram `{32, 16, 8, 4}` (giới hạn duyệt tối đa `128` bước/bucket để chống suy thoái O(N)), đề xuất tối đa 15 token từ ngữ cảnh đã thấy.
+  - **`DraftCosts` (`--draft-policy cost`):** Chia 6 bucket ngữ cảnh (`<32K, <64K, <128K, <256K, <512K, >=512K`), hiệu chỉnh chi phí `ms/emitted_token` cho từng nguồn (`Target`, `Lookup`, `Assistant`) × kích thước khối `{4, 8, 16}`, chuyển nguồn khi nhanh hơn tối thiểu 5% và bypass 16 bước nếu 2 lần liên tiếp chậm hơn target.
+  - **Bỏ qua prefill hết hạn (`expired_assistant_prefix`):** Trong `--serve`, assistant bỏ qua các chunk chắc chắn trôi khỏi cửa sổ `2048` trước mốc checkpoint tiếp theo (`CheckpointCadence`), giữ nguyên vị trí RoPE tuyệt đối và chỉ ghi nhận vào `dflash_skipped_prefill_tokens`.
 
-[Thiết kế P7](tickets/P7-adapters.md) giữ nguyên mã INT4, scale, offset và checksum của artifact gốc. Nạp tối đa một adapter tại một thời điểm trên cả CPU ([adapters.py](../tools/adapters.py)) và MI50 ([lora.hpp](../src/lora.hpp), [lora_kernels.hpp](../src/lora_kernels.hpp)), mặc định tắt. Phạm vi đọc GGUF giới hạn ở hai adapter đã ghim SHA-256 (`AtomicChat` rank 1 có embedding delta và `mrfakename` rank 2), còn `meepen` đọc PEFT Safetensors + `adapter_config.json` (rank 8).
+### 4.6. GPU LoRA tùy chọn (`src/lora.hpp`, `src/lora_kernels.hpp`)
+- Hỗ trợ 3 adapter đã ghim SHA-256 (tắt mặc định):
+  - `AtomicChat`: GGUF rank `1`, `alpha = 1.0`, có `embed_tokens` delta (`8,62 MB`).
+  - `mrfakename`: GGUF rank `2`, `alpha = 0.0` (`15,56 MB`).
+  - `meepen`: PEFT Safetensors rank `8`, `alpha = 8.0` (`62,22 MB`).
+- Công thức áp dụng trực tiếp trên activation FP32 trước bước A8:
+  $$y = W_{4\text{A}8}(x) + s \cdot B(Ax), \quad s = \begin{cases} \text{strength} \cdot \alpha / r & \text{nếu } \alpha \neq 0 \\ \text{strength} & \text{nếu } \alpha = 0 \end{cases}$$
+- Trên GPU, ma trận `B` được chuyển vị sẵn về `[rank, rows]`. Hai kernel FP32 Split-K v2 Wave64 zero-LDS (`lora_a_proj_splitk_kernel`, `lora_b_add_splitk_kernel`) chạy trên `o_proj` và `down_proj` ở cả 52 lớp; với `AtomicChat`, `embed_lookup_lora_norm` cộng delta embedding trước RMSNorm.
 
-Với vector cột x, dùng `y = W4A8(x) + s × B(Ax)` trực tiếp trên activation FP32 trước khi lượng tử A8 (`d_attn_out` cho `o_proj`, `d_swiglu` cho `down_proj`), giữ nguyên nhánh W4A8 gốc. Trên GPU, [lora.hpp](../src/lora.hpp) pre-transpose ma trận `B` về `[rank, rows]` và [lora_kernels.hpp](../src/lora_kernels.hpp) chạy nhánh Split-K v2 Wave64 zero-LDS (`lora_a_proj_splitk_kernel` / `lora_b_add_splitk_kernel`, `P8-04`) giúp giảm overhead của `meepen` từ `+26,35%` xuống `+6,13%` (`41,57 tok/s`), đồng thời giữ nguyên độ chính xác FP32. Với `AtomicChat`, `embed_lookup_lora_norm` cộng phần delta embedding theo ID trước khi chạy RMSNorm không trọng số (`eps=1e-5`). [lora.hpp](../src/lora.hpp) tự tính lại hệ số `s` giống [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/d8c5a344f5c090eb2bbccdf43659911ca369a850/src/llama-adapter.h#L52-L57) (dùng `strength * alpha / rank` khi `alpha != 0`, hoặc `strength` khi `alpha == 0`).
+---
 
-Cả [PrefixState](../src/prefix.hpp) lẫn `DecodeGraphKey` trong [MuseEngine](../src/engine.hpp) đều gắn danh tính adapter (`AdapterKey{revision, sha256, "hip-fp32-v1", lora_scale_}` khi `lora_scale_ != 0`, ngược lại `nullopt`). Khi tắt hoặc `strength = 0`, nhánh LoRA bị bỏ qua hoàn toàn (0 launch phụ, khôi phục đúng đường gốc và prefix tương thích); khi đổi adapter hoặc `strength`, engine tự hủy KV/prefix cũ và tái dựng `hipGraphExec_t` tách biệt, đồng thời không truyền sang drafter DFlash-2 (`--assistant`). Kết quả parity và 12 cấu hình MI50 xem tại [p7-lora-parity-mi50.json](results/p7-lora-parity-mi50.json) và [p7-lora-eval-mi50.json](results/p7-lora-eval-mi50.json).
+## 5. Quản lý bộ nhớ, Container `.mi50`, KV Cache và HIP Graph
 
-## Thiết kế drafter W4A16 tùy chọn
+### 5.1. Định dạng Container `.mi50` v1 (`src/container.hpp`, `tools/container.py`)
+- Little-endian tường minh, không dump struct C++ thô:
+  - Magic `"MI50CNT\0"` (8 B), `version = 1`, `layout_id = 1`, `data_align = 4096`, `tensor_align = 256`, `revision` (40 B ASCII), SHA-256 bảo vệ riêng **header (168 B)**, **thư mục (tối đa 64 MiB)** và **từng tensor** (`DtypeU8=1`, `DtypeF16=2`, `DtypeBF16=3`).
+  - Target `.local/glimmer-target.mi50`: `629` mục. Assistant `.local/glimmer-assistant.mi50`: `107` mục.
 
-[meta-models/Muse-Glimmer-1.5-30B-INT4-assistant tại 1966a87](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant/blob/1966a87abdb368b106ae19d1382667ecf6d0b928/packed_quant_config.json) có 36 ma trận W4, 45 tensor BF16, activation và KV BF16. Đóng gói riêng thành `.local/glimmer-assistant.mi50` (107 section), tái sử dụng trực tiếp `embed_tokens` và `lm_head` trên VRAM từ target (`muse-run` chỉ tốn thêm ~1,8 GiB cho trọng số assistant, 40 MiB BF16 SWA-2048 KV và ~15 MiB scratch). [Config DFlash-2](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant/blob/1966a87abdb368b106ae19d1382667ecf6d0b928/config.json) dùng block `{16, 8, 4}` (hoặc `--draft-block adaptive` với `AdaptiveDraftPolicy` EMA), tap sau các block `0, 12, 24, 36, 48` (tức đầu vào lớp `1, 13, 25, 37, 49`), dynamic 2-tap grouped conv (clamp ở đầu block), attention hai chiều trong block + SWA-2048 BF16, và `CandidateSelector` top-16. Sau `P10-02..P10-07`, drafter repack tại chỗ `weight_group<128>` (`w4a16_splitg_fdot2`, zero spill, `16w/CU`), bật `FastF16Dequant=true` (`0x64006400` magic FP16 dequant, trừ `1024.0` trước khi nhân `scale`) trên 5 lệnh gọi nóng non-trace (`enqueue_draft_fwd` / `enqueue_draft_head`, giữ đường trace và `commit_context` ở exact-BF16), gộp `qkv [6144, 6656]` (chỉ tính lát `k/v` khi commit), dùng GQA-4 `fdot2` split-K (`dflash_attn_gqa4_fdot2_kernel<1|8|16>`), top-K/selector song song (`dflash_topk_stage1_kernel` Wave64 shuffle-reduce + `dflash_topk_stage2_merge_kernel` + `dflash_selector_walk_kernel`), short-tail guard (`rem_out <= 2` chạy bước đơn có capture tap + `commit_context`; `rem_out <= 3` kẹp `<= 4`; `rem_out <= 7` kẹp `<= 8`), capture HIP Graph `graphs_[3][3]` theo `(block_size, splits)`, nối trực tiếp `d_draft_out_` vào `ws_.off_ids` và tích hợp vào `--serve`/`tools/server.py` (kèm snapshot ring `40 MiB` trong `SessionCache`). Giữ activation và KV BF16, không áp A8 của target cho assistant. Speculative verify chỉ bật ở greedy. Nếu có LoRA, drafter nhận tap từ target đã gắn adapter nhưng không nạp ma trận LoRA. Target xác minh block bằng cùng lịch Split-K LoRA như decode M=1. Khi từ chối tại vị trí vượt cửa sổ 2048, [MuseEngine](../src/engine.hpp) khôi phục đúng các slot SWA FP16 bị ghi tạm qua `dflash_restore_swa_slots_kernel` và lùi `PrefixState::rollback`, kết hợp `gemm_splitg_smallm` (`M=4/8/16`) và `fa2_t4_k32` (`pos >= 8K`, Global Q4). Đường target autoregressive độc lập không đổi mặc định.
+### 5.2. Quy hoạch VRAM tĩnh (`WorkspacePlan` — `src/workspace.hpp`)
+Toàn bộ VRAM được cấp phát một lần trước khi chạy (không `hipMalloc` trong vòng decode), cộng thêm `headroom = 256 MiB` và `ExtraVramBudget` (DMA staging, DFlash weights/taps, sparse scratch). Các bộ đệm không trùng vòng đời (Attention, FFN, Logits) dùng chung vùng `stage` trong `scratch`:
 
-### Prefill DFlash và checkpoint
+| Capacity (`chunk=512`, `vram_cache=0`) | KV Mode | Weights | KV Local (39 lớp SWA) | KV Global (13 lớp) | Tổng VRAM ước tính (`headroom 256 MiB`) | Khả dụng trên MI50 32 GiB |
+|---:|---|---:|---:|---:|---:|---|
+| `8.192` | `q4` | `~13,4 GiB` | `~97,5 MiB` | `~32,5 MiB` | `~14,5 GiB` | Dư `~17,5 GiB` (đủ L1 cache + DFlash) |
+| `32.768` | `q4` | `~13,4 GiB` | `~97,5 MiB` | `~130 MiB` | `~14,6 GiB` | Dư `~17,3 GiB` |
+| `131.072` (128K) | `q4` | `~13,4 GiB` | `~97,5 MiB` | `~520 MiB` | `~15,0 GiB` | Dư `~16,9 GiB` |
+| `524.288` (512K) | `q4` | `~13,4 GiB` | `~97,5 MiB` | `~2,03 GiB` | `~16,6 GiB` | Dư `~15,3 GiB` |
+| `1.048.576` (1M) | `q4` | `~13,4 GiB` | `~97,5 MiB` | `~4,06 GiB` | `~18,65 GiB` | Vừa thoải mái (vs `~27,81 GiB` ở `fp16`) |
 
-Trong `--serve` khi cả hai ngân sách cache phiên đều bằng 0, assistant có thể bỏ qua các chunk chắc chắn nằm ngoài cửa sổ 2.048 token tại lần draft đầu. Với hậu tố mới dài `L` và chunk `C`, số token bỏ qua là `C × floor(max(0, L − 2048) / C)`. Các lớp target vẫn đọc toàn bộ hậu tố. Trong các chunk được bỏ qua, engine không thu tap và không chạy phép chiếu KV của assistant. Ngay trước chunk đầu cần giữ, đặt vị trí assistant bằng độ dài prefix tái sử dụng cộng số token bỏ qua. Vị trí RoPE tuyệt đối, địa chỉ trong vòng đệm và biên batch W4A16 vì vậy được bảo toàn.
+> Kiểm tra chính xác theo cấu hình thực tế trên máy bằng: `build-native-hip/muse-run --vram-matrix --chunk 512 --kv-cache-vram-mib 4096`.
 
-Điều kiện cho phép cách này là `commit_context` chỉ chiếu tap của từng token, không đọc KV của token trước. Trước khi phát draft, bộ đệm đã được ghi đè đủ một vòng nếu có bỏ qua chunk. Khi dùng cache RAM hoặc VRAM, tính lại L từ đầu mỗi chunk tới điểm lưu kế tiếp hoặc cuối prompt, lấy mốc đến trước. Với vị trí tuyệt đối p và chu kỳ I, điểm lưu cách p một đoạn `C × ceil((I − p % I) / C)` vì server lưu sau chunk vượt mốc. Chỉ bỏ chunk hiện tại nếu L còn đủ cho chunk đó và 2.048 token sau nó. Khi tiếp tục chiếu, đặt lại vị trí tuyệt đối của drafter. Mỗi snapshot vì vậy có đủ KV. Khi huỷ, server xoá trạng thái đang chạy. Trường JSONL `dflash_skipped_prefill_tokens` chỉ đếm phần việc của assistant. `prefill_tokens_run` luôn đếm phần việc target.
+### 5.3. Prefix Reuse, Radix Session Cache & HIP Graph
+- **`PrefixState` (`src/prefix.hpp`):** Định danh trạng thái bằng `PrefixKey{model_revision, tokenizer_hash, kv_layout, arithmetic, optional<AdapterKey>}`. Theo dõi `ring_watermark_` để cấm rollback vượt quá vùng giữ lại của SWA ring (`ring - 2048`), đồng thời hỗ trợ `rewind_last_chunk()` cho kịch bản coding agent chỉ sửa cuối prompt (quay về biên chunk gần nhất mà không cần snapshot).
+- **`SessionCache` (`src/session_cache.hpp`):** Cây Radix theo từng `workspace_id`, chia sẻ block bất biến 512 token giữa các phiên cùng `PrefixKey` và cùng lịch chia chunk. Quản lý song song L1 HBM2 VRAM (`SlabAllocator`), L2 Pinned RAM (tối đa 2 GiB) và Pageable RAM (hỗ trợ `lz4`). Lưu đồng thời `logits` và `40 MiB` vòng đệm BF16 của assistant khi DFlash-2 bật (`PayloadResidency`).
+- **`HipGraphSlot` (`src/hip_graph_slot.hpp`):** Chụp lại toàn bộ 52 lớp decode + sampler (kể cả greedy lẫn full-vocab temperature/`top_p`) vào một `hipGraphExec_t`, tự động hủy và chụp lại khi `DecodeGraphKey` thay đổi (`kv_mode`, `splits`, `fused_greedy`, `greedy`, `top_k`, `temp`, `top_p`, `lora`, `lora_sha256`, `lora_scale`). Khi decode trên GPU, `decode_step_epilogue` ghi thẳng token kế tiếp vào ô `hipHostMallocMapped` (4 byte D2H) để host quyết định dừng sau `hipStreamSynchronize`.
 
-Với `--kv-cache-tail-checkpoint`, nếu còn S token và S > C, giới hạn thêm L ở `C × floor((S − 1) / C)` để giữ đủ KV cho mốc trước chunk cuối. Tính từ vị trí đang chạy vì prefix khôi phục có thể lệch biên chunk.
+---
 
-## Mở rộng kiến trúc (`P8`–`P13`)
+## 6. HTTP Gateway OpenAI-Compatible, JSONL IPC và Dashboard
 
-Các hướng nâng cấp kiến trúc nhằm khai thác phần cứng MI50 (`~17,5 GiB` HBM2 nhàn rỗi, tập lệnh `v_dot2_f32_f16`, occupancy `<= 64 VGPR` và trần công suất `178 W`) được đặc tả tại [Lộ trình tối ưu MI50](MI50_OPTIMIZATION_ROADMAP.md), sơ đồ [H01-mi50-execution-and-memory-hierarchy.drawio](diagrams/H01-mi50-execution-and-memory-hierarchy.drawio) cùng hai quyết định kiến trúc:
+### 6.1. Các endpoint HTTP (`tools/server.py`)
 
-- [ADR-0002](adr/ADR-0002-tiered-kv-and-batched-decode.md) (**Đã chấp nhận**): Đã triển khai `P11-01..03` gồm phân tầng KV Session Cache (L1 HBM2 `VramSlab` pool qua `--kv-cache-vram-mib`, `logits` và assistant ring D2D, tràn LRU sang L2 Host RAM qua pool pinned `2 GiB` + `kv_scatter_gather_planes_kernel` xoay chunk tránh bank camping). `P11-04/05` (Continuous Batched Decode `B=1..8`) tạm hoãn cho cấu hình single-user `B=1`.
-- [ADR-0003](adr/ADR-0003-prerepacked-container-v2.md) (**Đề xuất**): Dự thảo định dạng container `.mi50` v2 lưu sẵn tile 128 hàng (bao gồm `lm_head` đệm 64 hàng và assistant W4A16) với tương thích lùi `.mi50` v1 (`P12-02/03`); hiện chưa cấp thiết vì `repack_ms` trên `v1` chỉ tốn `~82 ms` sau khi hoàn tất `P12-04`.
+| Endpoint | Xác thực | Chức năng |
+|---|---|---|
+| `GET /v1/models`, `GET /v1/models/{id}` | Bearer API Key (hoặc `--allow-anonymous`) | Liệt kê / kiểm tra model phục vụ (mặc định `muse-glimmer-1.5-30b`). |
+| `POST /v1/chat/completions` | Có | Tương thích OpenAI SDK, SSE streaming, `stream_options.include_usage`, `tools` & `tool_choice` (`auto`/`none`/`required`/hàm cụ thể/`allowed_tools`), `stop` (tối đa 4 chuỗi), `response_format` (`text`/`json_object`/`json_schema`), `reasoning_effort`. |
+| `POST /v1/responses` | Có | OpenAI Responses API với `previous_response_id`, `store`, SSE (`response.created` → `response.in_progress` → `response.completed`/`incomplete`), `prompt_cache_key` (tự băm SHA-256 sang `pck_<32hex>` nếu dài > 128 hoặc có ký tự đặc biệt). |
+| `GET/DELETE /v1/responses/{id}`, `GET .../input_items`, `POST .../cancel` | Có (cách ly theo `workspace_id`) | Quản lý lịch sử và hủy phản hồi trong phạm vi workspace (LRU công bằng theo workspace, mặc định `1024` mục). |
+| `POST /v1/requests/{request_id}/cancel` | Có | Hủy request đang chạy bằng `SIGUSR1` tới `muse-run --serve`. |
+| `GET /health`, `GET /metrics` (`?format=json`) | Công khai trên bind host | Trạng thái backend, Prometheus metrics hoặc JSON thống kê. |
+| `GET /`, `GET /dashboard` | Giao diện tĩnh HTML | Dashboard giám sát offline (`tools/dashboard.html`, không cần CDN/Node.js). |
+| `GET /dashboard/api/state`, `GET /dashboard/api/stream` | Có (lọc theo `workspace_id`) | Ảnh chụp JSON (50 request gần nhất, chỉ metadata — không lưu nội dung prompt/output) và luồng SSE cập nhật mỗi `0,5 s` (active) / `1,0 s` (idle), giới hạn tối đa `8` luồng đồng thời. |
+
+### 6.2. Các giới hạn an toàn và đồng bộ IPC
+- Kích thước body HTTP tối đa: **`16 MiB`**; độ sâu hàng đợi tối đa: **`32` request** (vượt ngưỡng trả `429`/`413` theo OpenAI error envelope `{"error": {"message", "type", "param", "code"}}`).
+- Header định danh phiên: `X-Session-Id`, trường `session_id` hoặc `prompt_cache_key` (1–128 ký tự ASCII `[A-Za-z0-9_-]`).
+- `tools/serve_backend.py` giao tiếp với tiến trình con `muse-run --serve` bằng JSONL một dòng/thông điệp qua `stdin`/`stdout`, đồng bộ hóa nghiêm ngặt `request_id` để chống trôi gói tin khi client ngắt kết nối hoặc khớp chuỗi `stop` kích hoạt `SIGUSR1`.
+
+---
+
+## 7. Bảng tham số tối ưu hệ thống
+
+### 7.1. Tham số Engine, Attention và Phép chiếu (`muse-run` & `tools/server.py`)
+
+| Tham số | Mặc định | Giá trị hợp lệ / Ảnh hưởng | Khuyến nghị sử dụng |
+|---|---|---|---|
+| `--mode` | `grouped` | Chỉ `grouped` (`ADR-0001`). | Luôn giữ mặc định. |
+| `--kv-mode` | `q4` | `q4` (Global Q4 + SWA FP16) hoặc `fp16` (toàn FP16). | Dùng `q4` cho mọi ngữ cảnh dài và production; chỉ dùng `fp16` để đối chứng. |
+| `--capacity` | `8192` | `1 .. 1048576`. Quyết định VRAM cấp phát cho Global KV và scratch split-K. | Đặt sát nhu cầu thực tế (`32768` hoặc `131584`) để dành VRAM cho L1 session cache. |
+| `--chunk` | `128` (CLI) / `512` (server) | `1 .. min(capacity, 1024)`. Lô prefill tối đa mỗi lượt forward. | Đặt **`512`** cho tốc độ prefill cao nhất (`64×64` GEMM + FA2 `TileK=64`). Sparse tối đa `512`. |
+| `--adaptive-split-k` | Tắt | Bật Wave64 split-K, FA2 prefill và Invariant Octave Segments (đổi thứ tự cộng FP32). | **Nên bật** cho mọi phiên làm việc thực tế; tắt khi cần kiểm parity 100% với CPU trace. |
+| `--inv-shift` | `8` | `8` (`256` segment) hoặc `9` (`512` segment) ở Global Q4 `pos >= 16384`. | `8` tối ưu cân bằng verify M=16 + decode; `9` tăng tốc decode đơn ở 128K–256K. Phải cố định giống nhau giữa target và drafter khi so greedy. |
+| `--inv-compact` | Tắt | Cắt các tile Wave64 trống ở đầu mỗi octave (cần `--adaptive-split-k` + `q4`). | Bật cùng `--inv-shift 9` cho decode ngữ cảnh dài `>= 32K`. |
+| `--fuse-gate-up` | Tắt | Gộp `gate_up` + SwiGLU cho prefill `M % 64 == 0` (cần `--adaptive-split-k`, không LoRA). | Bật khi cần giảm TTFT prefill trên prompt dài không dùng LoRA. |
+| `--sparse-prefill` | Tắt | `adaptive` (`128/192/256` block) hoặc số nguyên top-K (`capacity <= 262144`, `chunk <= 512`). | Tùy chọn thử nghiệm tăng tốc prefill Global `>= 16K`; kết hợp `--sparse-rows {1,2,4}` và `--sparse-dense-mask <hex>` (vd `0x1ffe` để giữ dense các lớp nhạy cảm). |
+| `--no-graph` | Tắt | Tắt HIP Graph capture/replay. | Chỉ dùng để gỡ lỗi hoặc đo chi phí launch; luôn để mặc định (bật Graph) khi vận hành. |
+| `--warmup` | Tắt | Khởi chạy làm nóng kernel/HIP Graph ngay khi khởi động. | **Nên bật** cho `--serve` và `tools/server.py` để tránh độ trễ lạnh ở request đầu tiên. |
+
+### 7.2. Tham số Speculative Decoding (`DFlash-2` & `PromptLookup`)
+
+| Tham số | Mặc định | Giá trị hợp lệ / Ảnh hưởng | Khuyến nghị sử dụng |
+|---|---|---|---|
+| `--spec-draft-sampling` | `off` | `greedy` lấy mẫu target và so khớp, `probabilistic` dùng rejection, `auto` đo chi phí theo thuật toán và block. | Chỉ dùng cho văn bản, Top-K 2–64 và assistant đồng bộ. |
+| `--assistant <path>` | Tắt | Đường dẫn `.local/glimmer-assistant.mi50`. Mặc định chỉ chạy greedy. | Bật cho coding/text greedy để tăng tốc decode `~2,5–3,9×` (tốn thêm `~1,85 GiB` VRAM). |
+| `--draft-block` | `adaptive` (server/serve) / `16` (CLI) | `adaptive`, `16`, `8`, `4`. | Dùng `adaptive` cho tải hỗn hợp; cố định `8` hoặc `4` nếu prompt có entropy cao. |
+| `--prompt-lookup` | Tắt | Bật n-gram lookup `{32,16,8,4}` trên ngữ cảnh hiện có (không dùng cùng `--adapter`). | Hữu ích cho kịch bản sửa code lặp cấu trúc; có thể kết hợp `--assistant`. |
+| `--draft-policy` | Tắt | `cost` (chọn động giữa Target / Lookup / Assistant theo `ms/token` đo thực tế). | Dùng khi chạy kết hợp `--prompt-lookup` và `--assistant` ở nhiều độ dài ngữ cảnh. |
+| `--profile-draft` | Tắt | Chỉ `--serve --assistant`: ghi chi tiết `draft_fwd_ms`, `draft_head_ms`, `verify_ms`, `rollback_ms`. | Chỉ bật khi profiling (làm tách HIP Graph draft, không bật khi chạy production). |
+
+### 7.3. Tham số KV Session Cache phân tầng & Checkpoint
+
+| Tham số | Mặc định | Giá trị hợp lệ / Ảnh hưởng | Khuyến nghị sử dụng |
+|---|---|---|---|
+| `--kv-cache-vram-mib` | `0` | Ngân sách L1 HBM2 VRAM pool (MiB). | Đặt `4096`–`8192` cho gateway đa phiên (khôi phục 8K `< 0,6 ms`, 128K `~2,5 ms`). Đặt `0` nếu chỉ chạy 1 coding agent duy nhất. |
+| `--kv-cache-ram-mib` | `0` (CLI) / `16384` (server) | Ngân sách L2 Host DDR4 RAM (MiB), ưu tiên pinned pool `2 GiB`. | Giữ `16384` cho đa phiên; đặt `0` (cùng `vram=0`) cho chế độ 1 coding agent giữ KV trực tiếp trên GPU. |
+| `--kv-cache-max-sessions` | `32` | Số phiên đỗ tối đa trong `SessionCache`. | Điều chỉnh theo số coding agent đồng thời. |
+| `--kv-cache-block-tokens` | `512` | Kích thước block Radix (`1..2048`). | Giữ bằng `--chunk` (`512`) để đạt tỷ lệ dùng chung tối đa. |
+| `--kv-cache-checkpoint-tokens` | `4096` | Chu kỳ tự động lưu checkpoint khi prefill dài. | `4096` cho cân bằng tốc độ/bộ nhớ; `512` nếu thường xuyên phân nhánh ở giữa prompt. |
+| `--kv-cache-min-tokens` | `512` | Ngưỡng tối thiểu để lưu snapshot phiên. | Giữ `512`. |
+| `--kv-cache-compression` | `native` | `native` hoặc `lz4` (yêu cầu `liblz4`). | Giữ **`native`** (đo thực tế cho thấy LZ4 hiếm khi nén quá 5% trên KV đã lượng tử mà làm tăng thời gian lưu). |
+| `--kv-cache-tail-checkpoint` | Tắt | Lưu thêm 1 checkpoint ngay trước chunk cuối (cần ngân sách cache > 0). | Bật khi workflow hay sửa phần đuôi prompt sau khi chuyển phiên; tắt nếu chỉ nối thêm liên tục. |
+| `--agent-checkpoints` | Tắt | Preset cho `--serve`: ép `chunk=512`, `checkpoint_tokens=512`, và cấp tối thiểu `512 MiB` VRAM cache nếu cả 2 ngân sách đều bằng 0. | Dùng nhanh cho thử nghiệm phân nhánh dày trên coding agent. |
+
+### 7.4. Tham số LoRA, I/O và Gateway
+
+| Tham số | Mặc định | Mô tả & Khuyến nghị |
+|---|---|---|
+| `--adapter <name>`, `--adapters-dir`, `--adapter-strength` | Tắt / `.local/adapters` / `1.0` | Chọn `AtomicChat`, `mrfakename` hoặc `meepen`. `strength = 0` tắt hoàn toàn overhead. Không dùng chung với `--prompt-lookup` / `--draft-policy cost`. |
+| `--verify-sha`, `--direct-io` | Tắt | `--verify-sha` kiểm SHA-256 mọi tensor khi nạp (`~6,76 s` ấm); `--direct-io` bật `O_DIRECT` căn 4096 B, hữu ích khi đọc lạnh từ NVMe (`~9,93 s`). |
+| `--host`, `--port`, `--cors-origin` | `127.0.0.1`, `8000`, tắt | Giữ bind `127.0.0.1` nếu chưa đặt reverse proxy TLS; chỉ mở `--cors-origin` cho domain cụ thể. |
+| `--api-key`, `--api-keys-file`, `MUSE_API_KEYS`, `--allow-anonymous`, `--default-workspace` | Yêu cầu khóa | Định dạng `key=workspace` (hoặc JSON `{key: workspace}`). `--allow-anonymous` chỉ dùng phát triển cục bộ. |
+| `--max-responses`, `--cancel-timeout`, `--lazy-start` | `1024`, `10.0 s`, tắt | `--lazy-start` trì hoãn nạp model 14,4 GB cho đến request đầu tiên. |
+
+### 7.5. Cờ biên dịch CMake
+
+| Cờ CMake / Macro | Mặc định | Vai trò |
+|---|---|---|
+| `CMAKE_BUILD_TYPE` | `Release` | Tối ưu hóa `-O3`. |
+| `MUSE_HIP` | `OFF` | Bật `ON` để biên dịch toàn bộ 10 binary `gfx906` HIP. |
+| `MUSE_REFERENCE` | `OFF` | Bật `ON` để build `libmuse-reference.so` (OpenMP) tăng tốc trace CPU 52 lớp. |
+| `MUSE_OPENSSL`, `MUSE_LZ4` | Tự động phát hiện | Bật tự động nếu CMake tìm thấy `libcrypto` + `openssl/evp.h` (tăng tốc SHA-256 `15,6×`) và `liblz4`. |
+| `-ffp-contract=off` | Bắt buộc | Giữ tính xác định FP32 trên tất cả các đơn vị tính toán. |
+
+---
+
+## 8. Bộ công cụ tính toán, kiểm định và đo hiệu năng
+
+### 8.1. Các binary C++20/HIP (`build-native-hip/`)
+
+| Binary | Vai trò tính toán / Kiểm chứng |
+|---|---|
+| `muse-run` | Engine suy luận 52 lớp chính (CLI, `--bench`, `--serve`, `--vram-matrix`, `--profile-decode`, `--startup-breakdown`, `--test-graph`, `--test-prefix-reuse`, `--test-dflash`, `--bench-dflash`, `--test-lora`, `--bench-lora`, `--verify-cache`, `--probe-pos`, `--probe-prefill`, `--probe-generation`, `--dump-dir`, `--audit-sparse-pos`). |
+| `muse-probe` | Xác minh phần cứng MI50 (`gfx906`), kiểm tra tập lệnh `v_dot4_i32_i8` / `v_dot2_f32_f16`, đo băng thông HBM2, PCIe copy và độ trễ launch. |
+| `muse-unpack` | Đo tốc độ giải mã nibble W4 với wide loads 32/64/128-bit. |
+| `muse-norm`, `muse-swiglu` | Đo & kiểm bit-exact RMSNorm+A8 và SwiGLU+A8 trên GPU (đối ứng host: `muse-check-norm`, `muse-check-swiglu`). |
+| `muse-gemm` | Đo & kiểm `interleaved_gemv`, `gemm_splitg_smallm`, `gemm_prefill`, gate/up fusion (`--check-interleaved`, `--bench-smallm`, `--bench-interleaved`, `--bench-gate-fusion`, `--bench-metadata`, `--bench-pipeline`). |
+| `muse-attn` | Đo & kiểm QK norm, RoPE, SWA/Global attention, lịch split-K, verify, invariant octaves và block-sparse (`--bench-verify`, `--bench-schedules`, `--check-invariant`, `--check-sparse`, `--bench-sparse-select`, `--check-long-reduce`, `--bench-lds`). |
+| `muse-kv-q4` | Đo & kiểm lượng tử hóa/giải mã Global Q4 KV từ ngắn đến 1M token. |
+| `muse-lm-head` | Đối chiếu từng bit 202.048 logits sau repack và kiểm tra greedy 2-stage. |
+| `muse-w4a16` | Đo & kiểm các kernel W4A16/BF16 của drafter DFlash-2 (`w4a16_splitg_fdot2`, `FastF16Dequant`). |
+
+### 8.2. Công cụ Python tính toán, kiểm toán và đánh giá (`tools/`)
+
+| Nhóm | Công cụ | Mục đích sử dụng |
+|---|---|---|
+| **Chuyển đổi & Kiểm toán dữ liệu** | `tools/fetch_target.py`, `tools/fetch_assistant.py`, `tools/checkpoint.py`, `tools/convert.py`, `tools/convert_assistant.py`, `tools/audit_artifact.py`, `tools/check_meta.py`, `tools/check_tokenizer.py` | Tải shard theo SHA-256 ghim sẵn, đóng gói `.mi50` v1 nguyên tử và kiểm toán đảo ngược từng byte với safetensors Meta. |
+| **Đối chiếu toán học & chất lượng** | `tools/reference.py`, `tools/verify_gpu_trace.py`, `tools/eval_attention_quality.py`, `tools/eval_lora_gpu.py`, `tools/score.py`, `tools/dflash_ref.py` | Sinh trace CPU 52 lớp, đối chiếu từng lớp GPU vs CPU, đo KL/cosine/PPL/top-1 holdout và needle-in-a-haystack (`8K`/`32K`/`128K`), kiểm parity LoRA và DFlash-2. |
+| **Cổng kiểm định & Phần cứng** | `tools/check-isa.sh`, `tools/verify_optimization_gates.py`, `tools/mi50_telemetry.py` | Kiểm toán ISA tĩnh (`Wave64`, `0` spill, `0` dynamic stack), chạy tổ hợp cổng `host`/`isa`/`gpu-smoke`/`undervolt-sdc`, đo telemetry sysfs MI50 (`W`, `J/tok`, `tok/J`, xung DPM, nhiệt độ, bộ đếm RAS ECC fail-closed). |
+| **Đo hiệu năng & Profiling** | `tools/profile-layers.sh`, `tools/profile_layers.py`, `tools/bench_load.py`, `tools/bench_longctx.py`, `tools/bench_sessions.py`, `tools/bench_agent.py`, `tools/bench_prefill_ab.py`, `tools/bench_baselines.py`, `tools/probe_speculation.py` | Profiling `rocprofv3` từng lớp, phân rã thời gian nạp model (`open`/`read`/`sha256`/`h2d`/`repack`), đo A/B luân phiên ABBA trên ngữ cảnh dài, benchmark KV cache đa phiên, coding agent và speculative decoding. |

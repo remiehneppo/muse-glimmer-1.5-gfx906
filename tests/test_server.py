@@ -224,9 +224,11 @@ FAKE_MUSE_RUN_SCRIPT = textwrap.dedent(
             if cancel_flag:
                 break
             if req.get("stream"):
-                sys.stdout.write(json.dumps({"token": tok, "request_id": rid}) + "\\n")
+                sys.stdout.write(json.dumps({"token": tok, "request_id": rid, "ack": req.get("token_ack", False)}) + "\\n")
                 sys.stdout.flush()
             out_ids.append(tok)
+            if req.get("token_ack") and sys.stdin.readline().strip() != "next":
+                break
             if delay:
                 time.sleep(delay)
 
@@ -376,6 +378,7 @@ class InMemoryBackend:
         tokenizer_ms: float = 0.0,
         endpoint: str = "internal",
         model_name: str = "",
+        text_stops: bool = False,
     ) -> Any:
         del is_disconnected
         server.validate_safe_id(request_id, "request_id")
@@ -834,6 +837,48 @@ class ServerIntegrationTests(unittest.TestCase):
         )
         self.headers_a = {"Authorization": "Bearer key-alpha"}
         self.headers_b = {"x-api-key": "key-beta"}
+
+    def test_queue_reservations_live_through_streams(self):
+        async def run():
+            release = asyncio.Event()
+            ready = asyncio.Event()
+            original = self.backend.stream_generate
+            count = 0
+
+            async def held(**kwargs):
+                nonlocal count
+                count += 1
+                if count == 32:
+                    ready.set()
+                await release.wait()
+                async for item in original(**kwargs):
+                    yield item
+
+            self.backend.stream_generate = held
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app),
+                                         base_url="http://test") as client:
+                def post(i):
+                    return client.post("/v1/responses", json={"input": "hi", "stream": True},
+                                       headers={**self.headers_a, "x-request-id": f"r{i}"})
+
+                jobs = [asyncio.create_task(post(i)) for i in range(32)]
+                try:
+                    await asyncio.wait_for(ready.wait(), 5)
+                    self.assertEqual((await asyncio.wait_for(post(0), 1)).status_code, 409)
+                    self.assertEqual((await asyncio.wait_for(post(32), 1)).status_code, 429)
+                finally:
+                    release.set()
+                    await asyncio.gather(*jobs)
+                self.assertEqual((await post(0)).status_code, 200)
+        asyncio.run(run())
+
+    def test_streamed_body_limit(self):
+        with TestClient(self.app) as client:
+            data = b'{"input":"hello"}'
+            response = client.post("/v1/responses", headers={**self.headers_a,
+                "content-type": "application/json"}, content=iter([data, b" " * (16 << 20)]))
+            self.assertEqual(response.status_code, 413)
+            self.assertEqual(response.json()["error"]["code"], "request_too_large")
 
     def _read_logged_requests(self) -> list[dict[str, Any]]:
         return list(self.backend.recorded_requests)
@@ -2007,6 +2052,105 @@ class MuseServeSubprocessTests(unittest.TestCase):
         self.model_marker = self.root / "model.mi50"
         self.model_marker.write_bytes(b"mock")
         self.tok = FakeTokenizer()
+
+    def test_queued_http_cancel_returns_terminal_response(self):
+        backend = server.MuseServeBackend(server.EngineConfig(
+            binary=self.fake_bin, model=self.model_marker))
+        template = self.root / "chat.jinja"
+        template.write_text("{{ messages|tojson }}<|start|>assistant")
+        app = server.create_app(backend=backend, tokenizer=self.tok,
+                                chat_template=server.MetaAtemTemplate(template),
+                                auth=server.ApiKeyAuth({"key": "ws"}), lazy_start=True)
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                    base_url="http://test", headers={"Authorization": "Bearer key"}) as client:
+                async def post(rid, stream):
+                    return await client.post("/v1/responses", headers={"X-Request-ID": rid},
+                                             json={"input": "SLOW_CANCEL", "stream": stream})
+
+                active = asyncio.create_task(post("active", False))
+                try:
+                    while not backend.has_active_request():
+                        await asyncio.sleep(.01)
+                    for stream in (False, True):
+                        waiter = asyncio.create_task(post("waiting", stream))
+                        while not backend.metrics_dict(0)["queued_requests"]:
+                            await asyncio.sleep(.01)
+                        cancel = await client.post("/v1/requests/waiting/cancel")
+                        self.assertEqual(cancel.status_code, 200)
+                        response = await asyncio.wait_for(waiter, 2)
+                        self.assertEqual(response.status_code, 200)
+                        if stream:
+                            self.assertIn('"status":"cancelled"', response.text.replace(" ", ""))
+                        else:
+                            self.assertEqual(response.json()["status"], "cancelled")
+                        self.assertFalse(active.done())
+                finally:
+                    backend.cancel_request("active", "ws")
+                    await active
+                    backend.stop()
+
+        asyncio.run(asyncio.wait_for(run(), 10))
+
+    def test_cancel_queued_same_id_other_workspace(self):
+        backend = server.MuseServeBackend(server.EngineConfig(
+            binary=self.fake_bin, model=self.model_marker))
+
+        async def run():
+            async def consume(ws):
+                return [v async for kind, v in backend.stream_generate(
+                    ids=self.tok.encode("SLOW_CANCEL").ids, max_tokens=100, temp=1,
+                    top_k=64, top_p=.95, seed=906, request_id="same", session_id="s",
+                    workspace_id=ws) if kind == "final"]
+
+            first = asyncio.create_task(consume("alpha"))
+            try:
+                while not backend.has_active_request():
+                    await asyncio.sleep(.01)
+                second = asyncio.create_task(consume("beta"))
+                await asyncio.sleep(.05)
+                self.assertTrue(backend.cancel_request("same", "beta"))
+                result, = await asyncio.wait_for(second, 1)
+                self.assertTrue(result.cancelled)
+                self.assertEqual(result.out_ids, [])
+                self.assertFalse(first.done())
+                self.assertTrue(backend.cancel_request("same", "alpha"))
+                self.assertTrue((await first)[0].cancelled)
+                self.assertEqual(backend.metrics_dict(0)["queued_requests"], 0)
+            finally:
+                backend.cancel_request("same", "alpha")
+                backend.stop()
+
+        asyncio.run(asyncio.wait_for(run(), 5))
+
+    def test_sampled_stop_commits_only_acknowledged_prefix(self) -> None:
+        backend = server.MuseServeBackend(server.EngineConfig(
+            binary=self.fake_bin, model=self.model_marker, assistant=self.model_marker,
+            spec_draft_sampling="probabilistic",
+        ))
+
+        async def run():
+            try:
+                for turn in range(2):
+                    tokens = []
+                    async for kind, val in backend.stream_generate(
+                        ids=[42], max_tokens=16, temp=1, top_k=64, top_p=.95, seed=906,
+                        request_id=f"stop_{turn}", session_id="s", workspace_id="ws",
+                        text_stops=True,
+                    ):
+                        if kind == "token":
+                            tokens.append(val)
+                            if len(tokens) == 3:
+                                self.assertTrue(backend.stop_request(f"stop_{turn}", "ws"))
+                        else:
+                            self.assertEqual(len(tokens), 3)
+                            self.assertEqual(val.out_ids, tokens)
+                            self.assertFalse(val.cancelled)
+            finally:
+                backend.stop()
+
+        asyncio.run(asyncio.wait_for(run(), timeout=10))
 
     def test_live_layer_trace_and_structured_logging(self) -> None:
         from tools.inference_log import JsonFormatter

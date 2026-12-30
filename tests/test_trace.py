@@ -57,6 +57,16 @@ def _expected_metrics(a, b):
 
 
 class TraceTests(unittest.TestCase):
+    def test_dump_revision_must_match_fixture_and_pin(self):
+        from tools.checkpoint import REVISION
+        from tools.verify_gpu_trace import validate_dump_revision
+
+        for dumped, fixture in [("other", REVISION), (REVISION, "other"), ("old", "old"),
+                                (None, REVISION)]:
+            with self.assertRaisesRegex(ValueError, "revision"):
+                validate_dump_revision({"revision": dumped}, fixture)
+        self.assertEqual(validate_dump_revision({"revision": REVISION}, REVISION), REVISION)
+
     def _base_data(self):
         rng = np.random.default_rng(0)
         ids = np.arange(17, dtype=np.int32)

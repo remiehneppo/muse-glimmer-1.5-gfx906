@@ -14,6 +14,17 @@ SHARDS = tuple(f"model-{i:05d}-of-00004.safetensors" for i in range(1, 4))
 TOKENIZER = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja")
 
 
+def trace_source():
+    return json.dumps(
+        {
+            "checkpoint": "meta-models/Muse-Glimmer-1.5-30B-INT4",
+            "revision": REVISION,
+            "sha256": {k: v["sha256"] for k, v in PIN["files"].items()},
+        },
+        sort_keys=True,
+    )
+
+
 def verify(root, names):
     for name in names:
         verify_file(root / name, PIN["files"][name])

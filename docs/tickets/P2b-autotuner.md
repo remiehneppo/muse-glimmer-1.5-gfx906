@@ -14,7 +14,7 @@ Phụ thuộc: P2a-07
 - [x] Liệt kê kernel hợp lệ theo M/N/K và cung cấp đường chuẩn tương thích.
 - [x] Thử ID trùng, thiếu kernel, K không hợp lệ và buffer lệch căn. Không dispatch sai layout.
 
-Bằng chứng: 26/12/2026 · MI50 32 GiB · [Danh mục](../../src/catalog.hpp) 8 cấu hình, [test host](../../tests/catalog.cpp) kiểm ID trùng/thiếu/sai shape/lệch căn và [dispatch MI50](../results/p2b-profile-dispatch-mi50.jsonl) xác minh 5/5 shape qua kiểm trước launch.
+Bằng chứng: 26/12/2026 · MI50 32 GiB · [Danh mục](https://github.com/remiehneppo/muse-glimmer-1.5-gfx906/blob/ff4325b69e0ff344df70643a13da5f5eb6def0c3/src/catalog.hpp) 8 cấu hình, [test host](https://github.com/remiehneppo/muse-glimmer-1.5-gfx906/blob/4c130509bffd46514f35d716aceb2a7eff9221cf/tests/catalog.cpp) kiểm ID trùng/thiếu/sai shape/lệch căn và [dispatch MI50](../results/p2b-profile-dispatch-mi50.jsonl) xác minh 5/5 shape qua kiểm trước launch.
 
 ## P2b-02
 
@@ -26,7 +26,7 @@ Phụ thuộc: P2b-01
 - [x] Chạy correctness trước timing, lưu lý do loại, giới hạn số specialization và ghi kích thước binary.
 - [x] Thử tập có kernel sai nhưng nhanh, tập rỗng và kết quả hòa. Lặp lại với cùng seed và ghi độ dao động.
 
-Bằng chứng: 26/12/2026 · MI50 32 GiB, ROCm `7.14.60850-1b2a555677` · [tools.tune 3 lượt](../results/p2b-tune-mi50.json) chạy đủ 120 cấu hình (24 × 5 shape) cùng seed 906, kiểm dot/vùng canh/khớp bit Meta trước khi xếp hạng. Lưu profile chuẩn [muse-glimmer-1.5-30b.json](../../profiles/gfx906/muse-glimmer-1.5-30b.json).
+Bằng chứng: 26/12/2026 · MI50 32 GiB, ROCm `7.14.60850-1b2a555677` · [tools.tune 3 lượt](../results/p2b-tune-mi50.json) chạy đủ 120 cấu hình (24 × 5 shape) cùng seed 906, kiểm dot/vùng canh/khớp bit Meta trước khi xếp hạng. Lưu profile chuẩn [muse-glimmer-1.5-30b.json](https://github.com/remiehneppo/muse-glimmer-1.5-gfx906/blob/a860bb0e667db158a101f5f669baf17df4faedef/profiles/gfx906/muse-glimmer-1.5-30b.json).
 
 ## P2b-03
 
@@ -38,7 +38,7 @@ Phụ thuộc: P2b-02
 - [x] Khôi phục lựa chọn khi khớp hoàn toàn. Dùng kernel chuẩn khi profile thiếu, lỗi hoặc quá cũ.
 - [x] Đổi từng khóa và layout đang nạp, kiểm ID được gọi và output bằng đường chuẩn.
 
-Bằng chứng: 26/12/2026 · MI50 32 GiB · [tools.profile](../results/p2b-profile-dispatch-mi50.jsonl) trả 5/5 `profile_hit=true`, `fallback=false`, `meta_exact=true` (`gemv.bf16_lut.v1` cho `qkvg`/`gate_up`/`down`/`head`, `gemv.meta.v1` cho `o`). [Test profile](../../tests/test_profile.py) và [dispatch](../../tests/dispatch.cpp) kiểm đổi khóa, SHA-256 và fallback.
+Bằng chứng: 26/12/2026 · MI50 32 GiB · [tools.profile](../results/p2b-profile-dispatch-mi50.jsonl) trả 5/5 `profile_hit=true`, `fallback=false`, `meta_exact=true` (`gemv.bf16_lut.v1` cho `qkvg`/`gate_up`/`down`/`head`, `gemv.meta.v1` cho `o`). [Test profile](https://github.com/remiehneppo/muse-glimmer-1.5-gfx906/blob/4c130509bffd46514f35d716aceb2a7eff9221cf/tests/test_profile.py) và [dispatch](https://github.com/remiehneppo/muse-glimmer-1.5-gfx906/blob/4c130509bffd46514f35d716aceb2a7eff9221cf/tests/dispatch.cpp) kiểm đổi khóa, SHA-256 và fallback.
 
 ## P2b-04
 

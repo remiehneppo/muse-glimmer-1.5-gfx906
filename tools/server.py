@@ -39,6 +39,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 # Re-exported module symbols for backward compatibility with existing scripts and tests.
 from .atem import (  # noqa: F401
@@ -100,6 +101,7 @@ from .serve_backend import (  # noqa: F401
     DEFAULT_KV_CACHE_VRAM_MIB,
     DEFAULT_MODEL_NAME,
     LAST_STAT_METRICS,
+    MAX_QUEUED_REQUESTS,
     SPECULATION_STAT_KEYS,
     EngineConfig,
     GenerationBackend,
@@ -486,6 +488,38 @@ def _resolve_bos_and_stops(tokenizer: Any) -> tuple[str, set[int]]:
     return bos_token, stop_ids
 
 
+class RequestLimits:
+    """Bound streamed bodies and release admission only after the ASGI response ends."""
+
+    def __init__(self, app: ASGIApp, limit: int, admitted: set[tuple[str, str]]):
+        self.admitted = admitted
+        self.app = app
+        self.limit = limit
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        received = 0
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > self.limit:
+                raise HTTPException(413, detail={"error": {
+                    "message": f"request body exceeds {self.limit} bytes",
+                    "type": "invalid_request_error", "code": "request_too_large",
+                }})
+            return message
+
+        try:
+            await self.app(scope, limited_receive, send)
+        finally:
+            key = scope.pop("muse.admission", None)
+            if key is not None:
+                self.admitted.discard(key)
+
+
 def create_app(
     *,
     backend: GenerationBackend,
@@ -523,12 +557,32 @@ def create_app(
         expose_headers=["X-Request-Id", "openai-processing-ms"],
     )
     max_body_bytes = 16 * 1024 * 1024
-    max_queued_requests = 32
+    admitted: set[tuple[str, str]] = set()
+    app.add_middleware(RequestLimits, limit=max_body_bytes, admitted=admitted)
+
+    def admit(request: Request, workspace_id: str, request_id: str) -> None:
+        # One event loop owns both check and reservation. Include tokenization
+        # and streaming in the lifetime of the reservation.
+        key = (workspace_id, request_id)
+        if key in admitted:
+            raise HTTPException(409, detail={"error": {
+                "message": "request ID is already in use", "type": "invalid_request_error",
+                "code": "duplicate_request_id", "param": "request_id",
+            }})
+        if len(admitted) >= MAX_QUEUED_REQUESTS + int(backend.has_active_request()):
+            event("queue_full", level=logging.WARNING, endpoint=request.url.path, queued=MAX_QUEUED_REQUESTS)
+            raise HTTPException(429, detail={"error": {
+                "message": "gateway queue is full; retry later", "type": "rate_limit_error",
+                "code": "queue_full",
+            }})
+        admitted.add(key)
+        request.scope["muse.admission"] = key
+
     max_dashboard_streams = 8
     dashboard_stream_count = 0
 
     @app.middleware("http")
-    async def _guard_body_and_queue(request: Request, call_next):
+    async def _check_length_and_log(request: Request, call_next):
         cl = request.headers.get("content-length")
         if cl is not None:
             try:
@@ -542,19 +596,6 @@ def create_app(
                     )
             except ValueError:
                 pass
-        if request.method == "POST" and request.url.path in (
-            "/v1/chat/completions",
-            "/v1/responses",
-        ):
-            queued = getattr(backend, "_queued_requests", 0)
-            if isinstance(queued, int) and queued >= max_queued_requests:
-                event("queue_full", level=logging.WARNING, endpoint=request.url.path, queued=queued)
-                return _openai_error_response(
-                    429,
-                    "gateway queue is full; retry later",
-                    "rate_limit_error",
-                    code="queue_full",
-                )
         response = await call_next(request)
         if request.url.path in ("/v1/chat/completions", "/v1/responses"):
             event("http_response", endpoint=request.url.path, status=response.status_code,
@@ -612,10 +653,14 @@ def create_app(
 
     @app.exception_handler(BackendError)
     async def _handle_backend(_req: Request, exc: BackendError) -> JSONResponse:
+        status, kind = {
+            "duplicate_request_id": (409, "invalid_request_error"),
+            "queue_full": (429, "rate_limit_error"),
+        }.get(exc.code, (502, "server_error"))
         return _openai_error_response(
-            502,
+            status,
             str(exc),
-            "server_error",
+            kind,
             param=exc.param,
             code=exc.code or "backend_error",
         )
@@ -1005,6 +1050,7 @@ def create_app(
         req_started = time.perf_counter()
         workspace_id = key_auth.authenticate(request.headers)
         request_id = _resolve_request_id(request)
+        admit(request, workspace_id, request_id)
         if getattr(body, "modalities", None) not in (None, ["text"]):
             raise ValidationError("only text output is supported", param="modalities")
         if body.n is not None and body.n != 1:
@@ -1056,6 +1102,7 @@ def create_app(
                 is_disconnected=request.is_disconnected,
                 tokenizer_ms=prep.tokenizer_ms,
                 endpoint="/v1/chat/completions",
+                text_stops=bool(stops),
                 model_name=prep.model,
             ):
                 if kind == "token":
@@ -1234,6 +1281,7 @@ def create_app(
         req_started = time.perf_counter()
         workspace_id = key_auth.authenticate(request.headers)
         request_id = _resolve_request_id(request)
+        admit(request, workspace_id, request_id)
         if getattr(body, "modalities", None) not in (None, ["text"]):
             raise ValidationError("only text output is supported", param="modalities")
         effective_tools, tool_instruction, resolved_tool_choice = _resolve_tool_choice(
@@ -1701,6 +1749,9 @@ def make_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also save the prefix immediately before the last prefill chunk",
     )
+    parser.add_argument("--profile-draft", action="store_true")
+    parser.add_argument("--spec-draft-sampling", default="off",
+                        choices=("off", "greedy", "probabilistic", "auto"))
     parser.add_argument("--assistant", type=Path, default=None)
     parser.add_argument(
         "--draft-block",
@@ -1789,6 +1840,8 @@ def main(argv: list[str] | None = None) -> None:
         adapter_strength=args.adapter_strength,
         assistant=args.assistant,
         draft_block=args.draft_block,
+        spec_draft_sampling=args.spec_draft_sampling,
+        profile_draft=args.profile_draft,
         prompt_lookup=args.prompt_lookup,
         draft_policy=args.draft_policy,
         agent_checkpoints=args.agent_checkpoints,

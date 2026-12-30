@@ -352,7 +352,7 @@ Tắt graph ở cấu hình 32/64 đạt 24,78 tok/s. Tác động nhỏ hơn nh
 Trong trace 32 bước đầu, MI dùng 27,89 ms/token cho các phép chiếu kể cả bước đầu LM head. llama.cpp dùng 24,87 ms cho `gcn_mmv` và `mul_mat_vec_q`. Riêng gate/up tốn 13,65 ms ở MI, trong khi kernel gộp gate/up với GLU ở llama.cpp tốn 11,87 ms. Hai bên gộp phép toán khác nhau nên đây là chi phí theo nhóm kernel.
 
 - [GEMV grouped](../src/dispatch_gemm.hpp) gộp dot theo lane trong từng nhóm 256, rồi áp dụng offset với tổng A8 và scale. Gate/up thực hiện 26 nhóm, down thực hiện 78 nhóm. Trong `mmvq.cu`, `gcn_mmv` Q4_0 xử lý 4 hàng/block, 32 lane/hàng, mỗi lane tích lũy nhiều block Q4_0 rồi mới giảm tổng ngang. Chưa tách được riêng chi phí shuffle khỏi khác biệt lượng tử hóa và bố trí dữ liệu. Thử chỉ unroll vòng nhóm 2 lần làm giảm từ 28,51 xuống 28,25 tok/s, nên loại.
-- [Norm gộp](../src/engine_kernels.hpp) chạy 104 lần, mỗi lần 256 luồng xử lý 6.656 phần tử, qua 3 cây reduction trong LDS rồi tính tổng A8 từng nhóm. Trace ghi 3,74 ms/token cho kernel này. Các kernel `rms_norm_f32` và `quantize_q8_1` của llama.cpp cộng lại khoảng 2,35 ms, phạm vi công việc không trùng hoàn toàn.
+- [Norm gộp](../src/norm_a8.hpp) chạy 104 lần, mỗi lần 256 luồng xử lý 6.656 phần tử, qua 3 cây reduction trong LDS rồi tính tổng A8 từng nhóm. Trace ghi 3,74 ms/token cho kernel này. Các kernel `rms_norm_f32` và `quantize_q8_1` của llama.cpp cộng lại khoảng 2,35 ms, phạm vi công việc không trùng hoàn toàn.
 - `batched_a8_only` lượng tử hóa **đầu ra attention trước o_proj**. Hai stage SwiGLU đã gồm A8 trước down. Trace ghi 0,46 ms và 0,34 ms tương ứng. Gộp SwiGLU đơn thuần khó thu hồi phần lớn chênh lệch.
 
 ### Prefill

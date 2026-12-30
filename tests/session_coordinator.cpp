@@ -88,6 +88,7 @@ struct FakeServeEngine {
     int resets = 0;
     int sampler_resets = 0;
     int rewinds = 0;
+    uint64_t cursor = 123;
     int snapshots = 0;
     int restores = 0;
     int turns = 0;
@@ -108,7 +109,8 @@ struct FakeServeEngine {
     PrefixKey prefix_key() const { return key; }
     int prefix_position() const { return prefix.position(); }
     const PrefixState &active_prefix() const { return prefix; }
-    bool has_drafter() const { return false; }
+    bool assistant = false;
+    bool has_drafter() const { return assistant; }
     bool drafter_aligned() const { return false; }
     void sync_stream() {}
     void reset_all() {
@@ -133,7 +135,7 @@ struct FakeServeEngine {
         return SessionCache::State{
             prefix,
             std::move(logits),
-            123,
+            cursor,
             456,
             true,
             0,
@@ -144,18 +146,20 @@ struct FakeServeEngine {
             PayloadResidency::None};
     }
     void restore_from_cache(const SessionCache::State &state, FakeKvTier &) {
+        cursor = state.rng;
         ++restores;
         prefix.restore(state.prefix);
     }
-    std::vector<int> generate_speculative_turn(std::span<const int>, int, int,
-                                               const SamplerConfig &, const SpeculationOptions &,
-                                               DFlashStats *, RunStats *,
-                                               std::function<void(bool)>,
-                                               std::function<bool(int)>) {
-        assert(false);
-        return {};
+    std::vector<int> generate_speculative_turn(std::span<const int> ids, int limit, int,
+                                               const SamplerConfig &sampler, const SpeculationOptions &opts,
+                                               DFlashStats *stats, RunStats *run,
+                                               std::function<void(bool)> checkpoint,
+                                               std::function<bool(int)> emit) {
+        assert(assistant && opts.sampling == DraftSampling::Probabilistic);
+        stats->sampling_mode = "probabilistic";
+        return generate_turn(ids, limit, sampler, run, checkpoint, emit);
     }
-    std::vector<int> generate_turn(std::span<const int> ids, int limit, const SamplerConfig &,
+    std::vector<int> generate_turn(std::span<const int> ids, int limit, const SamplerConfig &sampler,
                                    RunStats *run_st, std::function<void(bool)> ckpt,
                                    std::function<bool(int)> emit) {
         ++turns;
@@ -171,6 +175,7 @@ struct FakeServeEngine {
         }
         std::vector<int> out;
         for (int i = 0; i < limit; ++i) {
+            if (!sampler.greedy()) ++cursor;
             int tok = 100 + i;
             out.push_back(tok);
             if (emit && !emit(tok))
@@ -186,6 +191,51 @@ struct FakeServeEngine {
     const StartupTiming &startup_timing() const { return st; }
 };
 static_assert(ServeEnginePort<FakeServeEngine, FakeKvTier>);
+
+void test_dflash_fallback_and_timing() {
+    const SamplerConfig sampled{1.f, 64, .95f, 906};
+    using enum DraftSampling;
+    using namespace std::string_view_literals;
+    assert(dflash_fallback(sampled, Off, true, 8, 16) == "chunk"sv);
+    assert(dflash_fallback(sampled, Off, true, 16, 16) == "off"sv);
+    assert(dflash_fallback(sampled, Auto, false, 16, 16) == "no_assistant"sv);
+    assert(dflash_fallback(sampled, Auto, true, 16, 16, true) == "vision"sv);
+    assert(dflash_fallback(sampled, Auto, true, 16, 16, false, false) == "unaligned"sv);
+    assert(dflash_fallback(sampled, Auto, true, 16, 16) == ""sv);
+    assert(dflash_fallback({1.f, 1}, Off, true, 16, 16) == ""sv);
+    assert(dflash_fallback({}, Off, true, 8, 16) == "chunk"sv);
+    DFlashStats stats{};
+    assert(speculation_json(stats).find(R"("verify_ms":null)") != std::string::npos);
+    stats.timed = true;
+    stats.target_verify_ms = 3.25;
+    assert(speculation_json(stats).find(R"("verify_ms":3.25)") != std::string::npos);
+}
+
+void test_sampling_dispatch() {
+    FakeKvTier transfer;
+    FakeServeEngine engine;
+    engine.assistant = true;
+    ServeCoordinatorConfig cfg;
+    cfg.capacity = 4096;
+    cfg.chunk = 64;
+    cfg.default_sampler = {1, 64, .95f, 906};
+    cfg.speculation.sampling = parse_draft_sampling("probabilistic");
+    SessionCoordinator coord(engine, transfer, SessionCache(0, 4, 64, 64, false, 0), cfg);
+    std::ostringstream out, err;
+    std::istringstream acks("next\nstop\n");
+    coord.handle_line(R"({"ids":[1],"request_id":"abc","stream":true,"token_ack":true,"max_tokens":10})",
+                      out, err, {}, &acks);
+    assert(out.str().find(R"("spec_sampling_mode":"probabilistic")") != std::string::npos);
+    assert(out.str().find(R"("out_ids":[100,101])") != std::string::npos);
+    out.str("");
+    coord.handle_line(R"({"ids":[1,2],"max_tokens":1})", out, err);
+    assert(out.str().find(R"("spec_fallback_reason":"unaligned")") != std::string::npos);
+    for (int k : {0, 65}) {
+        out.str("");
+        coord.handle_line(R"({"ids":[1,2],"max_tokens":1,"top_k":)" + std::to_string(k) + "}", out, err);
+        assert(out.str().find(R"("spec_fallback_reason":"top_k")") != std::string::npos);
+    }
+}
 
 void test_jsonl_codec_and_cadence() {
     SamplerConfig def{0.0f, 0, 1.0f, 906};
@@ -356,9 +406,30 @@ void test_coordinator_validation_preserves_kv_and_strict_json() {
     assert(engine.prefix_position() == pos_after);
 }
 
+void test_single_draw_restore() {
+    FakeKvTier transfer(16384, 16384);
+    FakeServeEngine engine;
+    ServeCoordinatorConfig cfg;
+    cfg.capacity = 4096;
+    cfg.chunk = 64;
+    cfg.cache_enabled = true;
+    cfg.min_tokens = 1;
+    SessionCoordinator coord(engine, transfer, SessionCache(1 << 20, 4, 64, 1), cfg);
+    std::ostringstream out, err;
+    const auto a = R"({"ids":[1,2],"session_id":"a","max_tokens":1,"temp":1})";
+    assert(coord.handle_line(a, out, err));
+    assert(engine.cursor == 124);
+    assert(coord.handle_line(R"({"ids":[3],"session_id":"b","max_tokens":1})", out, err));
+    assert(coord.handle_line(a, out, err));
+    assert(engine.restores == 1 && engine.cursor == 125);
+}
+
 } // namespace
 
 int main() {
+    test_dflash_fallback_and_timing();
+    test_single_draw_restore();
+    test_sampling_dispatch();
     test_jsonl_codec_and_cadence();
     test_coordinator_lifecycle_cache_and_cancel();
     test_coordinator_rewind_without_cache();

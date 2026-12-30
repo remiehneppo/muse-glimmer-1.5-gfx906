@@ -17,7 +17,7 @@ else:
     from sampling import add_sampling_args
 
 
-def run_interactive(args, tok: Tokenizer, env: dict):
+def engine_command(args):
     cmd = [
         str(args.binary),
         "--model",
@@ -40,8 +40,6 @@ def run_interactive(args, tok: Tokenizer, env: dict):
         str(args.top_p),
         "--seed",
         str(args.seed),
-        "--serve",
-        "--warmup",
     ]
     if args.adaptive_split_k:
         cmd.append("--adaptive-split-k")
@@ -49,7 +47,11 @@ def run_interactive(args, tok: Tokenizer, env: dict):
         cmd.append("--trace")
     if args.no_graph:
         cmd.append("--no-graph")
+    return cmd
 
+
+def run_interactive(args, tok: Tokenizer, env: dict):
+    cmd = engine_command(args) + ["--serve", "--warmup"]
     proc = subprocess.Popen(
         cmd,
         env=env,
@@ -182,38 +184,7 @@ def main():
     enc = tok.encode(args.prompt, add_special_tokens=False)
     ids = ([] if args.no_bos else [200000]) + list(enc.ids)
 
-    cmd = [
-        str(args.binary),
-        "--model",
-        str(args.model),
-        "--mode",
-        args.mode,
-        "--kv-mode",
-        args.kv_mode,
-        "--capacity",
-        str(args.capacity),
-        "--chunk",
-        str(args.chunk),
-        "--max-tokens",
-        str(args.max_tokens),
-        "--temp",
-        str(args.temp),
-        "--top-k",
-        str(args.top_k),
-        "--top-p",
-        str(args.top_p),
-        "--seed",
-        str(args.seed),
-        "--ids",
-        ",".join(str(x) for x in ids),
-        "--bench",
-    ]
-    if args.adaptive_split_k:
-        cmd.append("--adaptive-split-k")
-    if args.trace:
-        cmd.append("--trace")
-    if args.no_graph:
-        cmd.append("--no-graph")
+    cmd = engine_command(args) + ["--ids", ",".join(map(str, ids)), "--bench"]
     proc = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, text=True, check=True)
     res = json.loads(proc.stdout.strip().splitlines()[-1])
     out_ids = res["out_ids"]

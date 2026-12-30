@@ -1,5 +1,6 @@
 #pragma once
 #include "session_coordinator.hpp"
+#include "spec_sampling.hpp"
 #include "speculative_scheduler.hpp"
 #include "w4a16_kernels.hpp"
 #include <cfloat>
@@ -655,20 +656,22 @@ __global__ void dflash_topk_stage2_merge_kernel(const float *tmp_vals, const int
 // without inner-loop barriers (only 2 __syncthreads() per slot instead of 144).
 // Grid: (1), Block: 256.
 template <int TopK = 16>
-__launch_bounds__(256)
+__launch_bounds__(256, 4)
 __global__ void dflash_selector_walk_kernel(const int32_t *cand_ids, const float *unary_logits,
                                             unsigned slots, int32_t anchor_token,
                                             const uint16_t *h_sel_bf16,
                                             const uint16_t *pred_codebook_bf16,
                                             const uint16_t *succ_codebook_bf16, unsigned rank,
                                             int32_t *out_draft_ids,
-                                            const int32_t *d_anchor_ptr = nullptr) {
+                                            const int32_t *d_anchor_ptr = nullptr,
+                                            SpecSamples *samples = nullptr) {
     unsigned tid = threadIdx.x;
     unsigned wave = tid >> 6;
     unsigned lane = tid & 63u;
 
     __shared__ float s_wave[TopK][4];
     __shared__ int32_t prev_token;
+    __shared__ float scores[TopK];
 
     if (tid == 0u) {
         int32_t p = d_anchor_ptr ? d_anchor_ptr[0] : anchor_token;
@@ -700,8 +703,11 @@ __global__ void dflash_selector_walk_kernel(const int32_t *cand_ids, const float
             if (lane < unsigned(TopK)) {
                 sc = unary_logits[sbase + lane] + s_wave[lane][0] + s_wave[lane][1] +
                      s_wave[lane][2] + s_wave[lane][3];
+                if (samples && !isfinite(sc))
+                    sc = -FLT_MAX;
                 idx = int32_t(lane);
             }
+            float lane_score = sc;
 #pragma unroll
             for (int d = 8; d > 0; d >>= 1) {
                 float ov = __shfl_down(sc, d, 64);
@@ -711,7 +717,33 @@ __global__ void dflash_selector_walk_kernel(const int32_t *cand_ids, const float
                     idx = oi;
                 }
             }
+            if (samples) {
+                float peak = __shfl(sc, 0, 64);
+                if (lane < TopK) {
+                    int id = cand_ids[sbase + lane];
+                    samples->q[s].ids[lane] = id >= 0 && id < vocab ? id : 0;
+                    scores[lane] = expf((lane_score - peak) / samples->temperature);
+                }
+            }
             if (lane == 0u) {
+                if (samples) {
+                    auto &q = samples->q[s];
+                    double sum = 0;
+#pragma unroll 1
+                    for (int j = 0; j < TopK; ++j)
+                        sum += scores[j];
+                    double cumulative = 0;
+                    bool picked = false;
+#pragma unroll 1
+                    for (int j = 0; j < TopK; ++j) {
+                        q.mass[j] = scores[j] / sum;
+                        cumulative += q.mass[j];
+                        if (!picked && q.mass[j] > 0) {
+                            idx = j;
+                            picked = samples->proposal[s] < cumulative;
+                        }
+                    }
+                }
                 int32_t raw_chosen = (idx >= 0 && idx < TopK) ? cand_ids[sbase + idx] : 0;
                 int32_t chosen = (raw_chosen >= 0 && raw_chosen < vocab) ? raw_chosen : 0;
                 prev_token = chosen;

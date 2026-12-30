@@ -19,6 +19,16 @@ from tools.trace import compare
 
 
 class Reference(unittest.TestCase):
+    def test_cache_precision(self):
+        from tools.reference import cache_values
+
+        x = np.array([1.001, -1.002] * 16, dtype="f4")
+        expected = x.astype("f2").astype("f4")
+        for local in (True, False):
+            np.testing.assert_array_equal(cache_values(x, local, "fp16"), expected)
+        np.testing.assert_array_equal(cache_values(x, True, "q4"), expected)
+        self.assertFalse(np.array_equal(cache_values(x, True, "meta"), expected))
+
     def test_norm_and_gate(self):
         x = np.array([[3, 4], [0, 0]], "f4")
         w = np.array([0.5, -1], "f4")

@@ -42,6 +42,18 @@ class Mi50TelemetryTests(unittest.TestCase):
         (ras / "gfx_err_count").write_text("ue: 0\nce: 0\n")
         return dev
 
+    def test_fail_before_load_for_incomplete_or_dirty_ras(self):
+        for counts in ("ue: 0", "ce: 0", "ue: 0\nce: 1", ""):
+            with self.subTest(counts=counts), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                dev = self._build_mock_sysfs(root)
+                (dev / "ras/gfx_err_count").write_text(counts)
+                snapshot = tel.read_ras_snapshot(dev)
+                self.assertFalse(tel.compute_ecc_delta(snapshot, snapshot)[1])
+                self.assertFalse(tel.inspect_device(root)["ecc_clean"])
+                with self.assertRaisesRegex(RuntimeError, "ECC"):
+                    tel.run_with_telemetry(["never-execute"], sysfs_root=root)
+
     def test_parse_dpm_and_ras(self):
         entries, active = tel.parse_dpm_table("0: 550Mhz\n6: 1080Mhz *\n7: 1278Mhz\n")
         self.assertEqual(active, 1080)

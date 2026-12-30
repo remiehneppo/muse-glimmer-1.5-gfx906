@@ -69,6 +69,13 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+  if(MUSE_HIP)
+    # Explicit invocation only. CTest remains usable without access to a GPU.
+    set_source_files_properties(tests/spec_sampling.hip.cpp PROPERTIES LANGUAGE HIP)
+    add_executable(spec-sampling-test tests/spec_sampling.hip.cpp)
+    target_include_directories(spec-sampling-test PRIVATE src)
+    target_compile_options(spec-sampling-test PRIVATE -UNDEBUG -Wall -Wextra -ffp-contract=off)
+  endif()
   find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
   foreach(name IN ITEMS host bench-stats group-dot unpack unpack-tile a8 prefix prompt-lookup speculative-scheduler session-cache session-coordinator gemm container workspace kv-q4 w4a16 dflash lora)
     string(REPLACE "-" "_" source "${name}")

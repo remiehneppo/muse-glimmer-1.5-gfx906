@@ -164,6 +164,7 @@ def run_gpu_smoke_profile(build_dir: Path, env: dict[str, str]) -> dict[str, Any
     dev = mi50_telemetry.find_mi50_card()
     insp = mi50_telemetry.inspect_device()
     ecc_before = mi50_telemetry.read_ras_snapshot(dev)
+    mi50_telemetry.require_clean_ecc(ecc_before)
     steps = [
         _run_step("muse-probe", [str(build_dir / "muse-probe")], env),
         _run_step("muse-lm-head", [str(build_dir / "muse-lm-head")], env),
@@ -199,6 +200,7 @@ def run_undervolt_sdc_profile(
         raise ValueError("undervolt-sdc requires loops >= 2")
     dev = mi50_telemetry.find_mi50_card()
     ecc_before = mi50_telemetry.read_ras_snapshot(dev)
+    mi50_telemetry.require_clean_ecc(ecc_before)
     outputs: list[str] = []
     gemm_ok = True
     run_ok = True

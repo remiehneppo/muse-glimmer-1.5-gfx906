@@ -19,6 +19,7 @@ struct FakeSpeculativeDriver {
     int standalone_batches = 0;
     int flush_calls = 0;
     int verify_calls = 0;
+    int gpu_matches = -1;
     int rollback_calls = 0;
     int swa_restore_calls = 0;
     int last_rollback_pos = -1;
@@ -61,13 +62,13 @@ struct FakeSpeculativeDriver {
         last_cost_sync = sync_for_cost;
     }
 
-    bool verify_block(int verify_pos, int anchor, const SpeculativeStepPlan &step,
+    VerifyResult verify_block(int verify_pos, int anchor, const SpeculativeStepPlan &step,
                       std::span<const int> drafts, std::vector<int> &verify_ids,
                       std::vector<int32_t> &preds) {
         ++verify_calls;
         const int block = step.choice.block;
         verify_ids[0] = anchor;
-        if (step.choice.source == DraftSource::Assistant && !step.is_forced) {
+        if (step.choice.source != DraftSource::Lookup && !step.is_forced) {
             if (!assistant_drafts_queue.empty()) {
                 auto d = assistant_drafts_queue.front();
                 assistant_drafts_queue.erase(assistant_drafts_queue.begin());
@@ -96,7 +97,7 @@ struct FakeSpeculativeDriver {
                 preds[size_t(i)] = 9000 + i;
         }
         pos = verify_pos + block;
-        return (verify_pos + block) > ring;
+        return {(verify_pos + block) > ring, gpu_matches};
     }
 
     void rollback_and_commit(int verify_pos, int kv_commit, int cur_block, bool need_swa_backup,
@@ -360,6 +361,55 @@ void test_cost_policy_and_cross_bin_reset() {
     assert(p_bin1.kind == SpeculativeStepKind::Standalone && !p_bin1.cost_bypass);
 }
 
+void test_auto_calibration_isolation() {
+    AutoCalibration cache;
+    SamplerConfig a{1.f, 64, .95f, 906}, b{1.f, 32, .95f, 906};
+    auto *costs = cache.for_request(a, false, false);
+    assert(costs);
+    costs->observe(2048, {}, 10);
+    costs->observe(2048, {DraftSource::Assistant, 4}, 12);
+    costs->observe(2048, {DraftSource::Probabilistic, 4}, 12);
+    assert(costs->bypassing(2048));
+    assert(!cache.for_request(b, true, false));
+    assert(!cache.for_request(b, false, true));
+    assert(cache.for_request(a, false, false)->bypassing(2048));
+    ++a.seed;
+    assert(cache.for_request(a, false, false)->bypassing(2048));
+    assert(!cache.for_request(b, false, false)->bypassing(2048));
+}
+
+void test_sampled_blocks() {
+    DraftCosts costs;
+    costs.observe(2048, {}, 10);
+    for (int block : {4, 8, 16}) {
+        for (auto src : {DraftSource::Assistant, DraftSource::Probabilistic}) {
+            auto c = costs.choose(2048, 0, true, 16, DraftSampling::Auto);
+            assert((c == DraftChoice{src, block}));
+            costs.observe(2048, c, src == DraftSource::Probabilistic && block == 8 ? 5 : 8);
+        }
+    }
+    assert((costs.choose(2048, 0, true, 16, DraftSampling::Auto) ==
+            DraftChoice{DraftSource::Probabilistic, 8}));
+    assert(costs.choose(65536, 0, true, 16, DraftSampling::Auto).block == 1);
+    for (int block : {4, 8, 16}) {
+        for (int matches = 0; matches < block; ++matches) {
+            FakeSpeculativeDriver driver;
+            driver.pos = 2047;
+            driver.ring = 2048;
+            driver.gpu_matches = matches;
+            SpeculativeScheduler scheduler({.draft_block = block, .capacity = 262144,
+                .has_assistant = true, .sampling = DraftSampling::Probabilistic});
+            std::vector<int> out{10};
+            auto summary = run_speculative_loop(driver, scheduler, {}, 10, 20, 2, 3, nullptr,
+                out, [&](int) { return int(out.size()) < matches + 2; });
+            assert(summary.cycles == 1 && summary.probabilistic_cycles == 1);
+            assert(summary.matched_emitted == matches && summary.rejected == (matches < block - 1));
+            assert(driver.pos == 2048 + matches && driver.last_commit_count == matches + 1);
+            assert(driver.swa_restore_calls == (matches < block - 1));
+        }
+    }
+}
+
 void test_forced_cycle_mismatch_throws() {
     FakeSpeculativeDriver driver;
     driver.pos = 10;
@@ -384,6 +434,8 @@ void test_forced_cycle_mismatch_throws() {
 } // namespace
 
 int main() {
+    test_auto_calibration_isolation();
+    test_sampled_blocks();
     test_tail_and_capacity_guards();
     test_verify_rollback_and_swa_restore();
     test_eos_and_emit_cancellation_rollback();

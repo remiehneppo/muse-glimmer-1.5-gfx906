@@ -2,13 +2,12 @@
 
 import argparse
 import ctypes
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from .checkpoint import PIN, REVISION, Checkpoint
+from .checkpoint import REVISION, Checkpoint, trace_source
 from .decode import bf16_bits_to_fp32, decode_bf16, fp32_to_bf16_bits
 from .kv import dequantize, quantize
 from .quant import activation, group_sums, interleave, project
@@ -108,8 +107,19 @@ def projection(packed, scale, offset, x, mode="grouped", kernel=None):
     return out
 
 
+def cache_values(x, local, kv_mode):
+    if kv_mode not in ("meta", "fp16", "q4"):
+        raise ValueError("unknown KV mode")
+    if not local and kv_mode != "fp16":
+        return dequantize(*quantize(x))
+    if kv_mode == "meta":
+        return bf16(x)
+    return x.astype("f2").astype("f4")
+
+
 class Graph:
-    def __init__(self, source, mode, kernel=None):
+    def __init__(self, source, mode, kernel=None, kv_mode="meta"):
+        self.kv_mode = kv_mode
         self.source = source
         self.mode = mode
         self.kernel = kernel
@@ -147,11 +157,9 @@ class Graph:
         gate = self.linear(att + "gate_proj", z)
         local = i % 4 != 3
         if local:
-            q, k = rope(q, 500000.0), bf16(rope(k, 500000.0))
-            v = bf16(v)
-        else:
-            k = dequantize(*quantize(k))
-            v = dequantize(*quantize(v))
+            q, k = rope(q, 500000.0), rope(k, 500000.0)
+        k = cache_values(k, local, self.kv_mode)
+        v = cache_values(v, local, self.kv_mode)
         gated = attention(q, k, v, 2048 if local else None) * sigmoid(gate)
         o = self.linear(att + "o_proj", gated)
         residual = x + self.norm(base + "post_attention_layernorm", o, 1e-8)
@@ -195,23 +203,16 @@ def sigmoid(x):
     return np.exp(-np.logaddexp(0, -x))
 
 
-def fixture(folder, ids, mode, trace, logits):
+def fixture(folder, ids, mode, trace, logits, kv_mode="meta"):
     if logits.shape != (len(ids), 202048) or not np.isfinite(logits).all():
         raise ValueError("invalid logits")
-    source = json.dumps(
-        {
-            "checkpoint": "meta-models/Muse-Glimmer-1.5-30B-INT4",
-            "revision": REVISION,
-            "sha256": {k: v["sha256"] for k, v in PIN["files"].items()},
-        },
-        sort_keys=True,
-    )
+    source = trace_source()
     np.savez(
         folder / "blocks.npz",
         ids=ids,
         source=source,
         revision=REVISION,
-        mode=mode + "-a8-swaBF16-globalQ4",
+        mode=mode + ("-a8-swaBF16-globalQ4" if kv_mode == "meta" else f"-kv-{kv_mode}"),
         **trace,
     )
     for start in range(0, len(ids), SHARD_ROWS):
@@ -227,6 +228,7 @@ def main():
     parser.add_argument("root", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--kernel", type=Path)
+    parser.add_argument("--kv-mode", choices=("meta", "q4", "fp16"), default="meta")
     parser.add_argument(
         "--modes", nargs="+", choices=tuple(KERNEL_MODES), default=MODES
     )
@@ -244,10 +246,10 @@ def main():
     with TemporaryDirectory(dir=args.output.parent) as tmp:
         folder = Path(tmp) / "fixtures"
         for mode in args.modes:
-            graph = Graph(source, mode, kernel)
+            graph = Graph(source, mode, kernel, args.kv_mode)
             logits = graph.forward(ids)
             (folder / mode).mkdir(parents=True)
-            fixture(folder / mode, ids, mode, graph.trace, logits)
+            fixture(folder / mode, ids, mode, graph.trace, logits, args.kv_mode)
         folder.rename(args.output)
 
 

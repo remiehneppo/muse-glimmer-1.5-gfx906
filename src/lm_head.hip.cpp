@@ -15,6 +15,26 @@
 namespace {
 using namespace muse;
 
+// Benchmark only. No change to the runtime projection schedule.
+struct SamplingStore {
+    template <unsigned, unsigned, unsigned RegM, unsigned RegN>
+    __device__ __forceinline__ void operator()(uint32_t *, const float (&acc)[RegM][RegN],
+                                               const float *sx, unsigned m, unsigned n,
+                                               unsigned base, unsigned tm, unsigned tn,
+                                               unsigned, unsigned stride, float *out) const {
+#pragma unroll
+        for (unsigned i = 0; i < RegM; ++i) {
+            unsigned row = tm * RegM + i;
+#pragma unroll
+            for (unsigned j = 0; j < RegN; ++j) {
+                unsigned col = base + tn * RegN + j;
+                if (row < m && col < n)
+                    out[size_t(row) * stride + col] = softcap_logit(acc[i][j] * sx[row]);
+            }
+        }
+    }
+};
+
 constexpr unsigned kWarmup = 6;
 constexpr unsigned kRepeats = 40;
 
@@ -219,6 +239,57 @@ int main() {
 
         double tiled_p95 = 0;
         double tiled_p50 = measure_us(run_tiled, stream.handle, tiled_p95);
+        // P20: compare sampled verify (16 rows), preserving every logit for Top-K.
+        constexpr unsigned rows = 16;
+        Buffer batched_a, batched_sums, scales, output;
+        std::vector<int8_t> inputs(rows * k);
+        std::vector<int32_t> sums16(rows * groups);
+        for (unsigned i = 0; i < inputs.size(); ++i) {
+            inputs[i] = int8_t(int(next_u32(rng) % 255u) - 127);
+            sums16[i / 256] += inputs[i];
+        }
+        std::vector<float> scales16(rows, sx);
+        upload(batched_a, inputs, stream.handle);
+        upload(batched_sums, sums16, stream.handle);
+        upload(scales, scales16, stream.handle);
+        size_t count = size_t(rows) * n;
+        output.allocate(count * sizeof(float));
+        auto baseline = [&] {
+            launch_projection<kProjectionRows>(
+                stream.handle, d_codes.as<uint32_t>(), d_params.as<Params>(),
+                batched_a.as<uint32_t>(), k / 4, batched_sums.as<int32_t>(), groups,
+                scales.as<float>(), rows, n, k, output.as<float>(), n);
+            hipLaunchKernelGGL(apply_softcap, dim3((count + 255) / 256), dim3(256), 0,
+                               stream.handle, output.as<float>(), count);
+        };
+        auto candidate = gemm_splitg_smallm<16, 32, 2, 4, 2, 3, 2, true, SamplingStore>;
+        auto fused_sampling = [&] {
+            hipLaunchKernelGGL(candidate, dim3(n / 32), dim3(128), 0, stream.handle,
+                               d_codes.as<uint32_t>(), d_params.as<Params>(), batched_a.as<uint32_t>(),
+                               k / 4, batched_sums.as<int32_t>(), groups, scales.as<float>(), rows,
+                               n, groups, output.as<float>(), n, SamplingStore{});
+        };
+        auto read_logits = [&] {
+            std::vector<float> result(count);
+            HIP(hipMemcpyAsync(result.data(), output.ptr, count * sizeof(float),
+                               hipMemcpyDeviceToHost, stream.handle));
+            HIP(hipStreamSynchronize(stream.handle));
+            return result;
+        };
+        baseline();
+        auto expected = read_logits();
+        HIP(hipMemsetAsync(output.ptr, 0xff, count * sizeof(float), stream.handle));
+        fused_sampling();
+        auto got = read_logits();
+        if (std::memcmp(expected.data(), got.data(), count * sizeof(float)))
+            throw std::runtime_error("sampled verify softcap mismatch");
+        int resident = 0, reference_resident = 0;
+        HIP(hipOccupancyMaxActiveBlocksPerMultiprocessor(&resident, candidate, 128, 0));
+        auto linear = gemm_splitg_smallm<16, 32, 2, 4, 2, 3, 2, true>;
+        HIP(hipOccupancyMaxActiveBlocksPerMultiprocessor(&reference_resident, linear, 128, 0));
+        double base95, candidate95;
+        double base50 = measure_us(baseline, stream.handle, base95);
+        double candidate50 = measure_us(fused_sampling, stream.handle, candidate95);
         std::cout << std::fixed << std::setprecision(3)
                   << "{\"op\":\"lm_head_greedy\",\"mode\":\"grouped\",\"vocab\":" << n
                   << ",\"k\":" << k << ",\"ref_id\":" << ref_id << ",\"fused_id\":" << fused_id
@@ -229,6 +300,11 @@ int main() {
                   << ",\"packed_stage1_p50_us\":" << tiled_p50
                   << ",\"packed_stage1_p95_us\":" << tiled_p95
                   << ",\"packed_logits_exact\":true"
+                  << ",\"sampling_rows\":" << rows << ",\"sampling_exact\":true"
+                  << ",\"baseline_p50_us\":" << base50 << ",\"baseline_p95_us\":" << base95
+                  << ",\"candidate_p50_us\":" << candidate50 << ",\"candidate_p95_us\":" << candidate95
+                  << ",\"baseline_max_blocks_per_cu\":" << reference_resident
+                  << ",\"candidate_max_blocks_per_cu\":" << resident
                   << ",\"edge_cases\":\"PASS\"}\n";
         return 0;
     } catch (const std::exception &e) {

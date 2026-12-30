@@ -8,7 +8,7 @@ Repository instructions for `muse-glimmer-1.5-gfx906`: native C++20/HIP (`gfx906
    - Preserve pinned Meta `fractional_q4` codes, FP16 scale/offset, and SHA-256 digests (`tools/target.json`, `tools/assistant.json`, `docs/results/p7-adapters.json`). Never re-quantize base weights.
    - Target runs `grouped` W4A8 (`v_dot4_i32_i8`) with default `GlobalQ4` KV (`--kv-mode q4`).
    - DFlash-2 assistant runs W4A16/BF16 only (`--assistant`). Never apply target A8 quantization to assistant activations or KV.
-   - GPU LoRA (`--adapter`) stays opt-in (`off` by default) and isolated from `PrefixKey`, `DecodeGraphKey`, and DFlash-2.
+   - GPU LoRA (`--adapter`) stays opt-in for the direct CLI and gateway. The 256K launcher selects `mrfakename` at 0.75 by default (`--no-lora` disables it). Include adapter identity in `PrefixKey` and `DecodeGraphKey` and keep DFlash-2 assistant weights unchanged.
 2. **Numerical Determinism**:
    - Keep FP32 summation order exact on the default fixed schedule so `tools/verify_gpu_trace.py` matches the 52-layer CPU reference.
    - Any optimization that changes FP32 reduction order (`v_dot2_f32_f16` attention, cross-group wave sums, warp-tree norms) must remain gated behind `--adaptive-split-k` until KL, PPL, top-1, and needle-recall audits pass on holdout suites.
@@ -22,12 +22,10 @@ Repository instructions for `muse-glimmer-1.5-gfx906`: native C++20/HIP (`gfx906
 
 ## Context Pointers
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Tensor shapes, W4A8/W4A16 math contracts, KV ring, LoRA, DFlash-2.
-- [docs/MI50_OPTIMIZATION_ROADMAP.md](docs/MI50_OPTIMIZATION_ROADMAP.md): MI50 Roofline ceilings, `rocprofv3` breakdowns, and kernel specs for pillars `P8`–`P13`.
-- [docs/MI50_DECODE_PLAN.md](docs/MI50_DECODE_PLAN.md): Interleaved A/B benchmarks and profiling logs from Rounds 1–7.
-- [docs/SESSION_CACHE.md](docs/SESSION_CACHE.md): Multi-session Radix KV cache, JSONL protocol, and `tools/server.py` HTTP gateway.
-- [docs/BUILD.md](docs/BUILD.md): Host/HIP build, ISA checks, trace parity, and benchmark commands.
-- [docs/tickets/README.md](docs/tickets/README.md) & [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md): Phase roadmap (`P0`–`P13`) and progress CLI.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Current system design, module map, technical decisions, W4A8/W4A16/Q4-KV math, tiered KV cache, HTTP gateway, optimization parameters, and compute/audit tools.
+- [docs/BUILD.md](docs/BUILD.md): Host/HIP build, `.mi50` artifact preparation, CLI/chat/gateway launch presets, JSONL protocol, verification gates, and troubleshooting.
+- [GLOSSARY.md](GLOSSARY.md): Domain vocabulary and deepened module seams (`W4Layout`, `ProjectionPlan`, `AttentionPlan`, `SessionCoordinator`, `KvTierPort`, `SpeculativeScheduler`, `GenerationBackend`).
+- [docs/tickets/README.md](docs/tickets/README.md) & [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md): Phase checklists and `tools.progress` dashboard.
 - [docs/adr/README.md](docs/adr/README.md): Architectural decision index (`ADR-0001`..`ADR-0003`).
 
 ## Verification Gates
@@ -35,7 +33,7 @@ Repository instructions for `muse-glimmer-1.5-gfx906`: native C++20/HIP (`gfx906
 Run from the repository root (`unset HSA_OVERRIDE_GFX_VERSION` before MI50 GPU runs):
 
 ```sh
-# 1. Host + HIP CTest suite (16 suites)
+# 1. Host + HIP CTest suite (19 suites: 18 C++ host + Python unittest)
 cmake --build build-native-hip -j
 ctest --test-dir build-native-hip --output-on-failure
 

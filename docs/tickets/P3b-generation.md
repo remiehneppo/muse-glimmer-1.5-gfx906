@@ -35,11 +35,12 @@ Bằng chứng: 26/12/2026 · MI50 32 GiB · [muse-lm-head](../results/p3b-lm-he
 Phụ thuộc: P3b-01
 
 - [x] Đồng bộ mặc định sampling của CLI và gateway với `generation_config.json` của Meta (temperature 1.0, top-k 64, top-p 0.95). Kiểm tra ghi đè greedy ở cả hai API trong `test_meta_sampling_defaults_and_greedy_override`.
+- [x] Với `top_k=0`, xác định chính xác ngưỡng Top-P theo logit và ID, kiểm tra hai logit cùng bin cũ và đồng điểm bằng [test HIP](../../tests/spec_sampling.hip.cpp).
 - [x] Giữ RNG trên GPU. Áp temperature, top-k và top-p theo cấu hình hỗ trợ. Dùng đủ logits khi cần.
 - [x] So tập ứng viên, xác suất chuẩn hóa và lựa chọn với cùng số ngẫu nhiên. Kiểm k=1, cấu hình sai và reset seed.
 - [x] Kiểm tái lập cùng seed, so phân phối trên nhiều mẫu với ngưỡng thống kê định trước và báo rõ mode chưa hỗ trợ.
 
-Bằng chứng: 26/12/2026 · MI50 32 GiB · `topk_stage1` + `topk_topp_sample_stage2` ([engine_kernels.hpp](../../src/engine_kernels.hpp)) giữ trạng thái xorshift64* trên GPU (4 B D2H cho `k <= 64`, fallback đầy đủ cho `k > 64`). `muse-run --verify-chunking` kiểm `top_k=1` khớp greedy, cấu hình âm bị từ chối và lặp lại cùng seed 906 cho chuỗi ID giống hệt nhau.
+Bằng chứng: 26/12/2026 · MI50 32 GiB · `topk_stage1` + `topk_topp_sample_stage2` ([sampling_kernels.hpp](../../src/sampling_kernels.hpp)) giữ trạng thái xorshift64* trên GPU (4 B D2H cho `k <= 64`, fallback đầy đủ cho `k > 64`). `muse-run --verify-chunking` kiểm `top_k=1` khớp greedy, cấu hình âm bị từ chối và lặp lại cùng seed 906 cho chuỗi ID giống hệt nhau.
 
 ## P3b-04
 

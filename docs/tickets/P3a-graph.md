@@ -38,7 +38,7 @@ Phụ thuộc: P3a-02, P2a-04
 - [x] Kiểm ID đầu/cuối, ID sai, vector zero và epsilon thường/post-norm.
 - [x] Đối chiếu embedding, norm và đầu vào A8 của block 0 với fixture.
 
-Bằng chứng: 26/12/2026 · MI50 32 GiB · `embed_lookup_norm` ([lm_head_kernels.hpp](../../src/lm_head_kernels.hpp)) và `batched_rmsnorm_a8` ([engine_kernels.hpp](../../src/engine_kernels.hpp)) đối chiếu đầu ra block 0 `q` trên MI50 đạt `rel_l2` 9,08e-8 (`vi`), 9,59e-8 (`code`, `tool`) so với fixture Meta ([p3a-trace-mi50-bf16lut.json](../results/p3a-trace-mi50-bf16lut.json)).
+Bằng chứng: 26/12/2026 · MI50 32 GiB · `embed_lookup_norm` ([lm_head_kernels.hpp](../../src/lm_head_kernels.hpp)) và `batched_rmsnorm_a8` ([engine.hpp](../../src/engine.hpp)) đối chiếu đầu ra block 0 `q` trên MI50 đạt `rel_l2` 9,08e-8 (`vi`), 9,59e-8 (`code`, `tool`) so với fixture Meta ([p3a-trace-mi50-bf16lut.json](../results/p3a-trace-mi50-bf16lut.json)).
 
 ## P3a-04
 

@@ -1,5 +1,6 @@
 #pragma once
 #include "plan.hpp"
+#include "spec_sampling.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -152,7 +153,7 @@ class PromptLookup {
     }
 };
 
-enum class DraftSource { Target, Lookup, Assistant };
+enum class DraftSource { Target, Lookup, Assistant, Probabilistic };
 struct DraftChoice {
     DraftSource source = DraftSource::Target;
     int block = 1;
@@ -161,9 +162,9 @@ struct DraftChoice {
 
 class DraftCosts {
     struct Bucket {
-        double ema[3][5]{};
+        double ema[4][5]{};
         DraftChoice active{};
-        int slow = 0, bypass = 0;
+        int slow = 0, bypass = 0, probe_start = 0;
         double &cost(DraftChoice c) { return ema[int(c.source)][std::countr_zero(unsigned(c.block))]; }
     };
     // Attention cost changes at each long-context segment boundary. Do
@@ -177,21 +178,29 @@ class DraftCosts {
   public:
     bool bypassing(int pos) { return bin(pos).bypass > 0; }
 
-    DraftChoice choose(int pos, int available, bool assistant, int max_block) {
+    DraftChoice choose(int pos, int available, bool assistant, int max_block,
+                       DraftSampling mode = DraftSampling::Off) {
         auto &b = bin(pos);
         if (!b.cost({}) || b.bypass)
             return {};
         DraftChoice best{};
-        for (auto source : {DraftSource::Lookup, DraftSource::Assistant}) {
-            for (int block : {16, 8, 4}) {
-                if (block > max_block || (source == DraftSource::Lookup ? available < block - 1 : !assistant))
-                    continue;
-                DraftChoice c{source, block};
-                if (!b.cost(c))
-                    return c; // One calibration sample per viable arm.
-                if (b.cost(c) < b.cost(best))
-                    best = c;
-            }
+        // Auto pairs both selectors at each size, starting with the least
+        // expensive probe. Keep the greedy lookup-first order unchanged.
+        const bool automatic = mode == DraftSampling::Auto;
+        for (int index = 0; index < 6; ++index) {
+            int arm = automatic ? (index + b.probe_start) % 6 : index;
+            int block = automatic ? 4 << (arm / 2) : 16 >> (arm % 3);
+            auto source = automatic ? (arm % 2 ? DraftSource::Probabilistic : DraftSource::Assistant)
+                          : arm < 3 ? DraftSource::Lookup
+                          : mode == DraftSampling::Probabilistic ? DraftSource::Probabilistic
+                                                                 : DraftSource::Assistant;
+            if (block > max_block || (source == DraftSource::Lookup ? available < block - 1 : !assistant))
+                continue;
+            DraftChoice c{source, block};
+            if (!b.cost(c))
+                return c;
+            if (b.cost(c) < b.cost(best))
+                best = c;
         }
         auto current = b.active;
         if (current.block > max_block || (current.source == DraftSource::Assistant && !assistant) ||
@@ -211,7 +220,10 @@ class DraftCosts {
             b.slow = 0;
             if (b.bypass && --b.bypass == 0) {
                 double target = cost;
+                // Retry a different block size after two slow probes.
+                int next_probe = (b.probe_start + 2) % 6;
                 b = {};
+                b.probe_start = next_probe;
                 b.cost({}) = target;
             }
         } else if (ms > b.cost({})) {
@@ -224,6 +236,24 @@ class DraftCosts {
     }
 };
 
+class AutoCalibration {
+    SamplerConfig sampler_{};
+    DraftCosts costs_;
+
+  public:
+    // Traced and profiled requests use scheduler-local costs and leave the cache untouched.
+    DraftCosts *for_request(const SamplerConfig &sampler, bool tracing, bool profiling) {
+        if (tracing || profiling)
+            return nullptr;
+        if (sampler.top_k != sampler_.top_k || sampler.top_p != sampler_.top_p ||
+            sampler.temperature != sampler_.temperature) {
+            costs_ = {};
+            sampler_ = sampler;
+        }
+        return &costs_;
+    }
+};
+
 struct SpeculativeSchedulerConfig {
     int draft_block = 16;
     int chunk_size = 128;
@@ -232,6 +262,8 @@ struct SpeculativeSchedulerConfig {
     bool adaptive_block = false;
     bool lookup = false;
     bool cost_policy = false;
+    DraftSampling sampling = DraftSampling::Off;
+    DraftCosts *calibration = nullptr;
 };
 
 enum class SpeculativeStepKind { Standalone, Verify };
@@ -253,7 +285,8 @@ class SpeculativeScheduler {
 
     SpeculativeSchedulerConfig cfg_;
     AdaptiveDraftPolicy policy_;
-    DraftCosts costs_;
+    DraftCosts local_costs_;
+    DraftCosts &costs_;
     std::optional<PromptLookup> index_;
     size_t indexed_ = 0;
     int calibration_cycles_ = 0;
@@ -273,7 +306,11 @@ class SpeculativeScheduler {
 
   public:
     explicit SpeculativeScheduler(const SpeculativeSchedulerConfig &cfg)
-        : cfg_(cfg), policy_(cfg.draft_block) {}
+        : cfg_(cfg), policy_(cfg.draft_block),
+          costs_(cfg.calibration ? *cfg.calibration : local_costs_) {}
+
+    SpeculativeScheduler(const SpeculativeScheduler &) = delete;
+    SpeculativeScheduler &operator=(const SpeculativeScheduler &) = delete;
 
     SpeculativeStepPlan decide(int verify_pos, int rem_out, bool is_forced,
                                std::span<const int> prompt, int limit,
@@ -317,14 +354,15 @@ class SpeculativeScheduler {
         DraftChoice choice{};
         if (!bypass && (is_forced || rem_out > 2)) {
             if (cfg_.cost_policy)
-                choice = costs_.choose(verify_pos, int(copy.size()), cfg_.has_assistant, max_block);
+                choice = costs_.choose(verify_pos, int(copy.size()), cfg_.has_assistant, max_block, cfg_.sampling);
             else if (!copy.empty()) {
                 int block = max_block;
                 while (block > int(copy.size()) + 1)
                     block /= 2;
                 choice = {DraftSource::Lookup, block};
             } else if (cfg_.has_assistant) {
-                choice = {DraftSource::Assistant, max_block};
+                choice = {cfg_.sampling == DraftSampling::Probabilistic
+                              ? DraftSource::Probabilistic : DraftSource::Assistant, max_block};
             }
         }
 
@@ -384,6 +422,11 @@ class SpeculativeScheduler {
     double lookup_ms() const { return lookup_ms_; }
 };
 
+struct VerifyResult {
+    bool swa_backup;
+    int matches = -1; // A negative count requests host comparison (greedy/lookup).
+};
+
 template <typename D>
 concept SpeculativeDriverPort = requires(
     D &d, int pos, int tok, int idx, int count, int block, bool b, bool &bref,
@@ -394,7 +437,7 @@ concept SpeculativeDriverPort = requires(
     { d.flush_deferred_events() } -> std::same_as<void>;
     { d.step_standalone(pos, tok, idx, bref) } -> std::same_as<int>;
     { d.finish_standalone_batch(count, b) } -> std::same_as<void>;
-    { d.verify_block(pos, tok, plan, drafts, vids, preds) } -> std::same_as<bool>;
+    { d.verify_block(pos, tok, plan, drafts, vids, preds) } -> std::same_as<VerifyResult>;
     { d.rollback_and_commit(pos, count, block, b, b) } -> std::same_as<void>;
 };
 
@@ -402,6 +445,7 @@ struct SpeculativeLoopSummary {
     int cycles = 0;
     int total_proposed = 0;
     int total_accepted = 0;
+    int matched_emitted = 0, rejected = 0, verified_emitted = 0, probabilistic_cycles = 0;
     std::vector<double> cycle_times_ms;
     std::vector<double> step_times_ms;
 };
@@ -464,11 +508,11 @@ SpeculativeLoopSummary run_speculative_loop(
 
         verify_ids.resize(size_t(cur_block));
         preds.resize(size_t(cur_block));
-        const bool need_swa_backup =
+        const auto verification =
             driver.verify_block(verify_pos, anchor, step, drafts, verify_ids, preds);
 
-        int n_match = 0;
-        while (n_match < cur_block - 1 &&
+        int n_match = std::max(0, verification.matches);
+        while (verification.matches < 0 && n_match < cur_block - 1 &&
                preds[size_t(n_match)] == verify_ids[size_t(n_match + 1)]) {
             ++n_match;
         }
@@ -494,8 +538,12 @@ SpeculativeLoopSummary run_speculative_loop(
         const int accepted = std::max(0, kv_commit - 1);
         summary.total_proposed += (cur_block - 1);
         summary.total_accepted += accepted;
+        summary.matched_emitted += std::min(n_match, emitted);
+        summary.verified_emitted += emitted;
+        summary.rejected += n_match < cur_block - 1 && emitted > n_match;
+        summary.probabilistic_cycles += step.choice.source == DraftSource::Probabilistic;
 
-        driver.rollback_and_commit(verify_pos, kv_commit, cur_block, need_swa_backup,
+        driver.rollback_and_commit(verify_pos, kv_commit, cur_block, verification.swa_backup,
                                    scheduler.cost_policy());
         const double cycle_ms = elapsed_ms(c0);
         scheduler.observe_verify(verify_pos, step, n_match, emitted, cycle_ms);

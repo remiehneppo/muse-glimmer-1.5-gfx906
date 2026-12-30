@@ -14,7 +14,7 @@ Phụ thuộc: P0-04
 - [x] Xuất JSON gồm revision, thiết bị, flags, seed, shape, layout, số lần, p50/p95 và tài nguyên kernel.
 - [x] Dùng log giả lập kiểm sai kết quả, thiếu mốc, mốc khác stack và hồi quy vượt ngưỡng. Không xếp hạng kernel sai.
 
-Bằng chứng: 26/12/2026 · MI50 32 GiB, ROCm `7.14.60850-1b2a555677` · [base](../results/p2a-gemv-mi50-base.jsonl) và [cand](../results/p2a-gemv-mi50-cand.jsonl) chạy `muse-bench .local/gemv-v1/*.bin` (6 warm-up, 60 repeats xen kẽ, 15 tổ hợp). `tools.bench_compare` trả `ok: true` với cùng stack/revision/seed. [bench_stats](../../tests/bench_stats.cpp) và [test_bench_compare](../../tests/test_bench_compare.py) pass CTest.
+Bằng chứng: 26/12/2026 · MI50 32 GiB, ROCm `7.14.60850-1b2a555677` · [base](../results/p2a-gemv-mi50-base.jsonl) và [cand](../results/p2a-gemv-mi50-cand.jsonl) chạy `muse-bench .local/gemv-v1/*.bin` (6 warm-up, 60 repeats xen kẽ, 15 tổ hợp). `tools.bench_compare` trả `ok: true` với cùng stack/revision/seed. [bench_stats](../../tests/bench_stats.cpp) và [test_bench_compare](https://github.com/remiehneppo/muse-glimmer-1.5-gfx906/blob/4c130509bffd46514f35d716aceb2a7eff9221cf/tests/test_bench_compare.py) pass CTest.
 
 ## P2a-02
 
