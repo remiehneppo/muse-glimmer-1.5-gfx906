@@ -2,9 +2,11 @@
 
 import argparse
 import json
+import math
 import mmap
 import os
 import struct
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -64,7 +66,11 @@ class AssistantSafetensors:
         self._mm: mmap.mmap | None = None
         try:
             self._mm = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
+            if len(self._mm) < 8:
+                raise ValueError("file too short for header length")
             hdr_len = struct.unpack_from("<Q", self._mm, 0)[0]
+            if not 0 < hdr_len <= (1 << 20) or 8 + hdr_len > len(self._mm):
+                raise ValueError(f"invalid header length: {hdr_len}")
             self.data_start = 8 + hdr_len
             raw = json.loads(bytes(self._mm[8 : 8 + hdr_len]).decode("utf-8"))
             self.entries = {k: v for k, v in raw.items() if k != "__metadata__"}
@@ -95,8 +101,12 @@ class AssistantSafetensors:
         meta = self.entries[name]
         _, dt = SAFETENSORS_DTYPES[meta["dtype"]]
         off0, off1 = meta["data_offsets"]
+        shape = tuple(meta["shape"])
+        hdr_len = struct.unpack_from("<Q", self._mm, 0)[0]
+        if off0 > off1 or 8 + hdr_len + off1 > len(self._mm) or (off1 - off0) != math.prod(shape) * dt.itemsize:
+            raise ValueError(f"invalid data_offsets for {name}: {(off0, off1)}")
         arr = np.frombuffer(self._mm, dtype=dt, count=(off1 - off0) // dt.itemsize, offset=self.data_start + off0)
-        return arr.reshape(tuple(meta["shape"]))
+        return arr.reshape(shape)
 
     def rows(self, name: str, first: int, count: int) -> np.ndarray:
         arr = self.array(name)
@@ -209,15 +219,11 @@ def main():
             if args.output.exists():
                 raise FileExistsError(f"output already exists: {args.output}")
             args.output.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = args.output.with_name(f".{args.output.name}.tmp.{os.getpid()}")
-            try:
-                write(tmp_path, specs, lambda s: chunks(st, s, sources[s]), revision=REVISION)
-                checked = verify_container_bytes(st, tmp_path, specs, sources)
-                os.replace(tmp_path, args.output)
-            except BaseException:
-                if tmp_path.exists():
-                    tmp_path.unlink(missing_ok=True)
-                raise
+            with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
+                candidate = Path(tmp) / args.output.name
+                write(candidate, specs, lambda s: chunks(st, s, sources[s]), revision=REVISION)
+                checked = verify_container_bytes(st, candidate, specs, sources)
+                args.output.hardlink_to(candidate)
         else:
             checked = verify_container_bytes(st, args.output, specs, sources)
     print(f"verified {args.output} ({checked} sections, revision={REVISION}, 36 W4 + 45 BF16 exact)")

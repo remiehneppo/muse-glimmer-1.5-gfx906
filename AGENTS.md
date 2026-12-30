@@ -26,7 +26,7 @@ Repository instructions for `muse-glimmer-1.5-gfx906`: native C++20/HIP (`gfx906
 - [docs/BUILD.md](docs/BUILD.md): Host/HIP build, `.mi50` artifact preparation, CLI/chat/gateway launch presets, JSONL protocol, verification gates, and troubleshooting.
 - [GLOSSARY.md](GLOSSARY.md): Domain vocabulary and deepened module seams (`W4Layout`, `ProjectionPlan`, `AttentionPlan`, `SessionCoordinator`, `KvTierPort`, `SpeculativeScheduler`, `GenerationBackend`).
 - [docs/tickets/README.md](docs/tickets/README.md) & [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md): Phase checklists and `tools.progress` dashboard.
-- [docs/adr/README.md](docs/adr/README.md): Architectural decision index (`ADR-0001`..`ADR-0003`).
+- [docs/adr/README.md](docs/adr/README.md): Architectural decision index (`ADR-0001`..`ADR-0004`, including `docs/adr/ADR-0004-dflash-sampling.md`).
 
 ## Verification Gates
 

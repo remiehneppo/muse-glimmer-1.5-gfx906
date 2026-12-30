@@ -2,28 +2,33 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 R="${ROCM_PATH:-/opt/rocm}"
-out="${1:-build-hip/isa}"
+out="${1:-build-native-hip/isa}"
+if [[ -z "$out" || "$out" == "/" || "$out" == "." || "$out" == ".." || "$out" != */isa && "$out" != "isa" ]]; then
+    echo "error: unsafe output directory: '$out' (must end with /isa)" >&2
+    exit 2
+fi
 rm -rf "$out"
 mkdir -p "$out"
 revision=$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("tools/target.json").read_text())["revision"])')
 
-for unit in probe unpack norm swiglu gemm w4a16 lm_head attention kv_q4 muse_run spec_sampling bench_dflash_context; do
+for unit in probe unpack norm swiglu gemm w4a16 lm_head attention kv_q4 muse_run spec_sampling bench_dflash_context bench_vision; do
     source_file="src/$unit.hip.cpp"
     if [[ $unit == spec_sampling ]]; then source_file="tests/spec_sampling.hip.cpp"; fi
     if [[ $unit == bench_dflash_context ]]; then source_file="tools/bench_dflash_context.hip.cpp"; fi
+    if [[ $unit == bench_vision ]]; then source_file="tools/bench_vision.hip.cpp"; fi
     stem="$out/$unit"
     flags=()
     if [[ $unit != probe && $unit != unpack ]]; then
-        flags=(-ffp-contract=off)
+        flags+=(-ffp-contract=off)
     fi
-    if [[ $unit == gemm || $unit == w4a16 || $unit == lm_head || $unit == muse_run || $unit == bench_dflash_context ]]; then
-        flags=(-ffp-contract=off "-DMUSE_REVISION=\"$revision\"")
+    if [[ $unit == gemm || $unit == w4a16 || $unit == lm_head || $unit == muse_run || $unit == bench_dflash_context || $unit == bench_vision ]]; then
+        flags+=(-ffp-contract=off "-DMUSE_REVISION=\"$revision\"")
     fi
     "$R/lib/llvm/bin/clang++" --rocm-path="$R" --offload-arch=gfx906 -O3 -std=gnu++20 \
         "${flags[@]}" -Isrc -x hip --offload-device-only --no-gpu-bundle-output "$source_file" -o "$stem.hsaco"
     "$R/lib/llvm/bin/llvm-readelf" -hn "$stem.hsaco" > "$stem.metadata"
     "$R/lib/llvm/bin/llvm-objdump" -d "$stem.hsaco" > "$stem.isa"
-    grep -q 'gfx906' "$stem.metadata"
+    grep -Eq 'Flags:.*gfx906' "$stem.metadata"
     awk '/\.name:/ {kernel = $2}
          /\.wavefront_size:/ {if ($2 != 64) exit 1; ++waves}
          /\.private_segment_fixed_size:/ {
@@ -31,13 +36,27 @@ for unit in probe unpack norm swiglu gemm w4a16 lm_head attention kv_q4 muse_run
              if ($2 != 0) {print FILENAME, kernel, "private segment bytes:", $2; exit 1}
          }
          /\.uses_dynamic_stack:/ {
+             ++dyn_stacks
              if ($2 != "false") {print FILENAME, kernel, "uses_dynamic_stack:", $2; exit 1}
          }
          /\.vgpr_spill_count:/ {
+             ++vgpr_spills
              if ($2 != 0) {print FILENAME, kernel, "vgpr_spill_count:", $2; exit 1}
          }
-         END {if (!waves || sizes != waves) exit 1;
+         /\.sgpr_spill_count:/ {
+             ++sgpr_spills
+             if ($2 != 0) {
+                 allowed = 0
+                 if (index(kernel, "attention_splitk_reduce_long") && $2 <= 4) allowed = 1
+                 if (index(kernel, "small_m_gemmILj16E") && $2 <= 65) allowed = 1
+                 if (!allowed) {print FILENAME, kernel, "sgpr_spill_count:", $2; exit 1}
+             }
+         }
+         END {if (!waves || sizes != waves || dyn_stacks != waves || vgpr_spills != waves || sgpr_spills != waves) exit 1;
               print FILENAME, waves, "Wave64 kernels, zero spill"}' "$stem.metadata"
+done
+for pat in 'gemm_prefill' 'w4a16_splitg_fdot2' 'topk_stage1' '6vision7gemm_a8' '6vision5flash'; do
+    grep -q "$pat" "$out/muse_run.metadata"
 done
 
 grep -q 'v_dot2_f32_f16' "$out/probe.isa"

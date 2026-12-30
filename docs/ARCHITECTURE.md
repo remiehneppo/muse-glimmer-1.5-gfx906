@@ -84,7 +84,7 @@ Sau đợt tái cấu trúc làm sâu module (deep modules), toàn bộ logic l�
 ## 3. Các quyết định kỹ thuật cốt lõi
 
 ### 3.1. Chốt nhánh `grouped` W4A8 và Global Q4 KV mặc định (`ADR-0001`)
-- **Bảo toàn trọng số Meta QAT:** Trọng số nền lấy từ `meta-models/Muse-Glimmer-1.5-30B-INT4` tại revision `a40eef960bfbb0afd41ced4ba1fc168f46d968bf` (chỉ 3 shard text, bỏ shard 4 vision; payload gốc `14.364.686.336` byte $\approx 13,38$ GiB). Converter chỉ đổi thứ tự nibble/hàng cho Wave64, tuyệt đối không tìm lại scale/offset hay re-quantize.
+- **Bảo toàn trọng số Meta QAT:** Trọng số nền lấy từ `meta-models/Muse-Glimmer-1.5-30B-INT4` tại revision `a40eef960bfbb0afd41ced4ba1fc168f46d968bf` (3 shard text `14.364.686.336` byte $\approx 13,38$ GiB; shard 4 vision tùy chọn qua `tools/convert_vision.py` → `glimmer-vision.mi50`, `src/vision*.hpp`, `tools/vision.py`, `tools/bench_vision.py`, `--vision*`). Converter chỉ đổi thứ tự nibble/hàng cho Wave64, tuyệt đối không tìm lại scale/offset hay re-quantize.
 - **Một đường thực thi duy nhất:** `muse-run` chỉ chấp nhận `--mode grouped` (sử dụng `v_dot4_i32_i8`). Toàn bộ nhánh thử nghiệm cũ (`meta`, `bf16_lut`, `grouped_row`, `row_split_meta`) đã bị loại bỏ.
 - **Global Q4 KV mặc định (`--kv-mode q4`):** Khớp đúng recipe QAT của Meta: 39 lớp local SWA giữ FP16 (`512 B/tok` mỗi lớp cho K+V), 13 lớp global (`i % 4 == 3`) dùng Q4 nhóm 32 (`160 B/tok` mỗi lớp cho K+V). Giảm dung lượng VRAM tại 1M token từ `27.806 MiB` (FP16) xuống `18.654 MiB` (tiết kiệm `9.152 MiB`), giữ nguyên tùy chọn `--kv-mode fp16` để đối chứng.
 
@@ -95,7 +95,7 @@ Sau đợt tái cấu trúc làm sâu module (deep modules), toàn bộ logic l�
 - **Bất biến xác minh (Verify Invariance):** Khi xác minh block suy đoán (DFlash-2 hoặc Prompt Lookup), target **không dùng FA2 prefill** (vốn từng gây lệch token greedy thứ 3 tại 256K) mà chạy đúng lịch attention của decode M=1 (`wave_attention_verify` hoặc `Fa2Inv` theo đoạn cố định lũy thừa 2), đảm bảo `greedy_exact_match` với target chạy đơn.
 
 ### 3.3. Kỷ luật kernel `gfx906` trên ROCm 7.14
-- Mọi kernel trong cả 10 đơn vị HIP (`probe`, `unpack`, `norm`, `swiglu`, `gemm`, `w4a16`, `lm_head`, `attention`, `kv_q4`, `muse_run`) phải vượt qua `./tools/check-isa.sh`:
+- Mọi kernel trong tất cả 13 đơn vị HIP đã được kiểm toán ISA (10 binary HIP chính + `spec-sampling-test`, `bench-dflash-context`, `bench-vision`) phải vượt qua `./tools/check-isa.sh`:
   - Kiến trúc `gfx906`, `wavefront_size == 64`.
   - `private_segment_fixed_size == 0`, `uses_dynamic_stack == false`, `vgpr_spill_count == 0`.
   - Kiểm tra chặt chẽ các kernel thực tế được triển khai có mặt trong `muse_run.metadata`, đồng thời **cấm rò rỉ** các kernel chỉ dùng benchmark (`wave_attention<__half, 2|4, true>`, `prefill_attention<..., true>`, `gqa_tile_attention_q4`) vào binary `muse_run`.

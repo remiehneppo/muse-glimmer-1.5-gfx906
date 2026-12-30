@@ -23,6 +23,7 @@ class VerifyOptimizationGatesTests(unittest.TestCase):
     .name: kernel_a
     .private_segment_fixed_size: 0
     .sgpr_count: 24
+    .sgpr_spill_count: 0
     .uses_dynamic_stack: false
     .vgpr_count: 64
     .vgpr_spill_count: 0
@@ -33,6 +34,7 @@ class VerifyOptimizationGatesTests(unittest.TestCase):
     .name: kernel_b
     .private_segment_fixed_size: 0
     .sgpr_count: 32
+    .sgpr_spill_count: 0
     .uses_dynamic_stack: false
     .vgpr_count: 84
     .vgpr_spill_count: 0
@@ -44,6 +46,7 @@ class VerifyOptimizationGatesTests(unittest.TestCase):
     .group_segment_fixed_size: 0
     .name: kernel_spill
     .private_segment_fixed_size: 16
+    .sgpr_spill_count: 0
     .uses_dynamic_stack: true
     .vgpr_count: 130
     .vgpr_spill_count: 4
@@ -67,6 +70,34 @@ class VerifyOptimizationGatesTests(unittest.TestCase):
             bad_report = vog.audit_isa_dir(isa_dir)
             self.assertFalse(bad_report["ok"])
             self.assertEqual(len(bad_report["violations"]), 4)
+
+    def test_empty_metadata_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "empty.metadata").write_text("")
+            report = vog.audit_isa_dir(Path(tmp))
+            self.assertFalse(report["ok"])
+            self.assertTrue(report["violations"])
+
+    def test_missing_required_unit_fails_closed(self):
+        good = "amdhsa.kernels:\n  - .name: k\n    .private_segment_fixed_size: 0\n    .sgpr_spill_count: 0\n    .vgpr_spill_count: 0\n    .uses_dynamic_stack: false\n    .wavefront_size: 64\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "gemm.metadata").write_text(good)
+            self.assertFalse(vog.audit_isa_dir(Path(tmp), required_units=("muse_run",))["ok"])
+            self.assertTrue(vog.audit_isa_dir(Path(tmp), required_units=("gemm",))["ok"])
+
+    def test_kernel_name_without_args_parses(self):
+        text = "amdhsa.kernels:\n  - .name: direct_kernel\n    .private_segment_fixed_size: 0\n    .sgpr_spill_count: 0\n    .vgpr_spill_count: 0\n    .uses_dynamic_stack: false\n    .wavefront_size: 64\n"
+        parsed = vog.parse_isa_metadata(text, unit="u")
+        self.assertEqual(parsed[0]["name"], "direct_kernel")
+
+    def test_sgpr_spill_allowlist(self):
+        def meta(name, spill):
+            return f"amdhsa.kernels:\n  - .name: {name}\n    .private_segment_fixed_size: 0\n    .sgpr_spill_count: {spill}\n    .vgpr_spill_count: 0\n    .uses_dynamic_stack: false\n    .wavefront_size: 64\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "a.metadata").write_text(meta("attention_splitk_reduce_long", 4))
+            self.assertTrue(vog.audit_isa_dir(Path(tmp))["ok"])
+            (Path(tmp) / "a.metadata").write_text(meta("other_kernel", 10))
+            self.assertFalse(vog.audit_isa_dir(Path(tmp))["ok"])
 
     def test_check_sdc_determinism(self):
         ok, hashes = vog.check_sdc_determinism(["1,2,3", "1,2,3", "1,2,3"])

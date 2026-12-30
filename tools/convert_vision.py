@@ -3,6 +3,8 @@
 import argparse
 import json
 import subprocess
+import tempfile
+from pathlib import Path
 
 import numpy as np
 
@@ -23,7 +25,7 @@ def pack(source):
     with source.open("rb") as f:
         size = int.from_bytes(f.read(8), "little")
         header = json.loads(f.read(size))
-    header.pop("__metadata__")
+    header.pop("__metadata__", None)
     arrays = {}
     mapped = np.memmap(source, mode="r", dtype="u1")
     for name, desc in header.items():
@@ -64,20 +66,26 @@ def convert(source, output):
         data = group[0] if len(group) == 1 else np.stack(group, axis=-1)
         yield memoryview(data).cast("B")
 
-    write(output, specs, chunks)
-    offsets = open_container(output, specs)
-    for name, group in parts.items():
-        data = np.memmap(
-            output,
-            mode="r",
-            dtype=group[0].dtype,
-            offset=offsets[name],
-            shape=(*group[0].shape, len(group)),
-        )
-        for i, original in enumerate(group):
-            if not np.array_equal(original, data[..., i]):
-                raise ValueError(f"round-trip failed: {name}")
-    print(f"Verified {len(parts)} sections, 1309 source tensors: {output}")
+    if output.exists():
+        raise FileExistsError(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        candidate = Path(tmp) / output.name
+        write(candidate, specs, chunks)
+        offsets = open_container(candidate, specs)
+        for name, group in parts.items():
+            data = np.memmap(
+                candidate,
+                mode="r",
+                dtype=group[0].dtype,
+                offset=offsets[name],
+                shape=(*group[0].shape, len(group)),
+            )
+            for i, original in enumerate(group):
+                if not np.array_equal(original, data[..., i]):
+                    raise ValueError(f"round-trip failed: {name}")
+        output.hardlink_to(candidate)
+    print(f"Verified {len(parts)} sections, {sum(map(len, parts.values()))} source tensors: {output}")
 
 
 if __name__ == "__main__":
@@ -89,6 +97,8 @@ if __name__ == "__main__":
     if args.fetch and not source.exists():
         source.parent.mkdir(parents=True, exist_ok=True)
         tmp = source.with_name(SHARD + ".part")
+        if tmp.exists() and tmp.stat().st_size > PIN["size"]:
+            tmp.unlink()
         if not tmp.exists() or tmp.stat().st_size < PIN["size"]:
             subprocess.run(
                 [
@@ -104,6 +114,10 @@ if __name__ == "__main__":
                 ],
                 check=True,
             )
-        verify_file(tmp, PIN)
+        try:
+            verify_file(tmp, PIN)
+        except ValueError:
+            tmp.unlink(missing_ok=True)
+            raise
         tmp.rename(source)
     convert(source, root / "glimmer-vision.mi50")

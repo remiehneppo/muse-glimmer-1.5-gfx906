@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import contextlib
 import json
 import os
 import statistics
@@ -19,25 +20,20 @@ def main():
     parser.add_argument("--vision-max-tokens", type=int, default=1024)
     args = parser.parse_args()
     rocm = Path(os.environ.get("ROCM_PATH", "/opt/rocm"))
-    with tempfile.TemporaryDirectory() as tmp:
-        exe = Path(tmp) / "bench-vision"
-        subprocess.run(
-            [
-                rocm / "bin/hipcc",
-                "-O3",
-                "-DMUSE_OPENSSL=1",
-                "-ffp-contract=off",
-                "--offload-arch=gfx906",
-                "-std=c++20",
-                "-Isrc",
-                "tools/bench_vision.hip.cpp",
-                "-lrocblas",
-                "-lcrypto",
-                "-o",
-                exe,
-            ],
-            check=True,
-        )
+    revision = json.loads(Path(__file__).with_name("target.json").read_text())["revision"]
+    existing = Path("build-native-hip/bench-vision")
+    openssl = (rocm / "include/openssl/ssl.h").exists() or Path("/usr/include/openssl/ssl.h").exists()
+    with contextlib.ExitStack() as stack:
+        tmpdir = None
+        if existing.exists():
+            exe = existing
+        else:
+            cmd = [rocm / "bin/hipcc", "-O3", f'-DMUSE_REVISION="{revision}"', "-ffp-contract=off", "--offload-arch=gfx906", "-std=c++20", "-Isrc", "tools/bench_vision.hip.cpp", "-lrocblas"]
+            if openssl:
+                cmd += ["-DMUSE_OPENSSL=1", "-lcrypto"]
+            tmpdir = stack.enter_context(tempfile.TemporaryDirectory())
+            exe = Path(tmpdir) / "bench-vision"
+            subprocess.run([*cmd, "-o", exe], check=True)
         with subprocess.Popen(
             [exe, model_dir() / "glimmer-vision.mi50"],
             stdin=subprocess.PIPE,

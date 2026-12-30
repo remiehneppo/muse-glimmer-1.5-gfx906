@@ -61,6 +61,18 @@ def run_interactive(args, tok: Tokenizer, env: dict):
         text=True,
         bufsize=1,
     )
+    import threading
+
+    def _drain_stderr():
+        if proc.stderr:
+            try:
+                for _line in proc.stderr:
+                    print(_line, end="", file=sys.stderr, flush=True)
+            except Exception:
+                pass
+
+    if proc.stderr:
+        threading.Thread(target=_drain_stderr, daemon=True).start()
     session_ids: list[int] = []
     pending_reset = False
     print(
@@ -115,6 +127,9 @@ def run_interactive(args, tok: Tokenizer, env: dict):
                     res = json.loads(line)
                     break
 
+            if "error" in res:
+                print(f"Error: {res['error']}", file=sys.stderr, flush=True)
+                continue
             out_ids = res["out_ids"]
             text = tok.decode(out_ids, skip_special_tokens=True)
             print(text, flush=True)
@@ -126,12 +141,25 @@ def run_interactive(args, tok: Tokenizer, env: dict):
                 flush=True,
             )
             # Keep accepted prefix (drop trailing EOS/EOT if present so session can continue cleanly).
-            clean_out = [x for x in out_ids if x not in (200001, 200002)]
+            clean_out = [x for x in out_ids if x not in (200001, 200008)]
             session_ids = ids + clean_out
     finally:
         if proc.stdin:
             proc.stdin.close()
-        proc.wait(timeout=10)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
 
 def main():

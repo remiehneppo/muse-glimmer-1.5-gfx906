@@ -74,7 +74,9 @@ cmake -S . -B build-native-hip -DCMAKE_BUILD_TYPE=Release -DMUSE_HIP=ON \
 cmake --build build-native-hip -j"$(nproc)"
 ```
 
-Lệnh trên biên dịch toàn bộ 10 binary HIP trong `build-native-hip/`: `muse-run`, `muse-w4a16`, `muse-kv-q4`, `muse-lm-head`, `muse-attn`, `muse-gemm`, `muse-swiglu`, `muse-norm`, `muse-unpack`, `muse-probe` cùng toàn bộ CTest host.
+Lệnh trên biên dịch 10 binary HIP mặc định trong `build-native-hip/`: `muse-run`, `muse-w4a16`, `muse-kv-q4`, `muse-lm-head`, `muse-attn`, `muse-gemm`, `muse-swiglu`, `muse-norm`, `muse-unpack`, `muse-probe` cùng toàn bộ CTest host, plus GPU test/bench targets `spec-sampling-test`, `bench-dflash-context`, `bench-vision` (13 ISA-audited HIP units total) và `check-isa` CMake target.
+
+Optional shard 4 vision conversion: `tools/convert_vision.py --fetch` (see `tools/vision.py` / `tools/bench_vision.py`).
 
 Chạy 2 cổng kiểm chứng bắt buộc ngay sau khi build:
 

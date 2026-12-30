@@ -19,6 +19,8 @@ def fetch(root, name):
         verify_file(path, expected)
         return
     part = path.with_name(name + ".part")
+    if part.exists() and part.stat().st_size > expected["size"]:
+        part.unlink()
     if not part.exists() or part.stat().st_size < expected["size"]:
         run(
             [
@@ -40,7 +42,11 @@ def fetch(root, name):
             ],
             check=True,
         )
-    verify_file(part, expected)
+    try:
+        verify_file(part, expected)
+    except ValueError:
+        part.unlink(missing_ok=True)
+        raise
     part.rename(path)
     print(f"verified {name}", flush=True)
 
