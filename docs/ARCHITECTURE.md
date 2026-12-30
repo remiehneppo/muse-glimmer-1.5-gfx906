@@ -28,7 +28,7 @@ Xem thêm:
 
 ```mermaid
 flowchart TB
-    Client["Client / OpenAI SDK / Coding Agent"] -->|"HTTP / SSE (Bearer -> workspace_id)"| Server["tools/server.py (FastAPI + Auth + Limits)"]
+    Client["Client / OpenAI SDK / Coding Agent"] -->|"HTTP / SSE (Bearer Auth)"| Server["tools/server.py (FastAPI + Auth + Limits)"]
     Server -->|"ATEM Jinja + Tokenizer SHA-256"| Atem["tools/atem.py"]
     Server -->|"Metrics + Telemetry SSE"| Dash["tools/dashboard.py + dashboard.html"]
     Server -->|"GenerationBackend protocol"| Backend["tools/serve_backend.py (MuseServeBackend)"]
@@ -42,7 +42,7 @@ flowchart TB
     Engine -->|"Global Q4 / SWA FP16"| KV["src/kv_q4_kernels.hpp + attention_kernels.hpp"]
     Engine -->|"SpeculativeDriverPort"| Spec["src/speculative_scheduler.hpp + dflash.hpp (W4A16)"]
     Engine -->|"Optional FP32 Split-K"| LoRA["src/lora.hpp + lora_kernels.hpp"]
-    Engine -->|"HipGraphSlot"| Graph["src/hip_graph_slot.hpp + sampling_kernels.hpp"]
+    Engine -->|"HipGraphSlot"| HipGraph["src/hip_graph_slot.hpp + sampling_kernels.hpp"]
 
     Cache -->|"SlabAllocator 256B"| L1["L1 HBM2 VRAM Pool (kv_scatter_gather_planes)"]
     Cache -->|"PinnedHostPool / Pageable + LZ4"| L2["L2 Host DDR4 RAM (Coalesced PCIe DMA)"]

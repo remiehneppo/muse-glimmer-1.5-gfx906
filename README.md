@@ -82,26 +82,48 @@ Every architectural choice in MI-Kernel was validated against MI50 hardware coun
 ## System Architecture
 
 ```mermaid
-flowchart TB
-    Client["OpenAI SDK / Coding Agent (pi, Codex, Cline)"] -->|"HTTP / SSE (Bearer -> workspace_id)"| Server["tools/server.py (FastAPI + Auth + Limits)"]
-    Server -->|"ATEM Jinja + SHA-256 Tokenizer"| Atem["tools/atem.py"]
-    Server -->|"Inline PNG/JPEG -> 28x28 Grid"| VisPy["tools/vision.py"]
-    Server -->|"Metrics + Telemetry SSE"| Dash["tools/dashboard.py + dashboard.html"]
-    Server -->|"GenerationBackend"| Backend["tools/serve_backend.py (MuseServeBackend)"]
-    Backend -->|"JSONL stdin/stdout + SIGUSR1"| Coord["src/session_coordinator.hpp"]
+flowchart LR
+    Client["OpenAI SDK / Coding Agent (pi, Codex, Cline)"]
 
-    Coord -->|"ServeEnginePort"| Engine["src/engine.hpp (MuseEngine - 52 Layers)"]
-    Coord -->|"KvTierPort"| Cache["src/session_cache.hpp (Radix LRU L1/L2)"]
+    subgraph Gateway["Python Gateway (tools/)"]
+        Server["server.py (FastAPI, Auth, Limits)"]
+        Atem["atem.py (ATEM Jinja, Tool Parser)"]
+        VisPy["vision.py (PNG/JPEG 28x28 Grid)"]
+        Dash["dashboard.py (Offline Telemetry SSE)"]
+        Backend["serve_backend.py (MuseServeBackend)"]
+    end
 
-    Engine -->|"ProjectionPlan / W4Layout"| GEMM["W4A8 GEMM/GEMV (v_dot4_i32_i8)"]
-    Engine -->|"AttentionPlan"| Attn["FA2 Prefill / Wave64 / Fa2Inv (Q4 KV + SWA FP16)"]
-    Engine -->|"SpeculativeDriverPort"| Spec["DFlash-2 W4A16/BF16 (5 Layers, v_dot2_f32_f16)"]
-    Engine -->|"Optional FP32 Split-K"| LoRA["GPU LoRA (AtomicChat / mrfakename / meepen)"]
-    Engine -->|"Optional 50-Layer Encoder"| VisCpp["src/vision.hpp (+ --vision-a8)"]
-    Engine -->|"HipGraphSlot"| Graph["52-Layer Decode + Full-Vocab Sampler Graph"]
+    subgraph Core["C++20 / HIP Engine (src/)"]
+        Coord["session_coordinator.hpp (JSONL IPC)"]
+        Engine["engine.hpp (MuseEngine, 52 Layers)"]
+        Cache["session_cache.hpp (Radix LRU L1/L2)"]
+    end
 
-    Cache -->|"SlabAllocator 256B"| L1["L1 HBM2 VRAM Pool (726 GB/s D2D)"]
-    Cache -->|"PinnedHostPool 2 GiB"| L2["L2 Host DDR4 RAM (11.75 GB/s PCIe)"]
+    subgraph Kernels["gfx906 Wave64 Compute & Memory"]
+        GEMM["W4A8 GEMM / GEMV (v_dot4_i32_i8)"]
+        Attn["FA2 / Wave64 / Fa2Inv (Q4 KV + SWA FP16)"]
+        Spec["DFlash-2 W4A16/BF16 (v_dot2_f32_f16)"]
+        Ext["Optional GPU LoRA & 50-Layer Vision"]
+        HipGraph["HIP Graph (52L Decode + Sampler)"]
+        L1["L1 HBM2 VRAM Pool (726 GB/s D2D)"]
+        L2["L2 Host DDR4 RAM (11.75 GB/s PCIe)"]
+    end
+
+    Client -->|HTTP / SSE| Server
+    Server --> Atem
+    Server --> VisPy
+    Server --> Dash
+    Server --> Backend
+    Backend -->|JSONL + SIGUSR1| Coord
+    Coord --> Engine
+    Coord --> Cache
+    Engine --> GEMM
+    Engine --> Attn
+    Engine --> Spec
+    Engine --> Ext
+    Engine --> HipGraph
+    Cache --> L1
+    Cache --> L2
 ```
 
 ---
