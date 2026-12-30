@@ -276,34 +276,50 @@ class StoredResponse:
 class ResponseStore:
     """Bounded in-memory LRU store partitioned fairly per workspace."""
 
-    def __init__(self, max_entries: int = DEFAULT_MAX_RESPONSES) -> None:
+    def __init__(
+        self, max_entries: int = DEFAULT_MAX_RESPONSES, max_bytes: int = 64 * 1024 * 1024
+    ) -> None:
         if max_entries < 1:
             raise ValueError("max_entries must be >= 1")
         self.max_entries = max_entries
+        self.max_bytes = max_bytes
         self._by_ws: dict[str, collections.OrderedDict[str, StoredResponse]] = {}
         self._ws_by_id: dict[str, str] = {}
+        self._sizes: dict[str, int] = {}
+        self._total_bytes: int = 0
         self._lock = threading.Lock()
+
+    def _remove(self, response_id: str) -> None:
+        ws = self._ws_by_id.pop(response_id, None)
+        if ws is not None:
+            bucket = self._by_ws.get(ws)
+            if bucket is not None:
+                bucket.pop(response_id, None)
+                if not bucket:
+                    del self._by_ws[ws]
+        self._total_bytes -= self._sizes.pop(response_id, 0)
 
     def put(self, record: StoredResponse) -> None:
         with self._lock:
-            old_ws = self._ws_by_id.get(record.response_id)
-            if old_ws is not None and old_ws != record.workspace_id:
-                old_bucket = self._by_ws.get(old_ws)
-                if old_bucket is not None:
-                    old_bucket.pop(record.response_id, None)
-                    if not old_bucket:
-                        del self._by_ws[old_ws]
+            size = len(json.dumps({"m": record.messages, "r": record.response_obj, "i": record.input_items}, ensure_ascii=False, default=str).encode("utf-8"))
+            if size > self.max_bytes:
+                return
+            if record.response_id in self._ws_by_id:
+                self._remove(record.response_id)
             bucket = self._by_ws.setdefault(record.workspace_id, collections.OrderedDict())
             bucket[record.response_id] = record
             bucket.move_to_end(record.response_id)
             self._ws_by_id[record.response_id] = record.workspace_id
-            while len(self._ws_by_id) > self.max_entries:
+            self._sizes[record.response_id] = size
+            self._total_bytes += size
+            while len(self._ws_by_id) > self.max_entries or self._total_bytes > self.max_bytes:
                 # Evict LRU entry from the largest workspace bucket so one tenant
                 # cannot starve other workspaces.
                 victim_ws = max(self._by_ws, key=lambda ws: len(self._by_ws[ws]))
                 victim_bucket = self._by_ws[victim_ws]
                 evicted_id, _ = victim_bucket.popitem(last=False)
                 self._ws_by_id.pop(evicted_id, None)
+                self._total_bytes -= self._sizes.pop(evicted_id, 0)
                 if not victim_bucket:
                     del self._by_ws[victim_ws]
 
@@ -325,6 +341,7 @@ class ResponseStore:
                 return False
             del bucket[response_id]
             self._ws_by_id.pop(response_id, None)
+            self._total_bytes -= self._sizes.pop(response_id, 0)
             if not bucket:
                 del self._by_ws[workspace_id]
             return True
@@ -520,6 +537,71 @@ class RequestLimits:
                 self.admitted.discard(key)
 
 
+_BOUNDARY_TOKENS = ("<|eot|>", "<|eom|>", "<|end_of_text|>")
+
+
+def _last_boundary_end(text: str) -> int:
+    end = 0
+    for tok in _BOUNDARY_TOKENS:
+        idx = text.rfind(tok)
+        if idx >= 0:
+            end = max(end, idx + len(tok))
+    return end
+
+
+class PromptTokenCache:
+    def __init__(self, max_entries: int = 64, max_chars: int = 2_000_000) -> None:
+        self._max_entries = max_entries
+        self._max_chars = max_chars
+        self._entries: collections.OrderedDict[tuple[str, str], tuple[str, list[int]]] = collections.OrderedDict()
+        self._lock = threading.Lock()
+
+    def _store(self, key: tuple[str, str], value: tuple[str, list[int]]) -> None:
+        with self._lock:
+            self._entries[key] = value
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+
+    def encode(self, tokenizer: Any, workspace_id: str, session_id: str, rendered: str) -> list[int]:
+        key = (workspace_id, session_id)
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is not None:
+                self._entries.move_to_end(key)
+        if cached is not None and rendered.startswith(cached[0]):
+            prefix_str, prefix_ids = cached
+            delta = rendered[len(prefix_str):]
+            if not delta:
+                return list(prefix_ids)
+            rel_end = _last_boundary_end(delta)
+            if rel_end > 0 and len(prefix_str) + rel_end <= self._max_chars:
+                head_ids = list(tokenizer.encode(delta[:rel_end], add_special_tokens=False).ids)
+                tail_ids = list(tokenizer.encode(delta[rel_end:], add_special_tokens=False).ids) if rel_end < len(delta) else []
+                new_prefix = prefix_str + delta[:rel_end]
+                new_prefix_ids = prefix_ids + head_ids
+                self._store(key, (new_prefix, list(new_prefix_ids)))
+                return new_prefix_ids + tail_ids
+            delta_ids = list(tokenizer.encode(delta, add_special_tokens=False).ids)
+            return prefix_ids + delta_ids
+        end = _last_boundary_end(rendered)
+        if end > 0 and end <= self._max_chars:
+            prefix_str = rendered[:end]
+            prefix_ids = list(tokenizer.encode(prefix_str, add_special_tokens=False).ids)
+            tail_ids = list(tokenizer.encode(rendered[end:], add_special_tokens=False).ids) if end < len(rendered) else []
+            self._store(key, (prefix_str, list(prefix_ids)))
+            return prefix_ids + tail_ids
+        return list(tokenizer.encode(rendered, add_special_tokens=False).ids)
+
+    def clear(self, workspace_id: str | None = None, session_id: str | None = None) -> None:
+        with self._lock:
+            if workspace_id is None and session_id is None:
+                self._entries.clear()
+            else:
+                for key in [k for k in self._entries if (workspace_id is None or k[0] == workspace_id) and (session_id is None or k[1] == session_id)]:
+                    del self._entries[key]
+
+
 def create_app(
     *,
     backend: GenerationBackend,
@@ -535,6 +617,7 @@ def create_app(
     template = chat_template or MetaAtemTemplate(bos_token=bos_token)
     key_auth = auth or ApiKeyAuth(allow_anonymous=False)
     store = response_store if response_store is not None else ResponseStore()
+    prompt_token_cache = PromptTokenCache()
     dashboard_telemetry = DashboardTelemetry()
     active_responses: dict[str, tuple[str, str, Callable[[], dict[str, Any]]]] = {}
 
@@ -678,9 +761,8 @@ def create_app(
             "cache_write_tokens": 0,
         }
 
-    def _encode_prompt(rendered: str) -> list[int]:
-        enc = tokenizer.encode(rendered, add_special_tokens=False)
-        ids = list(enc.ids)
+    def _encode_prompt(rendered: str, workspace_id: str, session_id: str) -> list[int]:
+        ids = prompt_token_cache.encode(tokenizer, workspace_id, session_id, rendered)
         if not ids or len(ids) >= backend.config.capacity:
             raise ValidationError("empty prompt or context overflow")
         return ids
@@ -696,6 +778,8 @@ def create_app(
         body: ChatCompletionRequest | ResponsesRequest,
         request_id: str,
         req_started: float,
+        workspace_id: str,
+        session_id: str,
     ) -> _PreparedGeneration:
         rgb = (
             await asyncio.to_thread(image_payload, messages, True, backend.config.vision_max_tokens)
@@ -714,7 +798,7 @@ def create_app(
             add_generation_prompt=True,
         )
         started = time.perf_counter()
-        prompt_ids = await asyncio.to_thread(_encode_prompt, rendered)
+        prompt_ids = await asyncio.to_thread(_encode_prompt, rendered, workspace_id, session_id)
         if rgb:
             prompt_ids = expand_patches(prompt_ids, rgb)
             if len(prompt_ids) >= backend.config.capacity:
@@ -777,6 +861,10 @@ def create_app(
             ]
         health_copy = dict(out.get("health") or {})
         health_copy.pop("pid", None)
+        if isinstance(health_copy.get("engine"), dict):
+            engine_copy = dict(health_copy["engine"])
+            engine_copy.pop("pid", None)
+            health_copy["engine"] = engine_copy
         out["health"] = health_copy
         gpu_copy = dict(out.get("gpu") or {})
         gpu_copy.pop("device_path", None)
@@ -1076,6 +1164,8 @@ def create_app(
             body=body,
             request_id=request_id,
             req_started=req_started,
+            workspace_id=workspace_id,
+            session_id=session_id,
         )
         completion_id = new_safe_id("chatcmpl")
         created = int(time.time())
@@ -1088,6 +1178,7 @@ def create_app(
             stop_filter = StopSequenceFilter(stops)
             yield {"role": "assistant", "content": ""}, None, None
             calls = 0
+            reasoning_tokens = 0
             async for kind, val in backend.stream_generate(
                 ids=prep.prompt_ids,
                 rgb=prep.rgb,
@@ -1108,7 +1199,10 @@ def create_app(
                 if kind == "token":
                     if stop_filter.matched:
                         continue
+                    was_reasoning = getattr(parser, "_state", "") == "body" and getattr(parser, "_recipient", "") == "self"
                     parts = parser.feed(decoder.push(val))
+                    if not parts and (was_reasoning or (getattr(parser, "_state", "") == "body" and getattr(parser, "_recipient", "") == "self")):
+                        reasoning_tokens += 1
                 else:
                     parts = (
                         []
@@ -1173,16 +1267,19 @@ def create_app(
                         "prompt_tokens": len(prep.prompt_ids),
                         "prompt_tokens_details": details(val),
                         "completion_tokens": n,
-                        "completion_tokens_details": {"reasoning_tokens": 0},
+                        "completion_tokens_details": {"reasoning_tokens": reasoning_tokens},
                         "total_tokens": len(prep.prompt_ids) + n,
                     }
-                    finish_reason = (
-                        "stop"
-                        if stop_filter.matched
-                        else _infer_finish_reason(
+                    if getattr(val, "cancelled", False) and not stop_filter.matched:
+                        finish_reason = "cancelled"
+                    elif calls > 0:
+                        finish_reason = "tool_calls"
+                    elif stop_filter.matched:
+                        finish_reason = "stop"
+                    else:
+                        finish_reason = _infer_finish_reason(
                             val.out_ids, prep.max_tokens, bool(calls), stop_ids
                         )
-                    )
                     yield {}, finish_reason, usage
 
         if not body.stream:
@@ -1211,6 +1308,8 @@ def create_app(
                             "arguments", ""
                         )
                 if finish:
+                    if finish == "cancelled":
+                        return _openai_error_response(499, "request cancelled", "server_error", code="request_cancelled")
                     if tool_calls_by_idx:
                         message["tool_calls"] = [
                             tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx)
@@ -1245,7 +1344,7 @@ def create_app(
                         "index": 0,
                         "delta": delta,
                         "logprobs": None,
-                        "finish_reason": finish,
+                        "finish_reason": "stop" if finish == "cancelled" else finish,
                     }
                     ev_chunk: dict[str, Any] = {**chunk, "choices": [choice]}
                     if include_usage:
@@ -1370,6 +1469,8 @@ def create_app(
             body=body,
             request_id=request_id,
             req_started=req_started,
+            workspace_id=workspace_id,
+            session_id=session_id,
         )
         response_id = new_safe_id("resp")
         created_at = int(time.time())
@@ -1383,10 +1484,11 @@ def create_app(
             answer: list[str] = []
             current: dict[str, Any] | None = None
             result: GenerationResult | None = None
+            reasoning_tokens = 0
 
             def response(status: str) -> dict[str, Any]:
                 stats = result.stats if result else {}
-                count = stats.get("generated_tokens", 0)
+                count = stats.get("generated_tokens", len(result.out_ids) if result else 0)
                 incomplete_details: dict[str, Any] | None = None
                 if status == "incomplete":
                     incomplete_details = {"reason": "max_output_tokens"}
@@ -1398,7 +1500,7 @@ def create_app(
                         "input_tokens": len(prep.prompt_ids),
                         "input_tokens_details": details(result),
                         "output_tokens": count,
-                        "output_tokens_details": {"reasoning_tokens": 0},
+                        "output_tokens_details": {"reasoning_tokens": reasoning_tokens},
                         "total_tokens": len(prep.prompt_ids) + count,
                     }
                 return {
@@ -1586,7 +1688,11 @@ def create_app(
                     model_name=prep.model,
                 ):
                     if kind == "token":
-                        for ev in consume(parser.feed(decoder.push(val))):
+                        was_reasoning = getattr(parser, "_state", "") == "body" and getattr(parser, "_recipient", "") == "self"
+                        parts = parser.feed(decoder.push(val))
+                        if not parts and (was_reasoning or (getattr(parser, "_state", "") == "body" and getattr(parser, "_recipient", "") == "self")):
+                            reasoning_tokens += 1
+                        for ev in consume(parts):
                             yield ev
                     else:
                         result = val
@@ -1620,8 +1726,7 @@ def create_app(
                         )
                     )
                 yield {
-                    "type": "response."
-                    + ("completed" if status == "completed" else "incomplete"),
+                    "type": f"response.{status}",
                     "response": obj,
                 }
             finally:
@@ -1629,7 +1734,7 @@ def create_app(
 
         if not body.stream:
             async for ev in events():
-                if ev["type"] in ("response.completed", "response.incomplete"):
+                if ev["type"] in ("response.completed", "response.incomplete", "response.cancelled"):
                     return JSONResponse(
                         content=ev["response"], headers=prep.response_headers()
                     )
@@ -1738,6 +1843,9 @@ def make_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--warmup", action="store_true")
     parser.add_argument("--no-graph", action="store_true")
     parser.add_argument("--adaptive-split-k", action="store_true")
+    parser.add_argument("--fuse-gate-up", action="store_true")
+    parser.add_argument("--inv-shift", type=int, default=None, choices=(7, 8, 9))
+    parser.add_argument("--inv-compact", action="store_true")
     parser.add_argument("--adapters-dir", type=Path, default=model_dir() / "adapters")
     parser.add_argument("--adapter", default=None)
     parser.add_argument("--adapter-strength", type=float, default=None)
@@ -1835,6 +1943,9 @@ def main(argv: list[str] | None = None) -> None:
         warmup=args.warmup,
         no_graph=args.no_graph,
         adaptive_split_k=args.adaptive_split_k,
+        fuse_gate_up=args.fuse_gate_up,
+        inv_shift=args.inv_shift,
+        inv_compact=args.inv_compact,
         adapters_dir=args.adapters_dir,
         adapter=args.adapter,
         adapter_strength=args.adapter_strength,

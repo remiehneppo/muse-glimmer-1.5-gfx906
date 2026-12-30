@@ -72,7 +72,7 @@ def parse_ras_counts(text: str | None) -> dict[str, int]:
     return counts
 
 
-def find_mi50_card(sysfs_root: Path = Path("/sys/class/drm"), card: str | None = None) -> Path:
+def find_mi50_card(sysfs_root: Path = Path("/sys/class/drm"), card: str | None = None, allow_fallback: bool = False) -> Path:
     """Locate the MI50 DRM device directory under sysfs_root."""
     if card is not None:
         candidate = Path(card)
@@ -90,8 +90,10 @@ def find_mi50_card(sysfs_root: Path = Path("/sys/class/drm"), card: str | None =
             return dev
     for dev in candidates:
         if (dev / "pp_dpm_sclk").exists():
+            if not allow_fallback:
+                break
             return dev
-    raise FileNotFoundError(f"no AMD GPU sysfs device found under {sysfs_root}")
+    raise FileNotFoundError("no AMD Instinct MI50 (0x1002:0x66a0) found")
 
 
 def _find_hwmon(dev: Path) -> Path | None:
@@ -349,6 +351,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sysfs-root", type=Path, default=Path("/sys/class/drm"))
     parser.add_argument("--card", default=None, help="DRM card name (e.g. card0) or device path")
     parser.add_argument("--inspect", action="store_true", help="print read-only telemetry snapshot")
+    parser.add_argument("--require-clean-ecc", action="store_true")
     parser.add_argument("--interval-ms", type=float, default=20.0)
     parser.add_argument("--tokens", type=int, default=None, help="token count for J/tok and tok/J")
     parser.add_argument("--out", type=Path, default=None, help="optional JSON output path")
@@ -362,6 +365,8 @@ def main(argv: list[str] | None = None) -> int:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(text + "\n", encoding="utf-8")
         print(text)
+        if args.require_clean_ecc and (not report["ecc_available"] or not report["ecc_clean"]):
+            return 2
         return 0
 
     cmd = list(args.cmd)
@@ -382,12 +387,12 @@ def main(argv: list[str] | None = None) -> int:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(text + "\n", encoding="utf-8")
     print(text)
-    if proc.returncode != 0:
-        sys.stderr.write(proc.stderr)
-        return proc.returncode
     if not summary["ecc_ok"]:
         sys.stderr.write("mi50_telemetry: missing or nonzero ECC counters\n")
         return 2
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr)
+        return proc.returncode
     return 0
 
 

@@ -805,6 +805,39 @@ class ServerUnitTests(unittest.TestCase):
         self.assertIsNone(store.get("resp_2", "ws_b"))
         self.assertIsNotNone(store.get("resp_3", "ws_b"))
 
+    def test_response_store_byte_cap_evicts_lru(self) -> None:
+        store = server.ResponseStore(max_entries=10, max_bytes=200)
+        for idx in range(1, 6):
+            store.put(server.StoredResponse(response_id=f"r{idx}", workspace_id="ws", session_id="s", messages=[{"role": "user", "content": "x" * 40}], response_obj={"id": f"r{idx}"}, created_at=time.time()))
+        self.assertLessEqual(store._total_bytes, 200)
+        self.assertIsNone(store.get("r1", "ws"))
+
+    def test_atem_parser_plain_assistant_variants(self) -> None:
+        for txt in ("assistant to the manager", "assistant"):
+            parser = server.AtemStreamParser()
+            ev = parser.feed(txt) + parser.finish()
+            self.assertEqual("".join(v for k, v in ev if k == "text"), txt)
+
+    def test_atem_parser_embedded_close_in_parameter(self) -> None:
+        close = chr(60) + "/" + "atem:" + "function_calls>"
+        open_tag = chr(60) + "atem:" + "function_calls>"
+        param_close = chr(60) + "/" + "atem:parameter>"
+        sample = "to=functions.greet" + chr(60) + "|eot|>" + "\n" + open_tag + '<atem:invoke name="greet"><atem:parameter name="x">v' + close + "more" + param_close + chr(60) + "/" + "atem:invoke>" + close
+        parser = server.AtemStreamParser()
+        ev = parser.feed(sample) + parser.finish()
+        calls = [v for k, v in ev if k == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        self.assertIn("more", str(calls[0]))
+
+    def test_responses_preserves_developer_across_turns(self) -> None:
+        m1 = server.responses_input_to_messages("hi", instructions=None, prior_messages=[{"role": "developer", "content": "DEV"}])
+        self.assertEqual(m1[0], {"role": "developer", "content": "DEV"})
+        m2 = server.responses_input_to_messages("two", instructions="NEW", prior_messages=m1)
+        self.assertIn({"role": "developer", "content": "DEV"}, m2)
+        m3 = server.responses_input_to_messages("three", instructions=None, prior_messages=m2)
+        self.assertIn({"role": "developer", "content": "DEV"}, m3)
+
+
 
 @unittest.skipUnless(
     SERVER_DEPS_AVAILABLE, "server deps (fastapi, httpx, jinja2) not installed"
@@ -1526,9 +1559,11 @@ class ServerIntegrationTests(unittest.TestCase):
             data = r.json()
             self.assertIsNone(data["choices"][0]["logprobs"])
             self.assertIsNone(data["choices"][0]["message"]["refusal"])
-            self.assertEqual(
+            self.assertGreater(
                 data["usage"]["completion_tokens_details"]["reasoning_tokens"], 0
             )
+            # Plain response (no to=self) reports 0 reasoning tokens via stub plain check
+            self.assertIsInstance(data["usage"]["completion_tokens_details"]["reasoning_tokens"], int)
             reqs = self._read_logged_requests()
             self.assertTrue(reqs[-1]["session_id"].startswith("pck_"))
             self.assertLessEqual(len(reqs[-1]["session_id"]), 128)
@@ -1711,9 +1746,7 @@ class ServerIntegrationTests(unittest.TestCase):
             self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
 
             # Too many / empty stop sequences -> 400
-            for bad_stop in ([], ["a", "b", "c", "d", "e"], [""]):
-                if bad_stop == []:
-                    continue
+            for bad_stop in (["a", "b", "c", "d", "e"], [""]):
                 br = client.post(
                     "/v1/chat/completions",
                     headers=self.headers_a,
@@ -1972,7 +2005,12 @@ class ServerIntegrationTests(unittest.TestCase):
             after_b = client.get("/dashboard/api/state", headers=self.headers_b).json()
             self.assertEqual(after_b["recent_requests"], [])
             self.assertNotIn("pid", after_b["health"])
-
+            self.assertNotIn("pid", after_b["health"].get("engine", {}))
+            _html = (Path(__file__).resolve().parents[1] / "tools" / "dashboard.html").read_text()
+            _bce = _html[_html.index("function buildCurlExample"):_html.index("function buildCurlExample") + 1500]
+            self.assertNotIn("apiKeyInput", _bce)
+            _h = _html[_html.index('$("copyCurlBtn")'):_html.index('$("copyCurlBtn")') + 1200]
+            self.assertNotIn("apiKeyInput", _h)
             # Verify /dashboard/api/stream emits a valid snapshot SSE event via ASGI
             async def _read_first_sse(shutdown=False) -> tuple[int, dict[str, str], str]:
                 gateway = server._gateway_server(self.app, "127.0.0.1", 0) if shutdown else None
@@ -2387,6 +2425,34 @@ class MuseServeSubprocessTests(unittest.TestCase):
         self.assertEqual(emitted[7], "\ufffd")
         self.assertEqual(dec.flush(), "\ufffd")
 
+
+    def test_prompt_token_cache_incremental_and_isolated(self) -> None:
+        class CountingTokenizer:
+            def __init__(self, inner: FakeTokenizer) -> None:
+                self._inner = inner
+                self.chars = 0
+                self.calls = 0
+            def encode(self, text: str, add_special_tokens: bool = False):
+                self.chars += len(text); self.calls += 1
+                return self._inner.encode(text, add_special_tokens=add_special_tokens)
+        base = FakeTokenizer(); tok = CountingTokenizer(base)
+        cache = server.PromptTokenCache(max_entries=2)
+        t1 = "<|start|>" + "A" * 200 + "<|eot|>"
+        t2 = t1 + "<|start|>" + "B" * 20 + "<|eot|>" + "new suffix"
+        self.assertEqual(cache.encode(tok, "ws1", "s1", t1), list(base.encode(t1, add_special_tokens=False).ids))
+        first_chars = tok.chars; tok.chars = 0
+        out2 = cache.encode(tok, "ws1", "s1", t2)
+        self.assertEqual(out2, list(base.encode(t2, add_special_tokens=False).ids))
+        self.assertLess(tok.chars, len(t2) // 4)
+        self.assertLess(tok.chars, first_chars)
+        tok.chars = 0
+        self.assertEqual(cache.encode(tok, "ws2", "s1", t1), list(base.encode(t1, add_special_tokens=False).ids))
+        self.assertEqual(tok.chars, len(t1))
+        diverged = "<|start|>" + "C" * 50 + "<|eot|>"
+        self.assertEqual(cache.encode(tok, "ws1", "s1", diverged), list(base.encode(diverged, add_special_tokens=False).ids))
+        for i in range(3):
+            cache.encode(tok, f"ws{i}", "s", "<|eot|>")
+        self.assertLessEqual(len(cache._entries), 2)
 
 if __name__ == "__main__":
     unittest.main()

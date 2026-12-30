@@ -46,6 +46,9 @@ LOG_LEVEL="${MUSE_LOG_LEVEL:-info}"
 TRACE_FLAG="${MUSE_TRACE_FLAG:-.local/trace.enabled}"
 TRACE="${MUSE_TRACE:-0}"
 DRY_RUN=0
+FUSE_GATE_UP="${MUSE_FUSE_GATE_UP:-0}"
+INV_SHIFT="${MUSE_INV_SHIFT:-}"
+INV_COMPACT="${MUSE_INV_COMPACT:-0}"
 SKIP_ECC_CHECK=0
 
 usage() {
@@ -104,6 +107,9 @@ Sessions and KV cache
                               of available host RAM)
   --checkpoint-tokens N       Intermediate checkpoint interval (default: 32768)
   --tail-checkpoint           Also checkpoint before the last prefill chunk
+  --fuse-gate-up              Fuse gate/up projection with SwiGLU
+  --inv-shift N               Inverse shift for quantized scales (7, 8 or 9)
+  --inv-compact               Use compact inverse representation
 
   Use distinct X-Session-Id or prompt_cache_key values for prefix reuse.
 
@@ -129,6 +135,7 @@ Environment defaults for CLI options
   MUSE_TOP_K, MUSE_TOP_P, MUSE_SEED, MUSE_SPEC_DRAFT_SAMPLING, MUSE_DRAFT_BLOCK,
   MUSE_ADAPTER, MUSE_ADAPTER_STRENGTH, MUSE_MAX_SESSIONS, MUSE_KV_CACHE_VRAM_MIB,
   MUSE_KV_CACHE_RAM_MIB, MUSE_KV_CHECKPOINT_TOKENS, MUSE_TRACE (1 enables),
+  MUSE_FUSE_GATE_UP, MUSE_INV_SHIFT, MUSE_INV_COMPACT,
   MUSE_TRACE_FLAG, MUSE_LOG_FILE, MUSE_LOG_LEVEL
 
 Examples
@@ -138,14 +145,16 @@ Examples
 EOF
 }
 
+require_arg() { if [[ $# -lt 2 ]]; then echo "ERROR: missing value for $1" >&2; exit 2; fi; }
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --host) HOST="$2"; shift 2 ;;
-        --port) PORT="$2"; shift 2 ;;
-        --temp) TEMP="$2"; shift 2 ;;
-        --top-k) TOP_K="$2"; shift 2 ;;
-        --top-p) TOP_P="$2"; shift 2 ;;
-        --seed) SEED="$2"; shift 2 ;;
+        --host) require_arg "$@"; HOST="$2"; shift 2 ;;
+        --port) require_arg "$@"; PORT="$2"; shift 2 ;;
+        --temp) require_arg "$@"; TEMP="$2"; shift 2 ;;
+        --top-k) require_arg "$@"; TOP_K="$2"; shift 2 ;;
+        --top-p) require_arg "$@"; TOP_P="$2"; shift 2 ;;
+        --seed) require_arg "$@"; SEED="$2"; shift 2 ;;
         --no-vision) USE_VISION=0; shift ;;
         --context-size|--ctx-size|--capacity)
             if [[ $# -lt 2 ]]; then
@@ -153,31 +162,38 @@ while [[ $# -gt 0 ]]; do
                 exit 2
             fi
             CAPACITY="$2"; shift 2 ;;
-        --max-tokens) MAX_TOKENS="$2"; shift 2 ;;
-        --max-sessions) MAX_SESSIONS="$2"; shift 2 ;;
-        --vram-mib) KV_CACHE_VRAM_MIB="$2"; shift 2 ;;
-        --ram-mib) KV_CACHE_RAM_MIB="$2"; shift 2 ;;
-        --checkpoint-tokens) KV_CACHE_CHECKPOINT_TOKENS="$2"; shift 2 ;;
+        --max-tokens) require_arg "$@"; MAX_TOKENS="$2"; shift 2 ;;
+        --max-sessions) require_arg "$@"; MAX_SESSIONS="$2"; shift 2 ;;
+        --vram-mib) require_arg "$@"; KV_CACHE_VRAM_MIB="$2"; shift 2 ;;
+        --ram-mib) require_arg "$@"; KV_CACHE_RAM_MIB="$2"; shift 2 ;;
+        --checkpoint-tokens) require_arg "$@"; KV_CACHE_CHECKPOINT_TOKENS="$2"; shift 2 ;;
         --tail-checkpoint) TAIL_CHECKPOINT=1; shift ;;
+        --fuse-gate-up) FUSE_GATE_UP=1; shift ;;
+        --inv-shift) require_arg "$@"; INV_SHIFT="$2"; shift 2 ;;
+        --inv-compact) INV_COMPACT=1; shift ;;
         --no-assistant) USE_ASSISTANT=0; shift ;;
-        --spec-draft-sampling) SPEC_DRAFT_SAMPLING="$2"; shift 2 ;;
-        --draft-block) DRAFT_BLOCK="$2"; shift 2 ;;
-        --adapter) ADAPTER="$2"; shift 2 ;;
-        --adapter-strength) ADAPTER_STRENGTH="$2"; shift 2 ;;
+        --spec-draft-sampling) require_arg "$@"; SPEC_DRAFT_SAMPLING="$2"; shift 2 ;;
+        --draft-block) require_arg "$@"; DRAFT_BLOCK="$2"; shift 2 ;;
+        --adapter) require_arg "$@"; ADAPTER="$2"; shift 2 ;;
+        --adapter-strength) require_arg "$@"; ADAPTER_STRENGTH="$2"; shift 2 ;;
         --no-lora) ADAPTER=""; shift ;;
-        --api-keys-file) API_KEYS_FILE="$2"; shift 2 ;;
+        --api-keys-file) require_arg "$@"; API_KEYS_FILE="$2"; shift 2 ;;
         --allow-anonymous) ALLOW_ANONYMOUS=1; shift ;;
-        --cors-origin) CORS_ORIGINS+=("$2"); shift 2 ;;
+        --cors-origin) require_arg "$@"; CORS_ORIGINS+=("$2"); shift 2 ;;
         --skip-ecc-check) SKIP_ECC_CHECK=1; shift ;;
         --trace) TRACE=1; shift ;;
-        --trace-flag) TRACE_FLAG="$2"; shift 2 ;;
-        --log-file) LOG_FILE="$2"; shift 2 ;;
-        --log-level) LOG_LEVEL="$2"; shift 2 ;;
+        --trace-flag) require_arg "$@"; TRACE_FLAG="$2"; shift 2 ;;
+        --log-file) require_arg "$@"; LOG_FILE="$2"; shift 2 ;;
+        --log-level) require_arg "$@"; LOG_LEVEL="$2"; shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "ERROR: unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
 done
+
+if [[ "$KV_CACHE_VRAM_MIB" != "auto" && ! "$KV_CACHE_VRAM_MIB" =~ ^[0-9]+$ ]]; then echo "ERROR: invalid KV_CACHE_VRAM_MIB '$KV_CACHE_VRAM_MIB' (use auto or a non-negative integer)." >&2; exit 2; fi
+if [[ ! "$KV_CACHE_RAM_MIB" =~ ^[0-9]+$ ]]; then echo "ERROR: invalid KV_CACHE_RAM_MIB '$KV_CACHE_RAM_MIB' (use a non-negative integer)." >&2; exit 2; fi
+if [[ -n "$INV_SHIFT" && ! "$INV_SHIFT" =~ ^(7|8|9)$ ]]; then echo "ERROR: invalid INV_SHIFT '$INV_SHIFT' (must be 7, 8, or 9)." >&2; exit 2; fi
 
 # Match Plan::ring_slots and normalize CLI or MUSE_CAPACITY to decimal tokens.
 if [[ ! "$CHUNK" =~ ^[1-9][0-9]{0,3}$ ]] || (( CHUNK > 1024 )); then
@@ -369,6 +385,15 @@ if [[ "$USE_VISION" -eq 1 ]]; then
 fi
 if [[ "$TAIL_CHECKPOINT" -eq 1 ]]; then
     CMD+=(--kv-cache-tail-checkpoint)
+fi
+if [[ "$FUSE_GATE_UP" == 1 ]]; then
+    CMD+=(--fuse-gate-up)
+fi
+if [[ -n "$INV_SHIFT" ]]; then
+    CMD+=(--inv-shift "$INV_SHIFT")
+fi
+if [[ "$INV_COMPACT" == 1 ]]; then
+    CMD+=(--inv-compact)
 fi
 if [[ "$USE_ASSISTANT" -eq 1 ]]; then
     CMD+=(--assistant "$ASSISTANT" --draft-block "$DRAFT_BLOCK")

@@ -50,6 +50,26 @@ class ServeBackendStdlibTests(unittest.TestCase):
                 kv_cache_vram_mib=0,
             )
 
+        inv_cfg = serve_backend.EngineConfig(adaptive_split_k=True, fuse_gate_up=True, inv_shift=8, inv_compact=True)
+        inv_cmd = inv_cfg.build_command()
+        self.assertIn("--fuse-gate-up", inv_cmd)
+        self.assertIn("--inv-compact", inv_cmd)
+        self.assertEqual(inv_cmd[inv_cmd.index("--inv-shift") + 1], "8")
+        with self.assertRaisesRegex(ValueError, "fuse-gate-up"):
+            serve_backend.EngineConfig(fuse_gate_up=True)
+        with self.assertRaisesRegex(ValueError, "inv-compact"):
+            serve_backend.EngineConfig(inv_compact=True)
+        with self.assertRaisesRegex(ValueError, "inv-compact"):
+            serve_backend.EngineConfig(inv_compact=True, adaptive_split_k=True, kv_mode="q8")
+        with self.assertRaisesRegex(ValueError, "inv-shift"):
+            serve_backend.EngineConfig(inv_shift=10)
+
+        self.assertEqual(serve_backend.EngineConfig().ack_timeout_s, 30.0)
+        # token_ack enabled for text_stops with assistant even when spec_draft_sampling off (checked in serve_backend stream payload)
+        cfg2 = serve_backend.EngineConfig(assistant=Path("assistant.mi50"), spec_draft_sampling="off")
+        self.assertEqual(cfg2.spec_draft_sampling, "off")
+        self.assertIsNotNone(cfg2.assistant)
+
     def test_declarative_metrics_and_request_entry(self) -> None:
         cfg = serve_backend.EngineConfig(kv_cache_ram_mib=1024, kv_cache_vram_mib=256)
         metrics = serve_backend.MetricsSnapshot()

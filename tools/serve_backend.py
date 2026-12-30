@@ -52,6 +52,9 @@ class EngineConfig:
     warmup: bool = False
     no_graph: bool = False
     adaptive_split_k: bool = False
+    fuse_gate_up: bool = False
+    inv_shift: int | None = None
+    inv_compact: bool = False
     adapters_dir: Path = model_dir() / "adapters"
     adapter: str | None = None
     adapter_strength: float | None = None
@@ -63,6 +66,7 @@ class EngineConfig:
     draft_policy: str | None = None
     agent_checkpoints: bool = False
     cancel_timeout_s: float = 10.0
+    ack_timeout_s: float = 30.0
     kv_cache_tail_checkpoint: bool = False
     vision: Path | None = None
     vision_a8: bool = False
@@ -82,6 +86,12 @@ class EngineConfig:
             raise ValueError("--vision-max-tokens must be in 1..4096")
         if self.vision_a8 and (self.vision is None or not self.adaptive_split_k):
             raise ValueError("--vision-a8 requires --vision and --adaptive-split-k")
+        if self.fuse_gate_up and not self.adaptive_split_k:
+            raise ValueError("--fuse-gate-up requires --adaptive-split-k")
+        if self.inv_compact and (not self.adaptive_split_k or self.kv_mode != 'q4'):
+            raise ValueError("--inv-compact requires --adaptive-split-k and --kv-mode q4")
+        if self.inv_shift is not None and not 7 <= self.inv_shift <= 9:
+            raise ValueError("--inv-shift must be in 7..9")
         if self.agent_checkpoints:
             self.chunk = self.kv_cache_checkpoint_tokens = 512
             if not self.kv_cache_vram_mib and not self.kv_cache_ram_mib:
@@ -129,6 +139,12 @@ class EngineConfig:
             cmd.append("--no-graph")
         if self.adaptive_split_k:
             cmd.append("--adaptive-split-k")
+        if self.fuse_gate_up:
+            cmd.append("--fuse-gate-up")
+        if self.inv_shift is not None:
+            cmd.extend(["--inv-shift", str(self.inv_shift)])
+        if self.inv_compact:
+            cmd.append("--inv-compact")
         if self.adapter is not None:
             cmd.extend(["--adapters-dir", str(self.adapters_dir), "--adapter", self.adapter])
         if self.adapter_strength is not None:
@@ -782,7 +798,10 @@ class MuseServeBackend:
                     proc.wait(timeout=2.0)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-                    proc.wait(timeout=2.0)
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
 
         self._close_pipes(proc)
         event("engine_stop", pid=proc.pid, returncode=proc.returncode)
@@ -919,6 +938,7 @@ class MuseServeBackend:
             except subprocess.TimeoutExpired:
                 pass
         if proc is not None and proc.poll() is not None:
+            event("engine_stop", level=logging.WARNING, pid=proc.pid, returncode=proc.returncode, forced=True)
             self._close_pipes(proc)
 
     async def stream_generate(
@@ -969,7 +989,7 @@ class MuseServeBackend:
         }
 
         token_consumed = asyncio.Event()
-        if text_stops and self.config.assistant and self.config.spec_draft_sampling != "off":
+        if text_stops and (self.config.assistant or self.config.prompt_lookup):
             payload["token_ack"] = True
         if rgb:
             payload["rgb_frames"] = rgb.hex()
@@ -1021,7 +1041,7 @@ class MuseServeBackend:
                     return
 
                 self._active_runner = asyncio.current_task()
-                self.start()
+                await asyncio.to_thread(self.start)
                 with self._proc_lock:
                     proc = self._proc
                 if proc is None or proc.stdin is None or proc.stdout is None:
@@ -1279,15 +1299,25 @@ class MuseServeBackend:
                         if not client_cancelled.is_set():
                             out_q.put_nowait(("token", int(obj["token"])))
                         if obj.get("ack") and payload.get("token_ack"):
+                            ack_deadline = time.monotonic() + self.config.ack_timeout_s
                             while not client_cancelled.is_set() and self._cancel_sent_for != request_id:
+                                if time.monotonic() >= ack_deadline:
+                                    client_cancelled.set()
+                                    break
                                 try:
                                     await asyncio.wait_for(token_consumed.wait(), timeout=0.2)
                                     break
                                 except TimeoutError:
                                     continue
                             stop = client_cancelled.is_set() or self._cancel_sent_for == request_id
-                            proc.stdin.write("stop\n" if stop else "next\n")
-                            proc.stdin.flush()
+                            def _ack_write() -> None:
+                                try:
+                                    assert proc.stdin is not None
+                                    proc.stdin.write("stop\n" if stop else "next\n")
+                                    proc.stdin.flush()
+                                except (OSError, ValueError):
+                                    pass
+                            await asyncio.to_thread(_ack_write)
             except BackendError as exc:
                 self.metrics.requests_failed += 1
                 event("request_error", level=logging.ERROR, request_id=request_id,

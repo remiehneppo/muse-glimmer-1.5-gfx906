@@ -64,11 +64,12 @@ class DashboardTelemetry:
                 from . import mi50_telemetry
 
                 if not self._gpu_probe_done:
-                    self._gpu_probe_done = True
                     try:
                         self._gpu_dev = mi50_telemetry.find_mi50_card()
+                        self._gpu_probe_done = True
                     except FileNotFoundError:
                         self._gpu_dev = None
+                        self._gpu_probe_done = True
                 if self._gpu_dev is None:
                     self._gpu_cached = {"available": False}
                 else:

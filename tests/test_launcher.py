@@ -125,6 +125,12 @@ class LauncherTests(unittest.TestCase):
             self.assertNotIn("--assistant ", disabled)
             self.assertNotIn("--draft-block ", disabled)
             self.assertIn("--draft-block adaptive", launch("--spec-draft-sampling", "auto").stdout)
+            inv = launch("--fuse-gate-up", "--inv-shift", "7", "--inv-compact")
+            self.assertEqual(inv.returncode, 0, inv.stderr)
+            self.assertIn("--fuse-gate-up", inv.stdout)
+            self.assertIn("--inv-shift 7", inv.stdout)
+            self.assertIn("--inv-compact", inv.stdout)
+            self.assertEqual(launch("--inv-shift", "10").returncode, 2)
             env.update(MUSE_SPEC_DRAFT_SAMPLING="off", MUSE_DRAFT_BLOCK="8")
             override = launch().stdout
             self.assertIn("--spec-draft-sampling off", override)

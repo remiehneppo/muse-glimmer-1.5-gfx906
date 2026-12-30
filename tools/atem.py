@@ -535,7 +535,7 @@ def responses_input_to_messages(
     if messages and messages[0].get("_request_instructions"):
         messages.pop(0)
     if instructions:
-        if messages and messages[0].get("role") in ("system", "developer"):
+        if messages and messages[0].get("_request_instructions"):
             messages[0] = {
                 "role": "system",
                 "content": instructions,
@@ -766,14 +766,29 @@ def parse_atem_tool_calls(
     """Parse all `<atem:invoke>` blocks from an ATEM tool call message."""
     schemas = tool_schemas or {}
     calls: list[ParsedToolCall] = []
-    for inv in INVOKE_RE.finditer(text):
+    # Lookahead-safe regexes: only accept a closing tag when followed by
+    # another invoke/parameter tag, ATEM_CLOSE, or end-of-text, so literal
+    # closing tags inside parameter values are not prematurely truncated.
+    _CLOSE_PARAM = "</" + "atem:parameter>"
+    _CLOSE_INVOKE = "</" + "atem:invoke>"
+    _INVOKE_RE = re.compile(
+        r'<atem:invoke\s+name="([^"]+)"\s*>(.*?)'
+        + _CLOSE_INVOKE + r'(?=\s*(?:<atem:invoke\b|' + re.escape(ATEM_CLOSE) + r'|\Z))',
+        re.DOTALL,
+    )
+    _PARAM_RE = re.compile(
+        r'<atem:parameter\s+name="([^"]+)"\s*>(.*?)'
+        + _CLOSE_PARAM + r'(?=\s*(?:<atem:parameter\b|' + re.escape(_CLOSE_INVOKE) + r'|\Z))',
+        re.DOTALL,
+    )
+    for inv in _INVOKE_RE.finditer(text):
         name = html.unescape(inv.group(1)).strip()
         body = inv.group(2)
         schema = schemas.get(name) or {}
         props = schema.get("properties") if isinstance(schema, dict) else None
         props = props if isinstance(props, dict) else {}
         args: dict[str, Any] = {}
-        for param in PARAM_RE.finditer(body):
+        for param in _PARAM_RE.finditer(body):
             pname = html.unescape(param.group(1))
             pval = param.group(2)
             args[pname] = _coerce_param_value(pval, props.get(pname))
@@ -803,6 +818,10 @@ class AtemStreamParser:
         self._recipient = ""
         self._return_recipient = "user"
         self._buf = ""
+
+    @property
+    def in_reasoning(self) -> bool:
+        return self._state == "body" and self._recipient == "self"
 
     def feed(self, chunk: str) -> list[tuple[str, Any]]:
         if not chunk:
@@ -842,13 +861,31 @@ class AtemStreamParser:
                 self._buf = buf[len(tok) :]
                 return True
         if buf.startswith("assistant"):
-            after = buf[len("assistant") :]
+            after = buf[len("assistant"):]
             if not after:
-                if final:
-                    self._buf = ""
+                if not final:
+                    return False
+                self._state = "body"
+                self._recipient = "user"
+                return True
+            # Only strip when followed by `< |` or `to=` (possibly after
+            # whitespace). Plain text like "assistant to the manager" stays.
+            stripped_after = after.lstrip(" \t\r\n")
+            if stripped_after.startswith("<" + "|") or stripped_after.startswith("to="):
+                if stripped_after != after:
+                    self._buf = stripped_after
+                else:
+                    self._buf = after
+                return True
+            if not final and (
+                not stripped_after
+                or ("<" + "|").startswith(stripped_after)
+                or "to=".startswith(stripped_after)
+            ):
                 return False
             if after[0] in (" ", "\t", "\r", "\n"):
-                self._buf = after.lstrip(" \t\r\n")
+                self._state = "body"
+                self._recipient = "user"
                 return True
             if after.startswith("<"):
                 self._buf = after
@@ -876,7 +913,7 @@ class AtemStreamParser:
                 return False
             lt = buf.find("<")
             bad_lt = lt != -1 and not "<|message|>".startswith(buf[lt:])
-            if len(buf) <= 64 and "\n" not in buf and "\r" not in buf and not bad_lt:
+            if len(buf) <= 256 and "\n" not in buf and "\r" not in buf and not bad_lt:
                 return False
             self._state = "body"
             self._recipient = "user"
@@ -945,16 +982,8 @@ class AtemStreamParser:
                 self._buf = buf[cut:]
             return False
 
-        # Tool recipient body: buffer until stop marker or closing ATEM block.
+        # Tool recipient body: buffer until stop marker or final.
         idx, marker = _find_first_marker(buf, STOP_MARKERS)
-        close_idx = buf.find(ATEM_CLOSE)
-        if close_idx != -1 and (idx == -1 or close_idx < idx):
-            end_pos = close_idx + len(ATEM_CLOSE)
-            block = buf[:end_pos]
-            for call in parse_atem_tool_calls(block, self.tool_schemas):
-                events.append(("tool_call", call))
-            self._buf = buf[end_pos:]
-            return True
         if idx != -1 and marker is not None:
             block = buf[:idx]
             for call in parse_atem_tool_calls(block, self.tool_schemas):
@@ -976,13 +1005,21 @@ class AtemStreamParser:
         stop_idx, marker = _find_first_marker(buf, STOP_MARKERS)
         if close_idx != -1 and (stop_idx == -1 or close_idx < stop_idx):
             end_pos = close_idx + len(ATEM_CLOSE)
-            block = buf[:end_pos]
-            for call in parse_atem_tool_calls(block, self.tool_schemas):
-                events.append(("tool_call", call))
-            self._buf = buf[end_pos:]
-            self._state = "body"
-            self._recipient = self._return_recipient
-            return True
+            prefix = buf[:end_pos]
+            _cp = "</" + "atem:parameter>"
+            _ci = "</" + "atem:invoke>"
+            rest = buf[end_pos:].lstrip(" \t\r\n")
+            balanced = (prefix.count("<atem:invoke") > 0 and prefix.count("<atem:invoke") == prefix.count(_ci) and prefix.count("<atem:parameter") == prefix.count(_cp) and not (rest.startswith(_cp) or rest.startswith(_ci) or rest.startswith(ATEM_CLOSE)))
+            if balanced:
+                block = buf[:end_pos]
+                for call in parse_atem_tool_calls(block, self.tool_schemas):
+                    events.append(("tool_call", call))
+                self._buf = buf[end_pos:]
+                self._state = "body"
+                self._recipient = self._return_recipient
+                return True
+            if stop_idx == -1 and not final:
+                return False
         if stop_idx != -1 and marker is not None:
             block = buf[:stop_idx]
             for call in parse_atem_tool_calls(block, self.tool_schemas):
