@@ -223,7 +223,7 @@ __global__ void dflash_conv2_bf16_kernel(const uint16_t *x_bf16, const uint16_t 
     float k0 = round_bf16_dev(bf16_to_f32_dev(bk0[ch]) + bf16_to_f32_dev(k_proj_bf16[kp_base]));
     float k1 = round_bf16_dev(bf16_to_f32_dev(bk1[ch]) +
                               bf16_to_f32_dev(k_proj_bf16[kp_base + num_groups]));
-    out_bf16[size_t(tok) * hidden + ch] = f32_to_bf16_rtne(fmaf(x_prev, k1, x_cur * k0));
+    out_bf16[size_t(tok) * hidden + ch] = f32_to_bf16_rtne(x_cur * k0 + x_prev * k1);
 }
 
 // Bidirectional-in-block GQA attention (32 Q / 8 KV, head_dim = 128) with SWA-2048 ring context KV.
@@ -233,7 +233,8 @@ __global__ void dflash_attn_bf16_kernel(const uint16_t *q_bf16, const uint16_t *
                                         const uint16_t *v_ring_bf16, const uint16_t *k_draft_bf16,
                                         const uint16_t *v_draft_bf16, int ctx_len, int block_size,
                                         int window, unsigned num_q_heads, unsigned num_kv_heads,
-                                        float scale, uint16_t *out_bf16) {
+                                        unsigned v_draft_stride, float scale, uint16_t *out_bf16,
+                                        const int32_t *d_ctx_len = nullptr) {
     unsigned hq = blockIdx.x;
     unsigned tok = blockIdx.y;
     unsigned lane = threadIdx.x;
@@ -243,9 +244,11 @@ __global__ void dflash_attn_bf16_kernel(const uint16_t *q_bf16, const uint16_t *
     float q0 = bf16_to_f32_dev(q_bf16[q_off + lane]);
     float q1 = bf16_to_f32_dev(q_bf16[q_off + lane + 64u]);
 
-    int ctx_count = (ctx_len < window) ? ctx_len : window;
-    int ctx_start = ctx_len - ctx_count;
+    int cur_ctx = d_ctx_len ? d_ctx_len[0] : ctx_len;
+    int ctx_count = (cur_ctx < window) ? cur_ctx : window;
+    int ctx_start = cur_ctx - ctx_count;
     int total_keys = ctx_count + block_size;
+    unsigned vd_stride = v_draft_stride ? v_draft_stride : (num_kv_heads * 128u);
 
     float m_max = -FLT_MAX;
     float l_sum = 0.0f;
@@ -264,9 +267,8 @@ __global__ void dflash_attn_bf16_kernel(const uint16_t *q_bf16, const uint16_t *
             vp = v_ring_bf16 + kv_off;
         } else {
             int dt = t - ctx_count;
-            kv_off = (size_t(dt) * num_kv_heads + hkv) * 128u;
-            kp = k_draft_bf16 + kv_off;
-            vp = v_draft_bf16 + kv_off;
+            kp = k_draft_bf16 + (size_t(dt) * num_kv_heads + hkv) * 128u;
+            vp = v_draft_bf16 + size_t(dt) * vd_stride + size_t(hkv) * 128u;
         }
         float k0 = bf16_to_f32_dev(kp[lane]);
         float k1 = bf16_to_f32_dev(kp[lane + 64u]);
@@ -463,7 +465,7 @@ inline void launch_dflash_attn_bf16(hipStream_t stream, const uint16_t *q_bf16,
     }
     hipLaunchKernelGGL(dflash_attn_bf16_kernel, dim3(num_q_heads, block_size), dim3(64), 0, stream,
                        q_bf16, k_ring, v_ring, k_draft, v_draft, ctx_len, block_size, window,
-                       num_q_heads, num_kv_heads, scale, out_bf16);
+                       num_q_heads, num_kv_heads, v_draft_stride, scale, out_bf16, d_ctx_len);
 }
 
 // Paired-row BF16 SwiGLU (`gate_up` stores [gate_0, up_0, gate_1, up_1, ...]).
@@ -725,6 +727,7 @@ __global__ void dflash_selector_walk_kernel(const int32_t *cand_ids, const float
                     scores[lane] = expf((lane_score - peak) / samples->temperature);
                 }
             }
+            asm volatile("" ::: "memory");
             if (lane == 0u) {
                 if (samples) {
                     auto &q = samples->q[s];

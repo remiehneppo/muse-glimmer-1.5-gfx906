@@ -38,12 +38,13 @@ __global__ __launch_bounds__(256, 2) void flash(const float *q, const float *k, 
         }
 #pragma unroll
         for (int j=0; j<4; ++j) {
-            float s = base+lane<n ? score[j]*scale : -INFINITY;
+            float s = (base + lane < n && isfinite(score[j])) ? score[j] * scale : -INFINITY;
+            if (!isfinite(s)) s = -INFINITY;
             float mx = fmaxf(peaks[j], s);
             for (int d=16; d; d/=2) mx = fmaxf(mx,__shfl_xor(mx,d,32));
-            float prev = expf(peaks[j]-mx);
+            float prev = (peaks[j] == -INFINITY || !isfinite(mx)) ? 0.0f : expf(peaks[j] - mx);
             peaks[j] = mx;
-            score[j] = expf(s-mx);
+            score[j] = (s == -INFINITY || !isfinite(mx)) ? 0.0f : expf(s - mx);
             float sum = score[j];
             for (int d=16; d; d/=2) sum += __shfl_xor(sum,d,32);
             sums[j] = sums[j]*prev + sum;
@@ -69,7 +70,7 @@ __global__ __launch_bounds__(256, 2) void flash(const float *q, const float *k, 
         if (r<n) {
 #pragma unroll
             for (int z=0; z<3; ++z)
-                out[r*Width+channel+lane+32*z] = acc[j][z]/sums[j];
+                out[r*Width+channel+lane+32*z] = (sums[j] > 0.f && isfinite(sums[j])) ? (acc[j][z] / sums[j]) : 0.f;
         }
     }
 }

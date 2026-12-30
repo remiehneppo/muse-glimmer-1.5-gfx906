@@ -113,14 +113,19 @@ __global__ void rope(float *q, float *k, const int *order, int width) {
 __global__ void softmax(float *scores, int N) {
     float *p = scores + blockIdx.x * N;
     float mx = -INFINITY;
-    for (int i = threadIdx.x; i < N; i += 256) mx = fmaxf(mx, p[i]);
+    for (int i = threadIdx.x; i < N; i += 256) {
+        float v = p[i];
+        if (isfinite(v)) mx = fmaxf(mx, v);
+    }
     mx = reduce<true>(mx);
     float sum = 0;
     for (int i = threadIdx.x; i < N; i += 256) {
-        p[i] = expf(p[i] - mx);
+        float v = p[i];
+        p[i] = (isfinite(mx) && isfinite(v)) ? expf(v - mx) : 0.f;
         sum += p[i];
     }
-    float inv = 1.f / reduce(sum);
+    float total = reduce(sum);
+    float inv = (total > 0.f && isfinite(total)) ? (1.f / total) : 0.f;
     for (int i = threadIdx.x; i < N; i += 256) p[i] *= inv;
 }
 
@@ -153,6 +158,7 @@ class Encoder {
     static constexpr int first_a8 = 16;
     bool a8, adaptive;
     Buffer weights, scratch, images, rgb;
+    size_t weights_bytes = 0, scratch_bytes = 0, images_bytes = 0, mapping_bytes = 0, rgb_bytes = 0;
     rocblas_handle handle{};
     hipStream_t stream;
     struct Span { int start, count, offset; };
@@ -160,20 +166,30 @@ class Encoder {
     Buffer mapping;
     int reserved = 0, image_capacity = 0;
 
+    static void allocate_buf(Buffer &b, size_t &bytes, size_t n) {
+        bytes = 0;
+        b.allocate(n);
+        bytes = n;
+    }
+    static void release_buf(Buffer &b, size_t &bytes) {
+        if (b.ptr) { (void)hipFree(b.ptr); b.ptr = nullptr; }
+        bytes = 0;
+    }
+
     void reserve(int tokens, int total) {
         if (total > image_capacity) {
-            images.allocate(size_t(total)*L*sizeof(float));
+            image_capacity = 0;
+            allocate_buf(images, images_bytes, size_t(total) * L * sizeof(float));
             image_capacity = total;
         }
         if (tokens <= reserved) return;
-        int n = tokens * 4;
-        // Reuse the FFN buffer for bounded score slices. A8 scratch holds
-        // codes plus two FP32 parameters per 32 activations.
-        size_t wide = std::max(score_capacity,n*8960);
-        size_t work = std::max(L*4096,n*8960*5/16);
-        scratch.allocate(sizeof(float)*(5*n*D + wide + work));
-        mapping.allocate(2*n*sizeof(int));
-        rgb.allocate(tokens*token_bytes);
+        reserved = 0;
+        size_t n = size_t(tokens) * 4;
+        size_t wide = std::max<size_t>(score_capacity, n * 8960);
+        size_t work = std::max<size_t>(size_t(L) * 4096, n * 8960 * 5 / 16);
+        allocate_buf(scratch, scratch_bytes, sizeof(float) * (5 * n * D + wide + work));
+        allocate_buf(mapping, mapping_bytes, 2 * n * sizeof(int));
+        allocate_buf(rgb, rgb_bytes, size_t(tokens) * token_bytes);
         reserved = tokens;
     }
 
@@ -311,7 +327,9 @@ public:
         if (file.tensor_count() != 1109) throw std::runtime_error("invalid vision section count");
         const auto &end = *std::max_element(file.entries().begin(), file.entries().end(),
             [](const auto &a, const auto &b){return a.offset < b.offset;});
-        weights.allocate(end.offset + end.nbytes);
+        // Preserve container file offset layout so get() indexes
+        // directly by entry.offset.
+        allocate_buf(weights, weights_bytes, end.offset + end.nbytes);
         std::vector<uint8_t> host;
         for (const auto &entry : file.entries()) {
             host.resize(entry.nbytes);
@@ -348,28 +366,48 @@ public:
         }
 
         blas(rocblas_create_handle(&handle));
-        blas(rocblas_set_stream(handle, stream));
+        try {
+            blas(rocblas_set_stream(handle, stream));
+        } catch (...) {
+            rocblas_destroy_handle(handle);
+            handle = nullptr;
+            throw;
+        }
     }
     ~Encoder() { if (handle) rocblas_destroy_handle(handle); }
-    void clear() { spans.clear(); }
+    size_t vram_bytes() const { return weights_bytes + scratch_bytes + images_bytes + mapping_bytes + rgb_bytes; }
+    void clear() {
+        spans.clear();
+        if (scratch.ptr || images.ptr || mapping.ptr || rgb.ptr) {
+            (void)hipStreamSynchronize(stream);
+            release_buf(scratch, scratch_bytes);
+            release_buf(images, images_bytes);
+            release_buf(mapping, mapping_bytes);
+            release_buf(rgb, rgb_bytes);
+            reserved = 0;
+            image_capacity = 0;
+        }
+    }
     void prepare(std::span<const int> ids, const std::vector<uint8_t> &data) {
-        clear();
+        spans.clear();
         auto inputs = frames(data);
         int total = 0, largest = 0;
+        std::vector<Span> next_spans;
         for (int i=0; i<int(ids.size()); ++i) {
             if (ids[i]!=200092) continue;
-            if (spans.size() == inputs.size()) throw std::invalid_argument("missing image");
-            int count = inputs[spans.size()].tokens();
+            if (next_spans.size() == inputs.size()) throw std::invalid_argument("missing image");
+            int count = inputs[next_spans.size()].tokens();
             if (!i || i+count>=int(ids.size()) || ids[i-1]!=200080 || ids[i+count]!=200081 ||
                 !std::all_of(ids.begin()+i, ids.begin()+i+count, [](int id){return id==200092;}))
                 throw std::invalid_argument("invalid image span");
-            spans.push_back({i,count,total});
+            next_spans.push_back({i,count,total});
             total += count;
             largest = std::max(largest,count);
             i+=count-1;
         }
-        if (!total || spans.size()!=inputs.size()) throw std::invalid_argument("vision payload mismatch");
+        if (!total || next_spans.size()!=inputs.size()) throw std::invalid_argument("vision payload mismatch");
         reserve(largest,total);
+        spans = std::move(next_spans);
         for (size_t i=0; i<inputs.size(); ++i) {
             encode(inputs[i],images.as<float>()+spans[i].offset*L);
         }

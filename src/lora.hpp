@@ -6,9 +6,11 @@
 #include "hip_bench.hpp"
 #endif
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -434,9 +436,12 @@ inline ParsedLoraHost parse_peft_bytes(const uint8_t *data, size_t len, const st
                             ++i;
                             break;
                         }
+                        if (hdr[i] < '0' || hdr[i] > '9')
+                            throw std::runtime_error("expected uint in safetensors JSON");
+                        errno = 0;
                         char *endp = nullptr;
                         uint64_t v = std::strtoull(hdr.c_str() + i, &endp, 10);
-                        if (endp == hdr.c_str() + i)
+                        if (errno == ERANGE || endp == hdr.c_str() + i)
                             throw std::runtime_error("expected uint in safetensors JSON");
                         i = size_t(endp - hdr.c_str());
                         nums.push_back(v);
@@ -508,16 +513,21 @@ inline ParsedLoraHost load_lora_host(const std::filesystem::path &adapters_root,
     std::filesystem::path dir = adapters_root / name;
     auto w_bytes = detail_lora::read_exact_verified(dir / pin->weights_file, pin->weights_bytes,
                                                     pin->weights_sha256);
+    ParsedLoraHost out;
     if (name == "meepen") {
         auto cfg_bytes = detail_lora::read_exact_verified(dir / pin->config_file, pin->config_bytes,
                                                           pin->config_sha256);
         std::string cfg_str(cfg_bytes.begin(), cfg_bytes.end());
-        return detail_lora::parse_peft_bytes(w_bytes.data(), w_bytes.size(), cfg_str, name,
-                                             pin->revision, pin->weights_sha256);
+        out = detail_lora::parse_peft_bytes(w_bytes.data(), w_bytes.size(), cfg_str, name,
+                                            pin->revision, pin->weights_sha256);
+    } else {
+        out = detail_lora::parse_gguf_bytes(w_bytes.data(), w_bytes.size(), name, pin->revision,
+                                            pin->weights_sha256, pin->rank, pin->has_embed,
+                                            pin->alpha_key);
     }
-    return detail_lora::parse_gguf_bytes(w_bytes.data(), w_bytes.size(), name, pin->revision,
-                                         pin->weights_sha256, pin->rank, pin->has_embed,
-                                         pin->alpha_key);
+    if (pin->expected_alpha >= 0.0f && std::fabs(out.alpha - pin->expected_alpha) > 1e-6f)
+        throw std::runtime_error("LoRA alpha mismatch for " + name);
+    return out;
 }
 
 #ifdef __HIPCC__
