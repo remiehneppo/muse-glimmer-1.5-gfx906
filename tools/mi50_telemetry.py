@@ -24,6 +24,11 @@ DPM_RE = re.compile(r"^\s*(\d+):\s*(\d+)\s*[Mm][Hh][Zz]\s*(\*)?\s*$")
 RAS_RE = re.compile(r"^\s*(ue|ce)\s*:\s*(\d+)\s*$", re.IGNORECASE)
 
 
+class EccError(RuntimeError):
+    """Raised when RAS ECC counters are missing, incomplete, or nonzero."""
+    pass
+
+
 def _read_text(path: Path) -> str | None:
     try:
         return path.read_text(encoding="utf-8", errors="replace").strip()
@@ -77,9 +82,18 @@ def find_mi50_card(sysfs_root: Path = Path("/sys/class/drm"), card: str | None =
     if card is not None:
         candidate = Path(card)
         if not candidate.is_absolute():
+            if not re.fullmatch(r"card[0-9]+", card):
+                raise ValueError(f"invalid DRM card name: {card!r}")
             candidate = sysfs_root / card / "device"
         if not candidate.exists():
             raise FileNotFoundError(f"card device directory not found: {candidate}")
+        if not allow_fallback:
+            vendor = (_read_text(candidate / "vendor") or "").lower()
+            device = (_read_text(candidate / "device") or "").lower()
+            if vendor != MI50_VENDOR or device != MI50_DEVICE:
+                raise RuntimeError(
+                    f"card at {candidate} is not an AMD Instinct MI50 ({MI50_VENDOR}:{MI50_DEVICE})"
+                )
         return candidate
 
     candidates = sorted(sysfs_root.glob("card*/device"))
@@ -125,9 +139,20 @@ def ecc_clean(snapshot: dict[str, dict[str, int]]) -> bool:
     )
 
 
+def read_bad_pages(dev: Path) -> list[str]:
+    """Read ras/gpu_vram_bad_pages, returning non-empty stripped lines."""
+    path = dev / "ras" / "gpu_vram_bad_pages"
+    if not path.exists():
+        return []
+    text = _read_text(path)
+    if not text:
+        return []
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
 def require_clean_ecc(snapshot: dict[str, dict[str, int]]) -> None:
     if not ecc_clean(snapshot):
-        raise RuntimeError(f"missing, incomplete or nonzero RAS ECC counters: {snapshot}")
+        raise EccError(f"missing, incomplete or nonzero RAS ECC counters: {snapshot}")
 
 
 def compute_ecc_delta(
@@ -224,6 +249,7 @@ def inspect_device(sysfs_root: Path = Path("/sys/class/drm"), card: str | None =
     fclk_tbl, fclk_act = parse_dpm_table(_read_text(dev / "pp_dpm_fclk"))
     snap = sample_device(dev)
     ecc = read_ras_snapshot(dev)
+    bad_pages = read_bad_pages(dev)
     ecc_available = ecc_complete(ecc)
     return {
         "device_path": str(dev),
@@ -243,6 +269,8 @@ def inspect_device(sysfs_root: Path = Path("/sys/class/drm"), card: str | None =
         "ecc": ecc,
         "ecc_available": ecc_available,
         "ecc_clean": ecc_clean(ecc),
+        "bad_pages": bad_pages,
+        "bad_pages_count": len(bad_pages),
     }
 
 
@@ -309,6 +337,7 @@ def run_with_telemetry(
     card: str | None = None,
     env: dict[str, str] | None = None,
     check_ecc: bool = True,
+    timeout_s: float | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
     """Execute cmd while polling MI50 sysfs telemetry in a background thread."""
     dev = find_mi50_card(sysfs_root=sysfs_root, card=card)
@@ -330,7 +359,7 @@ def run_with_telemetry(
     t0 = time.monotonic()
     thread.start()
     try:
-        proc = subprocess.run(cmd, env=run_env, text=True, capture_output=True, check=False)
+        proc = subprocess.run(cmd, env=run_env, text=True, capture_output=True, check=False, timeout=timeout_s)
     finally:
         duration_s = time.monotonic() - t0
         stop_event.set()
@@ -358,42 +387,51 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("cmd", nargs=argparse.REMAINDER, help="command after --")
     args = parser.parse_args(argv)
 
-    if args.inspect:
-        report = inspect_device(sysfs_root=args.sysfs_root, card=args.card)
-        text = json.dumps(report, indent=2)
+    try:
+        if args.inspect:
+            report = inspect_device(sysfs_root=args.sysfs_root, card=args.card)
+            text = json.dumps(report, indent=2)
+            if args.out is not None:
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                args.out.write_text(text + "\n", encoding="utf-8")
+            print(text)
+            if args.require_clean_ecc and (not report["ecc_available"] or not report["ecc_clean"]):
+                return 2
+            return 0
+
+        cmd = list(args.cmd)
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        if not cmd:
+            parser.error("provide --inspect or a command after --")
+
+        proc, summary = run_with_telemetry(
+            cmd,
+            interval_ms=args.interval_ms,
+            tokens=args.tokens,
+            sysfs_root=args.sysfs_root,
+            card=args.card,
+        )
+        text = json.dumps(summary, indent=2)
         if args.out is not None:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(text + "\n", encoding="utf-8")
         print(text)
-        if args.require_clean_ecc and (not report["ecc_available"] or not report["ecc_clean"]):
+        if not summary["ecc_ok"]:
+            sys.stderr.write("mi50_telemetry: missing or nonzero ECC counters\n")
             return 2
+        if proc.returncode != 0:
+            sys.stderr.write(proc.stderr)
+            return proc.returncode
         return 0
-
-    cmd = list(args.cmd)
-    if cmd and cmd[0] == "--":
-        cmd = cmd[1:]
-    if not cmd:
-        parser.error("provide --inspect or a command after --")
-
-    proc, summary = run_with_telemetry(
-        cmd,
-        interval_ms=args.interval_ms,
-        tokens=args.tokens,
-        sysfs_root=args.sysfs_root,
-        card=args.card,
-    )
-    text = json.dumps(summary, indent=2)
-    if args.out is not None:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(text + "\n", encoding="utf-8")
-    print(text)
-    if not summary["ecc_ok"]:
-        sys.stderr.write("mi50_telemetry: missing or nonzero ECC counters\n")
-        return 2
-    if proc.returncode != 0:
-        sys.stderr.write(proc.stderr)
-        return proc.returncode
-    return 0
+    except (RuntimeError, FileNotFoundError, ValueError) as exc:
+        err_payload = {"ok": False, "error": str(exc)}
+        text = json.dumps(err_payload, indent=2)
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(text + "\n", encoding="utf-8")
+        print(text)
+        return 2 if isinstance(exc, EccError) else 1
 
 
 if __name__ == "__main__":

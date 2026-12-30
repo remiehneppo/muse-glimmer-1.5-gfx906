@@ -8,7 +8,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1] / "docs"
 MARKER = "<!-- progress -->"
 OPTIONAL = {"P5", "P6", "P7"}
-OPTIMIZATION = {"P8", "P9", "P10", "P11", "P12", "P13", "P14", "P15", "P16", "P17", "P18", "P19", "P20"}
+
+
+def _phase_number(phase):
+    match = re.fullmatch(r"P(\d+)[a-z]?", phase)
+    if not match:
+        raise ValueError(f"invalid phase: {phase}")
+    return int(match.group(1))
+
+
+def _is_optimization(phase):
+    return _phase_number(phase) >= 8
 
 
 @dataclass
@@ -92,7 +102,7 @@ def dashboard(phases, known):
             "|---|---:|---:|---|"]
     groups = {"target": [], "optional": [], "opt": []}
     for phase, (path, title, items) in phases.items():
-        bucket = "opt" if phase in OPTIMIZATION else ("optional" if phase in OPTIONAL else "target")
+        bucket = "opt" if _is_optimization(phase) else ("optional" if phase in OPTIONAL else "target")
         groups[bucket].extend(items)
         ready = [f"[{t.key}]({path.name}#{t.key.lower()})" for t in items
                  if not t.done and not reason(t, known)]
@@ -100,7 +110,7 @@ def dashboard(phases, known):
         rows.append(f"| [{phase} · {title}]({path.name}) | {done} | {steps} | {', '.join(ready) or '—'} |")
     summary_groups = [("target", "Target P0–P4"), ("optional", "Tùy chọn P5–P7")]
     if groups["opt"]:
-        last = max((int(phase[1:]) for phase in phases if phase in OPTIMIZATION))
+        last = max(_phase_number(phase) for phase in phases if _is_optimization(phase))
         summary_groups.append(("opt", f"Tối ưu MI50 P8–P{last}"))
     for key, label in summary_groups:
         done, steps = totals(groups[key])

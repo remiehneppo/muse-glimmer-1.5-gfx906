@@ -88,3 +88,18 @@ Phụ thuộc: P0-01
         table = progress.dashboard(phases, known)
         self.assertIn("**Tối ưu MI50 P8–P14** | **0/3** | **0/3**", table)
         self.assertIn("**Target P0–P4** | **0/2** | **1/3**", table)
+
+    def test_future_optimization_phase_p21(self):
+        (self.root / "IMPLEMENTATION_PLAN.md").write_text(
+            "| P0 · Test |\n| P8 · Decode |\n| P21 · Future |\n"
+        )
+        (self.root / "tickets" / "P8-decode.md").write_text(
+            "# P8 · Decode\n## P8-01\n**Opt A**\nPhụ thuộc: P0-01\n- [ ] Step\n"
+        )
+        (self.root / "tickets" / "P21-future.md").write_text(
+            "# P21 · Future\n## P21-01\n**Future**\nPhụ thuộc: P8-01\n- [ ] Step\n"
+        )
+        phases, known = progress.load(self.root)
+        table = progress.dashboard(phases, known)
+        self.assertIn("**Tối ưu MI50 P8–P21** | **0/2** | **0/2**", table)
+        self.assertIn("**Target P0–P4** | **0/2** | **1/3**", table)

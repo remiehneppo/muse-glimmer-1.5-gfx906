@@ -59,7 +59,7 @@ class LauncherTests(unittest.TestCase):
             for name, command in (
                 ("tailscale", "echo 100.64.1.2"),
                 ("awk", "echo 65536 6144"),
-                ("python", "echo 32768 32000"),
+                ("python", 'if [ "${1:-}" = "tools/model_dir.py" ]; then echo "$MUSE_MODEL_DIR"; else echo 32768 32000; fi'),
             ):
                 script = root / name
                 script.write_text("#!/bin/sh\n" + command + "\n")

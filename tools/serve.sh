@@ -108,8 +108,9 @@ Sessions and KV cache
   --checkpoint-tokens N       Intermediate checkpoint interval (default: 32768)
   --tail-checkpoint           Also checkpoint before the last prefill chunk
   --fuse-gate-up              Fuse gate/up projection with SwiGLU
-  --inv-shift N               Inverse shift for quantized scales (7, 8 or 9)
-  --inv-compact               Use compact inverse representation
+  --inv-shift N               Invariant Octave Segment split count (2^N Global Q4
+                              attention splits for pos >= 16384; 7, 8 or 9)
+  --inv-compact               Compact empty leading Wave64 tiles per octave
 
   Use distinct X-Session-Id or prompt_cache_key values for prefix reuse.
 
@@ -234,12 +235,6 @@ if [[ "$HOST" == "tailscale" ]]; then
 fi
 
 # --- Pre-flight file checks ---
-MODEL_DIR=$(python3 tools/model_dir.py)
-MODEL="${MUSE_MODEL:-$MODEL_DIR/glimmer-target.mi50}"
-ASSISTANT="${MUSE_ASSISTANT:-$MODEL_DIR/glimmer-assistant.mi50}"
-VISION="${MUSE_VISION:-$MODEL_DIR/glimmer-vision.mi50}"
-ADAPTERS_DIR="${MUSE_ADAPTERS_DIR:-$MODEL_DIR/adapters}"
-
 require_file() {
     if [[ ! -e "$1" ]]; then
         echo "ERROR: missing required file: $1" >&2
@@ -247,8 +242,14 @@ require_file() {
     fi
 }
 
-require_file "$BINARY"
 require_file "$PYTHON_BIN"
+MODEL_DIR=$("$PYTHON_BIN" tools/model_dir.py)
+MODEL="${MUSE_MODEL:-$MODEL_DIR/glimmer-target.mi50}"
+ASSISTANT="${MUSE_ASSISTANT:-$MODEL_DIR/glimmer-assistant.mi50}"
+VISION="${MUSE_VISION:-$MODEL_DIR/glimmer-vision.mi50}"
+ADAPTERS_DIR="${MUSE_ADAPTERS_DIR:-$MODEL_DIR/adapters}"
+
+require_file "$BINARY"
 require_file "$MODEL"
 if [[ "$USE_VISION" -eq 1 ]]; then
     require_file "$VISION"

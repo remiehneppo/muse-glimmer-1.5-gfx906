@@ -94,10 +94,24 @@ class VerifyOptimizationGatesTests(unittest.TestCase):
         def meta(name, spill):
             return f"amdhsa.kernels:\n  - .name: {name}\n    .private_segment_fixed_size: 0\n    .sgpr_spill_count: {spill}\n    .vgpr_spill_count: 0\n    .uses_dynamic_stack: false\n    .wavefront_size: 64\n"
         with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / "a.metadata").write_text(meta("attention_splitk_reduce_long", 4))
+            (Path(tmp) / "gemm.metadata").write_text(meta("small_m_gemmILj16E", 65))
             self.assertTrue(vog.audit_isa_dir(Path(tmp))["ok"])
-            (Path(tmp) / "a.metadata").write_text(meta("other_kernel", 10))
+            (Path(tmp) / "gemm.metadata").write_text(meta("small_m_gemmILj16E", 66))
             self.assertFalse(vog.audit_isa_dir(Path(tmp))["ok"])
+            (Path(tmp) / "gemm.metadata").unlink()
+            (Path(tmp) / "muse_run.metadata").write_text(meta("small_m_gemmILj16E", 1))
+            self.assertFalse(vog.audit_isa_dir(Path(tmp))["ok"])
+            (Path(tmp) / "muse_run.metadata").write_text(meta("attention_splitk_reduce_long", 4))
+            self.assertFalse(vog.audit_isa_dir(Path(tmp))["ok"])
+            (Path(tmp) / "muse_run.metadata").write_text(meta("other_kernel", 10))
+            self.assertFalse(vog.audit_isa_dir(Path(tmp))["ok"])
+
+    def test_expected_isa_units(self):
+        expected = ("probe", "unpack", "norm", "swiglu", "gemm", "w4a16", "lm_head", "attention", "kv_q4", "muse_run", "spec_sampling", "bench_dflash_context", "bench_vision")
+        self.assertEqual(len(expected), 13)
+        for unit in expected:
+            self.assertIn(unit, vog.EXPECTED_ISA_UNITS)
+        self.assertEqual(tuple(vog.EXPECTED_ISA_UNITS), expected)
 
     def test_check_sdc_determinism(self):
         ok, hashes = vog.check_sdc_determinism(["1,2,3", "1,2,3", "1,2,3"])

@@ -13,10 +13,13 @@ from pathlib import Path
 from typing import Any
 
 from . import mi50_telemetry
+from .model_dir import model_dir
 
 FIELD_RE = re.compile(r"^\s*\.([a-z_]+):\s*(.+?)\s*$")
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+EXPECTED_ISA_UNITS = ("probe", "unpack", "norm", "swiglu", "gemm", "w4a16", "lm_head", "attention", "kv_q4", "muse_run", "spec_sampling", "bench_dflash_context", "bench_vision")
 
 
 def occupancy_waves_per_cu(vgpr_count: int) -> int:
@@ -112,8 +115,8 @@ def audit_isa_dir(isa_dir: Path, required_units: tuple[str, ...] = ()) -> dict[s
                 violations.append({"unit": unit, "kernel": k["name"], "reason": "sgpr_spill_count missing"})
             elif sgpr_spill > 0:
                 allowed = (
-                    "attention_splitk_reduce_long" in k["name"] and sgpr_spill <= 4
-                ) or ("small_m_gemmILj16E" in k["name"] and sgpr_spill <= 65)
+                    unit == "gemm" and "small_m_gemmILj16E" in k["name"] and sgpr_spill <= 65
+                )
                 if not allowed:
                     violations.append({"unit": unit, "kernel": k["name"], "reason": f"sgpr_spill={sgpr_spill}"})
             if dyn_stack is None:
@@ -173,7 +176,7 @@ def run_host_profile(build_dir: Path, env: dict[str, str]) -> dict[str, Any]:
 def run_isa_profile(build_dir: Path, env: dict[str, str]) -> dict[str, Any]:
     isa_dir = build_dir / "isa"
     shell_step = _run_step("check-isa", [str(REPO_ROOT / "tools/check-isa.sh"), str(isa_dir)], env, cwd=REPO_ROOT)
-    audit = audit_isa_dir(isa_dir, required_units=("muse_run",)) if shell_step["ok"] else {"ok": False, "violations": []}
+    audit = audit_isa_dir(isa_dir, required_units=EXPECTED_ISA_UNITS) if shell_step["ok"] else {"ok": False, "violations": []}
     return {
         "profile": "isa",
         "ok": shell_step["ok"] and bool(audit["ok"]),
@@ -286,7 +289,7 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
     )
     parser.add_argument("--build-dir", type=Path, default=Path("build-native-hip"))
-    parser.add_argument("--model", type=Path, default=Path(".local/glimmer-target.mi50"))
+    parser.add_argument("--model", type=Path, default=model_dir() / "glimmer-target.mi50")
     parser.add_argument("--loops", type=int, default=5)
     parser.add_argument("--max-tokens", type=int, default=32)
     parser.add_argument("--out", type=Path, default=None)

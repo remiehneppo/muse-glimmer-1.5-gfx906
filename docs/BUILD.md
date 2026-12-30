@@ -406,6 +406,13 @@ Các thông điệp JSONL hợp lệ trên `stdin` (mỗi dòng 1 đối tượn
 {"clear_cache":"all"}
 ```
 
+Các trường tuỳ chọn trong yêu cầu JSONL:
+
+- `top_k`, `top_p`, `seed`: tham số sampling theo từng request.
+- `token_ack`: khi `stream: true`, yêu cầu client gửi phản hồi `next` hoặc `stop` sau mỗi dòng token có `ack: true`.
+- `trace_layers`: bật/tắt ghi nhận thời gian GPU từng layer cho request hiện tại.
+- `rgb_frames`: chuỗi hex dữ liệu khung ảnh RGB đóng khung gửi kèm prompt khi bật `--vision`.
+
 Khi `stream: true`, `stdout` phát từng dòng `{"token": <id>, "request_id": "..."}` và kết thúc bằng 1 bản ghi JSON tổng kết chứa `out_ids`, `ttft_ms`, `prefill_tokens_run`, `cached_tokens`, `decode_tok_s`, `vram_hits`, `ram_hits`, `dflash_*` (nếu bật `--assistant`). Gửi tín hiệu `SIGUSR1` tới PID `muse-run` để hủy lượt đang chạy một cách an toàn mà không làm lệch luồng JSONL.
 
 ---

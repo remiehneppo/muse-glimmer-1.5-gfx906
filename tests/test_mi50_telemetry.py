@@ -155,6 +155,65 @@ class Mi50TelemetryTests(unittest.TestCase):
             self.assertTrue(res["ecc_ok"])
             self.assertEqual(res["tokens"], 16)
 
+    def test_card_path_traversal_and_non_mi50_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev = self._build_mock_sysfs(root)
+            for card in ("../card0", "card0/../../etc", "foo/bar"):
+                with self.subTest(card=card):
+                    with self.assertRaises(ValueError):
+                        tel.find_mi50_card(sysfs_root=root, card=card)
+            (dev / "vendor").write_text("0x1234\n")
+            (dev / "device").write_text("0x5678\n")
+            with self.assertRaises(RuntimeError):
+                tel.find_mi50_card(sysfs_root=root, card="card0")
+            self.assertEqual(
+                tel.find_mi50_card(sysfs_root=root, card="card0", allow_fallback=True),
+                dev,
+            )
+
+    def test_bad_pages_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev = self._build_mock_sysfs(root)
+            snap = tel.inspect_device(sysfs_root=root)
+            self.assertEqual(snap["bad_pages_count"], 0)
+            self.assertEqual(snap["bad_pages"], [])
+            (dev / "ras" / "gpu_vram_bad_pages").write_text(
+                "0x00001000 : 0x00001000 : R\n0x00002000 : 0x00002000 : R\n"
+            )
+            snap = tel.inspect_device(sysfs_root=root)
+            self.assertEqual(snap["bad_pages_count"], 2)
+            self.assertEqual(
+                snap["bad_pages"],
+                ["0x00001000 : 0x00001000 : R", "0x00002000 : 0x00002000 : R"],
+            )
+            self.assertTrue(snap["ecc_clean"])
+
+    def test_cli_ecc_error_returns_exit_code_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._build_mock_sysfs(root, umc_ue=1)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = tel.main(
+                    [
+                        "--sysfs-root",
+                        str(root),
+                        "--out",
+                        str(root / "err.json"),
+                        "--",
+                        sys.executable,
+                        "-c",
+                        "print(1)",
+                    ]
+                )
+            self.assertEqual(rc, 2)
+            data = json.loads(buf.getvalue())
+            self.assertFalse(data["ok"])
+            self.assertIn("ECC", data["error"])
+            self.assertEqual(json.loads((root / "err.json").read_text()), data)
+
 
 if __name__ == "__main__":
     unittest.main()

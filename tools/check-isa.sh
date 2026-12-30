@@ -18,18 +18,23 @@ for unit in probe unpack norm swiglu gemm w4a16 lm_head attention kv_q4 muse_run
     if [[ $unit == bench_vision ]]; then source_file="tools/bench_vision.hip.cpp"; fi
     stem="$out/$unit"
     flags=()
+    if [[ $unit == spec_sampling ]]; then
+        flags+=(-UNDEBUG)
+    else
+        flags+=(-DNDEBUG)
+    fi
     if [[ $unit != probe && $unit != unpack ]]; then
         flags+=(-ffp-contract=off)
     fi
     if [[ $unit == gemm || $unit == w4a16 || $unit == lm_head || $unit == muse_run || $unit == bench_dflash_context || $unit == bench_vision ]]; then
-        flags+=(-ffp-contract=off "-DMUSE_REVISION=\"$revision\"")
+        flags+=("-DMUSE_REVISION=\"$revision\"")
     fi
     "$R/lib/llvm/bin/clang++" --rocm-path="$R" --offload-arch=gfx906 -O3 -std=gnu++20 \
         "${flags[@]}" -Isrc -x hip --offload-device-only --no-gpu-bundle-output "$source_file" -o "$stem.hsaco"
     "$R/lib/llvm/bin/llvm-readelf" -hn "$stem.hsaco" > "$stem.metadata"
     "$R/lib/llvm/bin/llvm-objdump" -d "$stem.hsaco" > "$stem.isa"
     grep -Eq 'Flags:.*gfx906' "$stem.metadata"
-    awk '/\.name:/ {kernel = $2}
+    awk -v unit="$unit" '/\.name:/ {kernel = $2}
          /\.wavefront_size:/ {if ($2 != 64) exit 1; ++waves}
          /\.private_segment_fixed_size:/ {
              ++sizes
@@ -47,13 +52,14 @@ for unit in probe unpack norm swiglu gemm w4a16 lm_head attention kv_q4 muse_run
              ++sgpr_spills
              if ($2 != 0) {
                  allowed = 0
-                 if (index(kernel, "attention_splitk_reduce_long") && $2 <= 4) allowed = 1
-                 if (index(kernel, "small_m_gemmILj16E") && $2 <= 65) allowed = 1
+                 if (unit == "gemm" && index(kernel, "small_m_gemmILj16E") && $2 <= 65) allowed = 1
                  if (!allowed) {print FILENAME, kernel, "sgpr_spill_count:", $2; exit 1}
+                 ++allowlisted_sgpr
              }
          }
          END {if (!waves || sizes != waves || dyn_stacks != waves || vgpr_spills != waves || sgpr_spills != waves) exit 1;
-              print FILENAME, waves, "Wave64 kernels, zero spill"}' "$stem.metadata"
+              if (allowlisted_sgpr > 0) print FILENAME, waves, "Wave64 kernels, zero VGPR spill (" allowlisted_sgpr " allowlisted SGPR " (allowlisted_sgpr == 1 ? "spill" : "spills") ")";
+              else print FILENAME, waves, "Wave64 kernels, zero spill"}' "$stem.metadata"
 done
 for pat in 'gemm_prefill' 'w4a16_splitg_fdot2' 'topk_stage1' '6vision7gemm_a8' '6vision5flash'; do
     grep -q "$pat" "$out/muse_run.metadata"
