@@ -381,16 +381,39 @@ void test_auto_calibration_isolation() {
 void test_sampled_blocks() {
     DraftCosts costs;
     costs.observe(2048, {}, 10);
+    auto choose = [&](int remaining) {
+        return costs.choose(2048, 0, true, 16, DraftSampling::Auto, remaining);
+    };
     for (int block : {4, 8, 16}) {
-        for (auto src : {DraftSource::Assistant, DraftSource::Probabilistic}) {
-            auto c = costs.choose(2048, 0, true, 16, DraftSampling::Auto);
-            assert((c == DraftChoice{src, block}));
-            costs.observe(2048, c, src == DraftSource::Probabilistic && block == 8 ? 5 : 8);
+        for (int i = 0; i < 4; ++i) {
+            auto c = choose(256);
+            assert((c == DraftChoice{DraftSource::Probabilistic, block}));
+            costs.observe(2048, c, 20, block, true);
         }
     }
-    assert((costs.choose(2048, 0, true, 16, DraftSampling::Auto) ==
-            DraftChoice{DraftSource::Probabilistic, 8}));
+    assert(choose(17).block == 4);
+    assert(choose(64).block == 8);
+    assert(choose(256).block == 16);
     assert(costs.choose(65536, 0, true, 16, DraftSampling::Auto).block == 1);
+    DraftCosts variable;
+    variable.observe(0, {}, 10);
+    for (int n : {1, 1, 4, 4})
+        variable.observe(0, {DraftSource::Probabilistic, 4}, 20, n, true);
+    // 80 ms for 10 tokens beats 10 ms/token despite two early misses.
+    assert((variable.choose(0, 0, true, 16, DraftSampling::Auto) ==
+            DraftChoice{DraftSource::Probabilistic, 4}));
+    DraftCosts slow;
+    slow.observe(0, {}, 10);
+    for (int i = 0; i < 7; ++i) {
+        auto c = slow.choose(0, 0, true, 16, DraftSampling::Auto);
+        assert(c.block == 4);
+        slow.observe(0, c, 20, 1, true);
+    }
+    for (int i = 0; i < 16; ++i) {
+        assert(slow.choose(0, 0, true, 16, DraftSampling::Auto).block == 1);
+        slow.observe(0, {}, 10, 1, true);
+    }
+    assert(slow.choose(0, 0, true, 16, DraftSampling::Auto).block == 4);
     for (int block : {4, 8, 16}) {
         for (int matches = 0; matches < block; ++matches) {
             FakeSpeculativeDriver driver;

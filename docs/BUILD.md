@@ -171,15 +171,19 @@ build-native-hip/muse-run --vram-matrix --chunk 512 --kv-cache-vram-mib 4096
 
 > **Lưu ý chung cho mọi lệnh GPU:** Luôn chạy `unset HSA_OVERRIDE_GFX_VERSION` trong shell hiện tại. Trên cùng một card MI50 chỉ chạy **một** tiến trình `muse-run` / `tools.server` tại một thời điểm (không đặt `--workers > 1` ở Uvicorn).
 
-Preset `tools/serve-256k-subagents.sh` bật LoRA `mrfakename` ở mức 0,75. Có thể dùng `--no-lora` để chạy target gốc. CLI và `tools.server` chạy riêng chỉ nạp LoRA khi chỉ định `--adapter`. Preset Tailscale cần `MUSE_API_KEYS` hoặc `--api-keys-file`. Chỉ chọn `--allow-anonymous` tường minh khi chấp nhận dùng chung workspace. L2 được giới hạn theo MemAvailable sau khi chừa 4 GiB cho hệ thống, có thể giảm về 0.
+Preset `tools/serve.sh` bật LoRA `mrfakename` ở mức 0,75. Có thể dùng `--no-lora` để chạy target gốc. CLI và `tools.server` chạy riêng chỉ nạp LoRA khi chỉ định `--adapter`. Preset Tailscale cần `MUSE_API_KEYS` hoặc `--api-keys-file`. Chỉ chọn `--allow-anonymous` tường minh khi chấp nhận dùng chung workspace. L2 được giới hạn theo MemAvailable sau khi chừa 4 GiB cho hệ thống, có thể giảm về 0.
 
 Theo [khuyến nghị của Meta](https://dev.meta.ai/docs/muse-glimmer/settings), `muse-run` khi sinh văn bản thông thường, `muse-run --serve`, `tools.chat` và `tools.server` mặc định dùng `--temp 1.0 --top-k 64 --top-p 0.95`. Hai API nhận `temperature`, `top_k` và `top_p` theo từng request. Giao thức JSONL của `muse-run --serve` dùng khóa `temp` thay cho `temperature`.
 
-Để dùng DFlash-2 khi đã nạp assistant, đặt `temperature=0` trong request hoặc khởi động server với `--temp 0`. Với sampling mặc định, server sinh bằng target. Khi chạy trực tiếp một lượt với `--assistant` hoặc `--prompt-lookup`, đo bằng `--bench` hoặc chạy đối chứng greedy, CLI vẫn mặc định dùng `--temp 0`.
+Để dùng DFlash-2 khi đã nạp assistant, đặt `temperature=0` trong request hoặc khởi động server với `--temp 0`. Khi gọi trực tiếp `tools.server`, sampling mặc định dùng target. Khi chạy trực tiếp một lượt với `--assistant` hoặc `--prompt-lookup`, đo bằng `--bench` hoặc chạy đối chứng greedy, CLI vẫn mặc định dùng `--temp 0`.
+
+#### Chọn dung lượng context
+
+`tools/serve.sh --host 127.0.0.1 --context-size 128K` đặt tổng ngân sách prompt và đầu ra là 131.072 token. Có thể dùng `--ctx-size` hoặc `--capacity` thay cho `--context-size`. Tham số dòng lệnh ưu tiên hơn `MUSE_CAPACITY`. Mặc định là 256K, tối đa 1M (1.048.576 token), tối thiểu bằng `MUSE_CHUNK` (mặc định 512). Dùng `--dry-run` để xem ước tính VRAM trước khi chạy. Dung lượng thực tế phụ thuộc bộ nhớ trống.
 
 #### Thử nghiệm sampling DFlash-2 (P20)
 
-Cả CLI, gateway và `tools/serve-256k-subagents.sh` nhận `--spec-draft-sampling`. Giữ `off` để chỉ dùng DFlash-2 cho greedy. Chọn `greedy` để đối chiếu Sample-and-Match, `probabilistic` để lấy mẫu có hiệu chỉnh hoặc `auto` để đo chi phí và tự chọn. Ảnh, Top-K bằng 0 hoặc lớn hơn 64 và assistant lệch context dùng target. Top-K bằng 1 vẫn là greedy.
+Cả CLI, gateway và `tools/serve.sh` nhận `--spec-draft-sampling`. Giữ `off` để chỉ dùng DFlash-2 cho greedy. Chọn `greedy` để đối chiếu Sample-and-Match, `probabilistic` để lấy mẫu có hiệu chỉnh hoặc `auto` để đo chi phí và tự chọn. Ảnh, Top-K bằng 0 hoặc lớn hơn 64 và assistant lệch context dùng target. Top-K bằng 1 vẫn là greedy.
 
 ```bash
 unset HSA_OVERRIDE_GFX_VERSION
@@ -193,7 +197,9 @@ build-native-hip/muse-run --model "$MODEL_DIR/glimmer-target.mi50" \
 build-native-hip/spec-sampling-test
 ```
 
-Đối chiếu ID trên lịch cố định bằng cách bỏ `--assistant` và giữ seed. Chỉ bật `--profile-draft` khi cần thời gian GPU từng pha. Request có trace hoặc profile dùng số đo Auto riêng và giữ nguyên hiệu chỉnh của các request thường. Khi đo throughput, tắt trace và profile. Với preset 256K, truyền `--spec-draft-sampling auto --draft-block adaptive --temp 1 --top-k 64 --top-p 0.95`. Cấu hình Pi giữ nguyên. Xem [báo cáo P20](results/mi50-p20.md).
+Đối chiếu ID trên lịch cố định bằng cách bỏ `--assistant` và giữ seed. Chỉ bật `--profile-draft` khi cần thời gian GPU từng pha. Request có trace hoặc profile dùng số đo Auto riêng và giữ nguyên hiệu chỉnh của các request thường. Khi đo throughput, tắt trace và profile. Preset `tools/serve.sh` mặc định dùng `--spec-draft-sampling probabilistic --draft-block 4 --temp 1 --top-k 64 --top-p 0.95 --seed 906` theo [kết quả 256K](results/mi50-dflash-auto.md). Chế độ này có thể chậm hơn target ở context ngắn và sinh chuỗi khác với cùng seed. Với tải hỗn hợp, dùng `--spec-draft-sampling auto`. Khi chưa chỉ định block, các chế độ ngoài probabilistic dùng `adaptive`. Dùng `--no-assistant` để tắt hẳn DFlash-2. Cấu hình Pi giữ nguyên. Xem [báo cáo P20](results/mi50-p20.md).
+
+Khi kiểm tra DFlash, xem `draft_source`, `spec_fallback_reason`, `verified_emitted`, `standalone_tokens` và `tokens_per_cycle` trong JSONL hoặc metrics của lượt cuối. Hai bộ đếm token loại trừ token đầu. `dflash_mean_tokens_per_cycle` giữ cách tính cũ gồm cả bước đơn, còn dashboard hiển thị `tokens_per_cycle` chỉ tính token từ verify. `muse_dflash_active` yêu cầu có vòng verify của assistant. Các chỉ số DFlash trên gateway được đặt về 0 khi lượt mới không chạy assistant. Xem [đối chứng Auto và benchmark snapshot](results/mi50-dflash-auto.md) trước khi chọn cấu hình.
 
 JSONL trả `spec_sampling_mode`, `spec_fallback_reason`, `accepted_tokens`, `rejected_tokens`, `tokens_per_cycle` và `spec_ms_per_token`. Các thời gian chưa đo (kể cả `verify_ms`) và `spec_speedup` khi thiếu đối chứng có giá trị `null`. Với stop dạng văn bản, gateway có thể gửi `token_ack:true` trong request streaming. Khi nhận dòng token có `ack:true`, client phải trả một dòng `next` hoặc `stop` để kết thúc đúng tại token vừa nhận.
 

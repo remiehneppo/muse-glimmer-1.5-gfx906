@@ -129,6 +129,19 @@ int main(int argc, char **argv) {
                 throw std::runtime_error("missing 16 FP32 rows");
         }
         x.put(logits.data(), logits.size());
+        // Compare every candidate and score, including ties and nonfinite inputs.
+        size_t count = size_t(rows) * 64 * k;
+        std::vector<float> ref_vals(count), fused_vals(count);
+        std::vector<int> ref_ids(count), fused_ids(count);
+        topk_stage1<64, true><<<dim3(64, rows), 256>>>(x.get(), vocab, k, vals.get(), ids.get());
+        vals.read(fused_vals.data(), count);
+        ids.read(fused_ids.data(), count);
+        apply_softcap<<<(logits.size() + 255) / 256, 256>>>(x.get(), logits.size());
+        topk_stage1<64><<<dim3(64, rows), 256>>>(x.get(), vocab, k, vals.get(), ids.get());
+        vals.read(ref_vals.data(), count);
+        ids.read(ref_ids.data(), count);
+        assert(ref_vals == fused_vals && ref_ids == fused_ids);
+        x.put(logits.data(), logits.size());
         topk_stage1<64><<<dim3(64, rows), 256>>>(x.get(), vocab, k, vals.get(), ids.get());
         for (int trial = 0; trial < 32; ++trial) {
             uint64_t seed = seeds();

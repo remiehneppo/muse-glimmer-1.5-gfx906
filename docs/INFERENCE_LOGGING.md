@@ -1,6 +1,6 @@
 # Theo dõi inference trên MI50
 
-Preset `tools/serve-256k-subagents.sh` ghi JSONL mức `info` vào `.local/logs/inference.jsonl`. Mỗi tệp tối đa khoảng 32 MiB, giữ ba bản cũ `.1` đến `.3`. Khi chạy `tools.server` trực tiếp, log đi vào stderr trừ khi có `--log-file PATH`. Các mức `--log-level` gồm `debug`, `info`, `warning` và `error`. Log truy cập của Uvicorn vẫn riêng.
+Preset `tools/serve.sh` ghi JSONL mức `info` vào `.local/logs/inference.jsonl`. Mỗi tệp tối đa khoảng 32 MiB, giữ ba bản cũ `.1` đến `.3`. Khi chạy `tools.server` trực tiếp, log đi vào stderr trừ khi có `--log-file PATH`. Các mức `--log-level` gồm `debug`, `info`, `warning` và `error`. Log truy cập của Uvicorn vẫn riêng.
 
 ## Bật trace cho một khoảng thời gian
 

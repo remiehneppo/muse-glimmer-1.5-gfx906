@@ -82,6 +82,8 @@ class ServeBackendStdlibTests(unittest.TestCase):
             "spec_speedup": None,
             "verify_ms": None,
             "accepted_tokens": 7,
+            "verified_emitted": 13,
+            "standalone_tokens": 2,
             "dflash": True,
             "dflash_cycles": 6,
             "dflash_accept_rate": 0.66666,
@@ -97,15 +99,17 @@ class ServeBackendStdlibTests(unittest.TestCase):
         self.assertIsNone(metrics.last_speculation["spec_speedup"])
         self.assertIsNone(metrics.last_speculation["verify_ms"])
         self.assertEqual(metrics.last_speculation["accepted_tokens"], 7)
+        self.assertEqual(metrics.last_speculation["verified_emitted"], 13)
+        self.assertEqual(metrics.last_speculation["standalone_tokens"], 2)
 
-        # Inactive dflash must not overwrite prior dflash stats.
+        # Last-request metrics must not report a previous verification.
         serve_backend.record_final_stats(
             metrics,
             {"prompt_tokens": 20, "prefill_tokens_run": 20, "generated_tokens": 5},
             prompt_fallback=20,
         )
         self.assertFalse(metrics.last_dflash_active)
-        self.assertEqual(metrics.last_dflash_cycles, 6)
+        self.assertEqual(metrics.last_dflash_cycles, 0)
 
         entry = serve_backend.build_request_entry(
             request_id="req_1",
@@ -151,7 +155,7 @@ class ServeBackendStdlibTests(unittest.TestCase):
         self.assertIn("muse_kv_cache_bytes 4096", prom)
         self.assertIn("muse_kv_cache_vram_hits 3", prom)
         self.assertIn("muse_kv_cache_evictions 4", prom)
-        self.assertIn("muse_dflash_cycles 6", prom)
+        self.assertIn("muse_dflash_cycles 0", prom)
         self.assertIn("muse_responses_in_ram 7", prom)
         metrics.last_speculation = {"verify_ms": None}
         self.assertNotIn("muse_verify_ms", serve_backend.format_metrics_prometheus(d, metrics))
@@ -175,6 +179,24 @@ class ServeBackendStdlibTests(unittest.TestCase):
         backend = serve_backend.MuseServeBackend(cfg)
         self.assertIsInstance(backend, serve_backend.GenerationBackend)
         self.assertFalse(backend.has_active_request())
+
+    def test_no_assistant_verification_on_cooldown_or_lookup_only(self) -> None:
+        metrics = serve_backend.MetricsSnapshot()
+        for cycles in (0, 4):
+            stats = {
+                "dflash": True,
+                "dflash_cycles": cycles,
+                "lookup_hits": cycles,
+                "spec_fallback_reason": "cooldown" if not cycles else "",
+            }
+            serve_backend.record_final_stats(metrics, stats, 10)
+            self.assertFalse(metrics.last_dflash_active)
+            self.assertEqual(metrics.last_dflash_cycles, 0)
+            self.assertEqual(metrics.last_speculation["lookup_hits"], cycles)
+            self.assertEqual(
+                metrics.last_speculation["spec_fallback_reason"],
+                stats["spec_fallback_reason"],
+            )
 
     def test_atem_pure_python_parsers(self) -> None:
         self.assertEqual(atem.validate_safe_id("req_ok-1", "id"), "req_ok-1")

@@ -753,7 +753,8 @@ public:
     bool forward_chunk(int pos, std::span<const int> ids, bool all_logits = false,
                        TraceData *trace = nullptr, uint16_t *d_taps_out = nullptr,
                        int32_t *d_verify_preds_out = nullptr, bool ids_on_device = false,
-                       int device_m = 0, const char *phase = "prefill", bool verify = false) {
+                       int device_m = 0, const char *phase = "prefill", bool verify = false,
+                       bool defer_softcap = false) {
         const auto sv = scratch_views();
         int32_t *d_ids = sv.ids;
         int m = 0;
@@ -1067,6 +1068,9 @@ public:
                           reinterpret_cast<const uint32_t *>(d_a8), WorkspacePlan::kHidden / 4, d_sums,
                           WorkspacePlan::kHidden / 256, d_sx, unsigned(lm_m), vocab,
                           WorkspacePlan::kHidden, d_logits, vocab);
+        // Sampled verification consumes raw logits only in the fused Top-K pass.
+        if (defer_softcap)
+            return false;
         size_t logit_count = size_t(lm_m) * vocab;
         hipLaunchKernelGGL(apply_softcap, dim3((logit_count + 255) / 256), dim3(256), 0,
                            stream_.handle, d_logits, logit_count);
@@ -2257,7 +2261,7 @@ public:
                 auto *preds = engine.d_dflash_batch_preds_.as<int32_t>();
                 auto *samples = drafter->samples();
                 auto enqueue = [&] {
-                    hipLaunchKernelGGL(HIP_KERNEL_NAME(topk_stage1<64>), dim3(64, rows),
+                    hipLaunchKernelGGL(HIP_KERNEL_NAME(topk_stage1<64, true>), dim3(64, rows),
                                        dim3(256), 0, stream,
                                        engine.scratch_ptr<float>(engine.ws_.off_logits), vocab,
                                        sampler.top_k, values, ids);
@@ -2324,7 +2328,7 @@ public:
                     engine.forward_chunk(
                         verify_pos, host_ids, true, nullptr, d_taps,
                         sampled ? nullptr : engine.d_dflash_batch_preds_.as<int32_t>(),
-                        device_draft, cur_block, "verify", true);
+                        device_draft, cur_block, "verify", true, sampled);
                     if (gpu_timing)
                         HIP(hipEventRecord(ev_v1.handle, engine.stream_.handle));
                     if (sampled) sample_rows(cur_block, probabilistic);

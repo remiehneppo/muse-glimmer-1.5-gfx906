@@ -17,8 +17,8 @@ Engine suy luận native C++20/HIP (`gfx906` Wave64) và HTTP Gateway OpenAI-com
   - **Khởi động từ NVMe:** `2,72 s` ấm không SHA, `6,76 s` ấm kèm `--verify-sha`, `9,93 s` lạnh với `--direct-io`.
   - **L1 HBM2 Session Cache & Coalesced DMA (`ADR-0002`):** Bật qua `--kv-cache-vram-mib`; khôi phục 8K trên L1 mất `0,495–0,572 ms` (`726,75 GB/s`), L2 RAM mất `9,86 ms` (`11,75 GB/s`).
 - **Mở rộng tùy chọn:**
-  - **DFlash-2 Drafter W4A16/BF16 (`--assistant`):** Chạy speculative decoding cho request greedy (`--draft-block adaptive`), đạt `95–159 tok/s` tùy tải và ngữ cảnh, xác minh theo đúng lịch decode từng vị trí để khớp greedy với target.
-  - **GPU LoRA FP32 (`--adapter`):** Hỗ trợ 3 adapter ghim SHA-256 (`AtomicChat`, `mrfakename`, `meepen`), cô lập trong `PrefixKey` và `DecodeGraphKey`. CLI và gateway trực tiếp mặc định tắt. [Preset 256K](tools/serve-256k-subagents.sh) bật `mrfakename` ở mức 0,75, có thể tắt bằng `--no-lora`. Khi dùng Tailscale, cấu hình khóa API trước khi chạy.
+  - **DFlash-2 Drafter W4A16/BF16 (`--assistant`):** [Launcher 256K](tools/serve.sh) mặc định dùng [probabilistic block 4](docs/results/mi50-dflash-auto.md) khi sampling. Với greedy và `--draft-block adaptive`, tốc độ đạt `95–159 tok/s` tùy tải và ngữ cảnh, xác minh theo đúng lịch decode từng vị trí để khớp greedy với target.
+  - **GPU LoRA FP32 (`--adapter`):** Hỗ trợ 3 adapter ghim SHA-256 (`AtomicChat`, `mrfakename`, `meepen`), cô lập trong `PrefixKey` và `DecodeGraphKey`. CLI và gateway trực tiếp mặc định tắt. [Preset 256K](tools/serve.sh) bật `mrfakename` ở mức 0,75, có thể tắt bằng `--no-lora`. Khi dùng Tailscale, cấu hình khóa API trước khi chạy.
 - **Gateway OpenAI-compatible & Dashboard (`tools/server.py`):** Hỗ trợ `/v1/chat/completions`, `/v1/responses`, `/v1/models`, streaming SSE, `tools`/`tool_choice`, `stop`, `response_format`, hủy request bằng `SIGUSR1`, cô lập `workspace_id`, CORS tắt mặc định và dashboard giám sát offline tại `http://127.0.0.1:8000/dashboard`.
 
 ---

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Optimized MI50 32 GiB inference launcher for 256K max context and 3 cached subagent
+# Optimized MI50 32 GiB inference launcher with 256K default context and 3 cached subagent
 # sessions with automatic L1 HBM2 -> L2 Host RAM demotion/promotion.
 set -euo pipefail
 
@@ -14,14 +14,9 @@ HOST="${MUSE_HOST:-tailscale}"
 PORT="${MUSE_PORT:-8000}"
 BINARY="${MUSE_BINARY:-build-native-hip/muse-run}"
 PYTHON_BIN="${MUSE_PYTHON:-.venv/bin/python}"
-MODEL_DIR=$(python3 tools/model_dir.py)
-MODEL="${MUSE_MODEL:-$MODEL_DIR/glimmer-target.mi50}"
-ASSISTANT="${MUSE_ASSISTANT:-$MODEL_DIR/glimmer-assistant.mi50}"
-VISION="${MUSE_VISION:-$MODEL_DIR/glimmer-vision.mi50}"
 # Best tool PPL in docs/results/p8-04-lora-eval-mi50.json at strength 0.75.
 ADAPTER="${MUSE_ADAPTER:-mrfakename}"
 ADAPTER_STRENGTH="${MUSE_ADAPTER_STRENGTH:-0.75}"
-ADAPTERS_DIR="${MUSE_ADAPTERS_DIR:-$MODEL_DIR/adapters}"
 
 TEMP="${MUSE_TEMP:-1.0}"
 TOP_K="${MUSE_TOP_K:-64}"
@@ -37,8 +32,8 @@ KV_CACHE_RAM_MIB="${MUSE_KV_CACHE_RAM_MIB:-24576}"    # 24 GiB L2 Host RAM (2 Gi
 KV_CACHE_BLOCK_TOKENS=512                             # Aligned with --chunk for Radix sharing
 KV_CACHE_CHECKPOINT_TOKENS="${MUSE_KV_CHECKPOINT_TOKENS:-32768}"
 KV_CACHE_MIN_TOKENS=512
-SPEC_DRAFT_SAMPLING="${MUSE_SPEC_DRAFT_SAMPLING:-off}"
-DRAFT_BLOCK="${MUSE_DRAFT_BLOCK:-adaptive}"
+SPEC_DRAFT_SAMPLING="${MUSE_SPEC_DRAFT_SAMPLING:-probabilistic}"
+DRAFT_BLOCK="${MUSE_DRAFT_BLOCK:-}"
 
 USE_ASSISTANT=1
 USE_VISION=1
@@ -55,45 +50,91 @@ SKIP_ECC_CHECK=0
 
 usage() {
     cat <<'EOF'
-Usage: tools/serve-256k-subagents.sh [options]
+Usage: tools/serve.sh [options]
 
-Optimized MI50 32 GiB gateway preset:
-  - Max context: 256K (262144 tokens, grouped W4A8 + Global Q4 KV + adaptive split-K)
-  - Multi-session: 3 cached subagent sessions (--kv-cache-max-sessions 3)
-  - Tiered KV cache: L1 HBM2 VRAM (auto up to 10 GiB) -> L2 Host DDR4 RAM (24 GiB)
-    * Automatic LRU demotion to RAM when VRAM fills, and on-demand reload to VRAM.
-    * Use distinct X-Session-Id / prompt_cache_key values for prefix reuse.
+MI50 32 GiB inference gateway • 256K default context • grouped W4A8 • Q4 KV
+Adaptive split-K and warmup are enabled. Defaults below assume no overrides.
+Pass values as separate arguments. CLI options override environment settings.
 
-Options:
-  --host HOST                  Bind address (default: tailscale, resolves local IPv4)
-  --port PORT                  Bind port (default: 8000)
-  --temp FLOAT                 Temperature (default: 1.0, use 0 for greedy DFlash-2)
-  --top-k N                    Top-k (default: 64)
-  --top-p FLOAT                Top-p (default: 0.95)
-  --seed N                     Sampling seed (default: 906)
-  --no-vision                  Disable image input
-  --max-tokens N               Default max generated tokens per turn (default: 2048)
-  --max-sessions N             Concurrent parked sessions (default: 3)
-  --vram-mib N|auto            L1 HBM2 cache budget in MiB (default: auto, cap 10240)
-  --ram-mib N                  L2 Host RAM cache budget in MiB (default: 24576)
-  --checkpoint-tokens N        Intermediate checkpoint interval (default: 32768)
-  --tail-checkpoint            Also save checkpoint immediately before final prefill chunk
-  --no-assistant               Disable DFlash-2 W4A16 drafter (frees ~1.85 GiB VRAM)
-  --spec-draft-sampling off|greedy|probabilistic|auto  Sampled DFlash-2 (default: off)
-  --draft-block adaptive|16|8|4  DFlash-2 block mode (default: adaptive)
-  --adapter NAME               LoRA adapter: meepen|AtomicChat|mrfakename (default: mrfakename)
-  --adapter-strength FLOAT     LoRA strength (default: 0.75)
-  --no-lora                    Disable LoRA adapter
-  --api-keys-file PATH         Require API keys from a JSON key -> workspace mapping
-  --allow-anonymous            Allow anonymous access (default only on loopback without keys)
-  --cors-origin ORIGIN         Allowed CORS origin (repeatable; disabled by default)
-  --skip-ecc-check             Skip pre-flight RAS ECC sysfs check
-  --trace                      Time every layer, bypassing HIP Graph for all requests
-  --trace-flag PATH            Trace while file exists (default: .local/trace.enabled)
-  --log-file PATH              Rotating JSONL (default: .local/logs/inference.jsonl)
-  --log-level LEVEL            debug, info (default), warning or error
-  --dry-run                    Print computed budgets and command without starting server
-  -h, --help                   Show this help message
+Network and authentication
+  --host HOST                 Bind address (default: tailscale, local Tailscale IPv4)
+  --port PORT                 Listen port (default: 8000)
+  --api-keys-file PATH        JSON object mapping API keys to workspaces
+  --allow-anonymous           Permit access without keys on a non-local address
+  --cors-origin ORIGIN        Allow a CORS origin (repeatable, default: none)
+
+  Without keys, only localhost and 127.0.0.1 allow anonymous access by default.
+  For Tailscale, configure a key file or MUSE_API_KEYS (JSON or key=workspace
+  pairs separated by commas). Configured keys take priority over anonymous mode.
+
+Generation and inputs
+  --context-size, --ctx-size, --capacity N  Total prompt + output tokens
+                              (default: 256K, max: 1M, minimum: prefill chunk)
+                              Use 131072 or 128K. K = 1024, M = 1048576.
+  --max-tokens N              Default output limit per turn (2048 tokens)
+  --temp FLOAT                Temperature (default: 1.0, 0 selects greedy decoding)
+  --top-k N                   Candidate count (default: 64, 1 selects greedy)
+  --top-p FLOAT               Nucleus probability (default: 0.95)
+  --seed N                    Sampling seed (default: 906)
+  --no-vision                 Disable image input and skip loading vision weights
+
+DFlash-2 (W4A16 assistant enabled by default)
+  --spec-draft-sampling MODE  Strategy for sampled text with top-k 2 through 64
+                              probabilistic  Correct draft samples (default)
+                              auto           Select by measured cost per token
+                              greedy         Sample target and match greedy drafts
+                              off            Use target for sampled requests
+  --draft-block SIZE          4, 8, 16 or adaptive (default: 4 for probabilistic,
+                              adaptive for all other modes)
+  --no-assistant              Skip loading the assistant and disable all DFlash-2
+
+  Greedy decoding can still use the assistant when sampled drafting is off.
+  Image requests use the target. Probabilistic sampling can change seeded output.
+
+LoRA
+  --adapter NAME              mrfakename (default), AtomicChat or meepen
+  --adapter-strength FLOAT    Adapter strength (default: 0.75)
+  --no-lora                   Disable the adapter
+
+Sessions and KV cache
+  --max-sessions N            Cached sessions (default: 3, generation is serial)
+  --vram-mib N|auto           L1 cache in MiB (default: auto, up to 10240 MiB
+                              in 256 MiB increments when sized automatically)
+  --ram-mib N                 L2 cache in MiB (default: 24576, reserves 4096 MiB
+                              of available host RAM)
+  --checkpoint-tokens N       Intermediate checkpoint interval (default: 32768)
+  --tail-checkpoint           Also checkpoint before the last prefill chunk
+
+  Use distinct X-Session-Id or prompt_cache_key values for prefix reuse.
+
+Diagnostics
+  --trace                     Time every GPU layer and bypass HIP Graph
+  --trace-flag PATH           Trace while this file exists (.local/trace.enabled)
+  --log-file PATH             JSONL log (default: .local/logs/inference.jsonl)
+  --log-level LEVEL           debug, info (default), warning or error
+  --skip-ecc-check            Skip the preflight MI50 RAS ECC check
+  --dry-run                   Run preflight checks and print budgets and command
+                              without starting the server
+  -h, --help                  Print this help and exit before preflight checks
+
+Environment-only settings
+  MUSE_CHUNK sets the prefill chunk size (default: 512, range: 1 to 1024).
+  MUSE_BINARY (build-native-hip/muse-run), MUSE_PYTHON (.venv/bin/python)
+  MUSE_MODEL_DIR defaults to the path in .local/model-dir, then .local.
+  MUSE_MODEL, MUSE_ASSISTANT, MUSE_VISION and MUSE_ADAPTERS_DIR override paths
+  under that directory. MUSE_API_KEYS supplies inline keys as described above.
+
+Environment defaults for CLI options
+  MUSE_CAPACITY, MUSE_HOST, MUSE_PORT, MUSE_API_KEYS_FILE, MUSE_MAX_TOKENS, MUSE_TEMP,
+  MUSE_TOP_K, MUSE_TOP_P, MUSE_SEED, MUSE_SPEC_DRAFT_SAMPLING, MUSE_DRAFT_BLOCK,
+  MUSE_ADAPTER, MUSE_ADAPTER_STRENGTH, MUSE_MAX_SESSIONS, MUSE_KV_CACHE_VRAM_MIB,
+  MUSE_KV_CACHE_RAM_MIB, MUSE_KV_CHECKPOINT_TOKENS, MUSE_TRACE (1 enables),
+  MUSE_TRACE_FLAG, MUSE_LOG_FILE, MUSE_LOG_LEVEL
+
+Examples
+  tools/serve.sh --host 127.0.0.1 --context-size 128K --dry-run
+  tools/serve.sh --api-keys-file .local/keys.json
+  tools/serve.sh --host 127.0.0.1 --spec-draft-sampling auto
 EOF
 }
 
@@ -106,6 +147,12 @@ while [[ $# -gt 0 ]]; do
         --top-p) TOP_P="$2"; shift 2 ;;
         --seed) SEED="$2"; shift 2 ;;
         --no-vision) USE_VISION=0; shift ;;
+        --context-size|--ctx-size|--capacity)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: missing context size for $1" >&2
+                exit 2
+            fi
+            CAPACITY="$2"; shift 2 ;;
         --max-tokens) MAX_TOKENS="$2"; shift 2 ;;
         --max-sessions) MAX_SESSIONS="$2"; shift 2 ;;
         --vram-mib) KV_CACHE_VRAM_MIB="$2"; shift 2 ;;
@@ -132,6 +179,37 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# Match Plan::ring_slots and normalize CLI or MUSE_CAPACITY to decimal tokens.
+if [[ ! "$CHUNK" =~ ^[1-9][0-9]{0,3}$ ]] || (( CHUNK > 1024 )); then
+    echo "ERROR: MUSE_CHUNK must be an integer from 1 to 1024." >&2
+    exit 2
+fi
+if [[ "$CAPACITY" =~ ^([1-9][0-9]{0,6})([kKmM]?)$ ]]; then
+    CAPACITY="${BASH_REMATCH[1]}"
+    case "${BASH_REMATCH[2]}" in
+        [kK]) CAPACITY=$((CAPACITY * 1024)) ;;
+        [mM]) CAPACITY=$((CAPACITY * 1048576)) ;;
+    esac
+else
+    echo "ERROR: invalid context size '$CAPACITY'. Use a token count, 128K or 1M." >&2
+    exit 2
+fi
+if (( CAPACITY < CHUNK || CAPACITY > 1048576 )); then
+    echo "ERROR: context size must be between $CHUNK and 1048576 tokens." >&2
+    exit 2
+fi
+
+# Resolve after CLI overrides. Block 4 led the 256K run in docs/results/mi50-dflash-auto.md.
+if [[ "$USE_ASSISTANT" -eq 0 ]]; then
+    SPEC_DRAFT_SAMPLING=off
+elif [[ -z "$DRAFT_BLOCK" ]]; then
+    if [[ "$SPEC_DRAFT_SAMPLING" == probabilistic ]]; then
+        DRAFT_BLOCK=4
+    else
+        DRAFT_BLOCK=adaptive
+    fi
+fi
+
 if [[ "$HOST" == "tailscale" ]]; then
     if ! HOST=$(tailscale ip -4) || [[ -z "$HOST" ]]; then
         echo "ERROR: Tailscale IPv4 unavailable. Connect Tailscale or use --host 127.0.0.1." >&2
@@ -140,6 +218,12 @@ if [[ "$HOST" == "tailscale" ]]; then
 fi
 
 # --- Pre-flight file checks ---
+MODEL_DIR=$(python3 tools/model_dir.py)
+MODEL="${MUSE_MODEL:-$MODEL_DIR/glimmer-target.mi50}"
+ASSISTANT="${MUSE_ASSISTANT:-$MODEL_DIR/glimmer-assistant.mi50}"
+VISION="${MUSE_VISION:-$MODEL_DIR/glimmer-vision.mi50}"
+ADAPTERS_DIR="${MUSE_ADAPTERS_DIR:-$MODEL_DIR/adapters}"
+
 require_file() {
     if [[ ! -e "$1" ]]; then
         echo "ERROR: missing required file: $1" >&2
@@ -179,11 +263,16 @@ print(
 PY
 fi
 
-# --- Estimate VRAM footprint for 256K Q4 and auto-size L1 HBM2 cache ---
-# Base MI50 footprint at capacity=262144, chunk=512, kv-mode=q4:
-#   target weights (13699) + local SWA (98) + global Q4 (1040) + scratch (1148)
-#   + WorkspacePlan headroom (256) + KvTransfer DMA staging (256) + ROCm runtime margin (512)
-BASE_VRAM_MIB=$((13699 + 98 + 1040 + 1148 + 256 + 256 + 512))
+# WorkspacePlan uses 13 global layers, K and V each 160 B/token aligned to 256 B.
+GLOBAL_KV_MIB=$(( (13 * 2 * ((CAPACITY * 160 + 255) / 256 * 256) + 1048575) / 1048576 ))
+# Keep the 256K scratch reserve for smaller contexts. Beyond 128 partitions,
+# each extra split holds 32 heads of (max, sum, 128 outputs) in FP32 per row.
+EXTRA_SPLITS=$(( (CAPACITY + 2047) / 2048 - 128 ))
+if (( EXTRA_SPLITS < 0 )); then EXTRA_SPLITS=0; fi
+SCRATCH_MIB=$(( (1148 * (CHUNK < 512 ? 512 : CHUNK) + 511) / 512 + (EXTRA_SPLITS * CHUNK * 32 * 130 * 4 + 1048575) / 1048576 ))
+LOCAL_KV_MIB=$(( (39 * 2 * (2048 + CHUNK) * 512 + 1048575) / 1048576 ))
+# Target weights, KV, scratch, headroom, transfer staging and ROCm margin.
+BASE_VRAM_MIB=$((13699 + LOCAL_KV_MIB + GLOBAL_KV_MIB + SCRATCH_MIB + 256 + 256 + 512))
 if [[ "$USE_VISION" -eq 1 ]]; then
     # Vision weights plus headroom for image processing.
     BASE_VRAM_MIB=$((BASE_VRAM_MIB + 2048))
@@ -296,10 +385,10 @@ fi
 
 # --- Print configuration summary ---
 cat <<EOF
-=== MI50 256K Multi-Subagent Inference Gateway ===
+=== MI50 Multi-Subagent Inference Gateway ===
   GPU VRAM:      ${FREE_VRAM_MIB} MiB free / ${TOTAL_VRAM_MIB} MiB total
   Host RAM:      ${AVAIL_RAM_MIB} MiB available / ${TOTAL_RAM_MIB} MiB total
-  Max Context:   ${CAPACITY} tokens (256K), chunk=${CHUNK}, kv-mode=q4, adaptive-split-k=on
+  Max Context:   ${CAPACITY} tokens, chunk=${CHUNK}, kv-mode=q4, adaptive-split-k=on
   Logs:          $LOG_FILE ($LOG_LEVEL), trace=$TRACE or touch $TRACE_FLAG
   Sampling:      temp=$TEMP top_k=$TOP_K top_p=$TOP_P seed=$SEED
   Vision:        $( [[ "$USE_VISION" -eq 1 ]] && echo "enabled" || echo "disabled" )
@@ -315,7 +404,7 @@ cat <<EOF
 EOF
 
 if (( FREE_VRAM_MIB < BASE_VRAM_MIB )); then
-    echo "ERROR: insufficient free VRAM (${FREE_VRAM_MIB} MiB free < ~${BASE_VRAM_MIB} MiB required for 256K base engine)." >&2
+    echo "ERROR: insufficient free VRAM (${FREE_VRAM_MIB} MiB free < ~${BASE_VRAM_MIB} MiB required for ${CAPACITY}-token base engine)." >&2
     echo "       Stop other GPU processes using MI50 VRAM before starting, or pass --no-assistant to save ~1900 MiB." >&2
     if [[ "$DRY_RUN" -eq 0 ]]; then
         exit 1

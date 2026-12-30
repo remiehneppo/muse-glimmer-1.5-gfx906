@@ -207,6 +207,10 @@ void test_dflash_fallback_and_timing() {
     DFlashStats stats{};
     assert(speculation_json(stats).find(R"("verify_ms":null)") != std::string::npos);
     stats.timed = true;
+    stats.generated_tokens = 128;
+    stats.verified_emitted = 30;
+    stats.cycles = 16;
+    assert(speculation_json(stats).find(R"("verified_emitted":30,"standalone_tokens":97,"tokens_per_cycle":1.875)") != std::string::npos);
     stats.target_verify_ms = 3.25;
     assert(speculation_json(stats).find(R"("verify_ms":3.25)") != std::string::npos);
 }

@@ -67,6 +67,8 @@ Phụ thuộc: P20-02, P20-04
 - [x] Hiệu chỉnh theo context, block và phương pháp, thử lại sau cooldown.
 - [x] Kiểm tra trace và profile không làm mất hiệu chỉnh Auto của request thường khi đổi Top-K.
 - [x] Chạy ABBA toàn mô hình, block 4 với và không có LoRA. Loại lượt không verify khỏi phép kiểm parity.
+- [x] [Đo điểm hòa vốn trên MI50](../results/mi50-dflash-diagnosis.md) cho block 4/8/16 và kiểm tra phiên nối tiếp từ prefix 8K có LoRA.
+- [x] [Giới hạn thăm dò Auto theo chi phí mỗi token và ngân sách đầu ra](../results/mi50-dflash-auto.md), kiểm tra bộ đếm verify và đối chiếu Top-K hợp nhất softcap.
 - [ ] Xác định cấu hình khởi đầu Auto từ holdout dài.
 
 Bằng chứng: [Scheduler](../../tests/speculative_scheduler.cpp)
@@ -79,7 +81,7 @@ Phụ thuộc: P20-02, P20-04
 
 - [x] Kiểm thử host qua biên SWA, EOS, dừng theo chuỗi và huỷ.
 - [x] Đối chiếu GPU sau đổi phiên và seed, với và không có adapter, kiểm tra riêng HBM2/RAM ở 262.135 token có prefix tổng hợp.
-- [ ] Đối chiếu restore với DFlash-2 sau prefill thật tới 256K.
+- [x] [Đối chiếu khôi phục L1 với DFlash-2 sau prefill thật tới 256K](../results/mi50-dflash-auto.md), cùng seed và cùng lịch trên MI50.
 
 Bằng chứng: [Coordinator](../../tests/session_coordinator.cpp) và [gateway](../../tests/test_server.py)
 
@@ -91,6 +93,7 @@ Phụ thuộc: P20-06, P20-07
 
 - [x] Đồng bộ JSONL, metrics, dashboard, hướng dẫn và script.
 - [x] Dùng chung quy tắc fallback cho CLI và gateway, trả `verify_ms: null` khi không đo.
-- [ ] Xác nhận các ngưỡng hiệu năng và chất lượng trước khi chuyển mặc định.
+- [x] Đặt probabilistic block 4 cho [launcher 256K](../../tools/serve.sh) và kiểm tra [ghi đè cấu hình](../../tests/test_launcher.py).
+- [ ] Xác nhận các ngưỡng hiệu năng và chất lượng trước khi chuyển mặc định chung cho CLI và gateway.
 
 Bằng chứng: [Hướng dẫn](../BUILD.md)

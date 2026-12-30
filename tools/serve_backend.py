@@ -162,7 +162,7 @@ class MetricSpec:
     prom_name: str
     attr: str
     stat_key: str
-    cast: type[int] | type[float]
+    cast: type[int | float]
     recent_round: int | None = None
     dflash_only: bool = False
 
@@ -176,6 +176,7 @@ SPECULATION_STAT_KEYS: tuple[str, ...] = (
     "spec_sampling_mode", "spec_fallback_reason", "draft_sample_ms", "target_sample_ms",
     "rejection_ms", "accepted_tokens", "rejected_tokens", "tokens_per_cycle",
     "spec_ms_per_token", "spec_speedup",
+    "verified_emitted", "standalone_tokens", "calibration_cycles", "calibration_ms",
     "recomputed_tokens",
     "checkpoint_restore_ms",
     "ms_per_emitted_token",
@@ -426,6 +427,14 @@ class MetricsSnapshot:
     last_dflash_bypass_steps: int = 0
 
 
+def _dflash_verified(stats: dict[str, Any]) -> bool:
+    # The native dflash flag includes Auto cooldown and lookup-only turns.
+    return bool(
+        stats.get("dflash")
+        and stats.get("dflash_cycles", 0) > stats.get("lookup_hits", 0)
+    )
+
+
 def record_final_stats(
     metrics: MetricsSnapshot, stats: dict[str, Any], prompt_fallback: int
 ) -> None:
@@ -441,11 +450,11 @@ def record_final_stats(
     metrics.prefill_tokens_run_total += prefill_run
     metrics.generated_tokens_total += gen_toks
     metrics.prefill_cache_hit_tokens_total += max(0, prompt_toks - prefill_run)
-    dflash_active = bool(stats.get("dflash", False))
+    dflash_active = _dflash_verified(stats)
     for spec in LAST_STAT_METRICS:
         if spec.dflash_only:
-            if dflash_active:
-                setattr(metrics, spec.attr, spec.cast(stats.get(spec.stat_key, 0)))
+            value = stats.get(spec.stat_key, 0) if dflash_active else 0
+            setattr(metrics, spec.attr, spec.cast(value))
         elif spec.stat_key in stats:
             setattr(metrics, spec.attr, spec.cast(stats[spec.stat_key]))
     metrics.last_speculation = {
@@ -491,7 +500,7 @@ def build_request_entry(
         "suffix_ms": round(float(st.get("suffix_ms", 0.0)), 2),
         "queue_ms": round(float(queue_ms), 2),
         "tokenizer_ms": round(float(tokenizer_ms), 2),
-        "dflash": bool(st.get("dflash", False)),
+        "dflash": _dflash_verified(st),
         "error_message": error_message,
     }
     for spec in LAST_STAT_METRICS:

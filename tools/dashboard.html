@@ -1986,7 +1986,10 @@
         ];
         if (req.spec_sampling_mode) {
           fields.push(
+            ["Nguồn", req.draft_source || "—"],
             ["Sampling", req.spec_sampling_mode],
+            ["Token từ verify / bước đơn", [req.verified_emitted, req.standalone_tokens].map(v => v == null ? "—" : fmtInt(v)).join(" / ")],
+            ["Hiệu chỉnh (ms)", req.calibration_ms == null ? "—" : fmtNum(req.calibration_ms, 2)],
             ["Lý do bỏ qua", req.spec_fallback_reason || "—"],
             ["Draft / Target / Rejection (ms)", [req.draft_sample_ms, req.target_sample_ms, req.rejection_ms].map(v => v == null ? "—" : fmtNum(v, 2)).join(" / ")],
             ["Chấp nhận / Từ chối", `${req.accepted_tokens} / ${req.rejected_tokens}`],
@@ -1999,7 +2002,6 @@
           fields.push(
             ["DFlash cycles", fmtInt(req.dflash_cycles)],
             ["Accept rate", `${fmtNum(req.dflash_accept_rate * 100, 1)}%`],
-            ["Tok / chu kỳ", fmtNum(req.dflash_mean_tokens_per_cycle, 2)],
             ["Block transitions", fmtInt(req.dflash_block_transitions)],
             ["Bypass steps", fmtInt(req.dflash_bypass_steps)]
           );
@@ -2152,7 +2154,7 @@
         $("kpiHitMeta").textContent = `${fmtInt(m.prefill_cache_hit_tokens_total)} / ${fmtInt(m.prompt_tokens_total)} tok`;
         if (m.dflash_active || eng.assistant) {
           $("kpiDflash").firstChild.textContent = m.dflash_cycles > 0 ? fmtNum(m.dflash_accept_rate * 100, 0) : "—";
-          $("kpiDflashMeta").textContent = m.dflash_cycles > 0 ? `${fmtNum(m.dflash_mean_tokens_per_cycle, 2)} tok/cyc · ${m.dflash_cycles} cyc` : `Sẵn sàng (${eng.draft_block || "adaptive"})`;
+          $("kpiDflashMeta").textContent = m.dflash_cycles > 0 ? `${fmtNum(m.tokens_per_cycle ?? m.dflash_mean_tokens_per_cycle, 2)} tok/cyc · ${m.dflash_cycles} cyc` : (m.spec_fallback_reason ? `Target · ${m.spec_fallback_reason}` : "Sẵn sàng");
         } else {
           $("kpiDflash").firstChild.textContent = "—";
           $("kpiDflashMeta").textContent = "Chưa bật --assistant";
@@ -2236,10 +2238,10 @@
 
         // DFlash panel
         $("dfStatusBadge").className = m.dflash_active ? "badge ok" : (eng.assistant ? "badge info" : "badge");
-        $("dfStatusBadge").textContent = m.dflash_active ? "Đang hoạt động" : (eng.assistant ? m.spec_fallback_reason || "Sẵn sàng" : "Tắt");
+        $("dfStatusBadge").textContent = m.dflash_active ? "Đã verify" : (eng.assistant ? m.spec_fallback_reason || "Sẵn sàng" : "Tắt");
         $("dfPolicy").textContent = eng.assistant ? [eng.draft_block || "adaptive", m.spec_sampling_mode || eng.spec_draft_sampling].filter(Boolean).join(" · ") : "—";
         $("dfAccept").textContent = m.dflash_cycles > 0 ? `${fmtNum(m.dflash_accept_rate * 100, 1)}%` : "—";
-        $("dfMtc").textContent = m.dflash_cycles > 0 ? fmtNum(m.dflash_mean_tokens_per_cycle, 2) : "—";
+        $("dfMtc").textContent = m.dflash_cycles > 0 ? fmtNum(m.tokens_per_cycle ?? m.dflash_mean_tokens_per_cycle, 2) : "—";
         $("dfCycles").textContent = fmtInt(m.dflash_cycles);
         $("dfTrans").textContent = fmtInt(m.dflash_block_transitions);
         $("dfBypass").textContent = fmtInt(m.dflash_bypass_steps);

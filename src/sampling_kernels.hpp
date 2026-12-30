@@ -6,6 +6,7 @@
 #ifdef __HIPCC__
 #include <hip/hip_runtime.h>
 #include "spec_sampling.hpp"
+#include "lm_head_kernels.hpp"
 
 namespace muse {
 
@@ -95,7 +96,7 @@ __global__ void logits_argmax_stage1(const float *logits, int n, float *block_va
 
 // GPU top-K (K <= 64) block reduction stage 1: Grid (NumBlocks <= 128), Block 256.
 // Each block emits K descending candidates into out_vals/out_ids.
-template <int MaxK>
+template <int MaxK, bool ApplySoftcap = false>
 __global__ void topk_stage1(const float *logits, int n, int top_k, float *out_vals,
                             int32_t *out_ids) {
     static_assert(MaxK <= 64);
@@ -111,6 +112,8 @@ __global__ void topk_stage1(const float *logits, int n, int top_k, float *out_va
     int count = 0;
     for (int idx = start; idx < n && count < 16; idx += stride) {
         float v = logits[idx];
+        if constexpr (ApplySoftcap)
+            v = softcap_logit(v);
         values[count++][tid] = isfinite(v) ? v : -INFINITY;
     }
     unsigned removed = 0;

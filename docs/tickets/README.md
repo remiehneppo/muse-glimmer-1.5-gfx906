@@ -29,10 +29,10 @@ Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối đ
 | [P17 · Tối ưu prefill và decode context dài trên MI50](P17-long-context.md) | 8/8 | 21/21 | — |
 | [P18 · Tối ưu độ trễ cho coding agent](P18-agent.md) | 8/8 | 16/16 | — |
 | [P19 · Giảm thời gian chờ khi sửa prompt](P19-agent.md) | 2/6 | 4/12 | [P19-02](P19-agent.md#p19-02), [P19-03](P19-agent.md#p19-03) |
-| [P20 · Sampling DFlash-2](P20-sampling.md) | 4/8 | 17/21 | [P20-05](P20-sampling.md#p20-05), [P20-06](P20-sampling.md#p20-06), [P20-07](P20-sampling.md#p20-07) |
+| [P20 · Sampling DFlash-2](P20-sampling.md) | 5/8 | 21/24 | [P20-05](P20-sampling.md#p20-05), [P20-06](P20-sampling.md#p20-06) |
 | **Target P0–P4** | **58/58** | **178/178** | |
 | **Tùy chọn P5–P7** | **14/15** | **42/45** | |
-| **Tối ưu MI50 P8–P20** | **40/77** | **130/206** | |
+| **Tối ưu MI50 P8–P20** | **41/77** | **134/209** | |
 
 - [P6-02](P6-persistent.md#p6-02) · Dừng theo kết quả P6-01 (chi phí điều phối < 9% / ~2,8 ms; ưu tiên P5 DFlash-2).
 

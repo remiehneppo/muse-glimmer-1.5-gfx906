@@ -162,10 +162,18 @@ struct DraftChoice {
 
 class DraftCosts {
     struct Bucket {
-        double ema[4][5]{};
+        struct Estimate {
+            double ms = 0, tokens = 0;
+            unsigned samples = 0;
+            double per_token() const { return tokens ? ms / tokens : 0; }
+        };
+        Estimate history[4][5]{};
+        Estimate &estimate(DraftChoice c) {
+            return history[int(c.source)][std::countr_zero(unsigned(c.block))];
+        }
         DraftChoice active{};
-        int slow = 0, bypass = 0, probe_start = 0;
-        double &cost(DraftChoice c) { return ema[int(c.source)][std::countr_zero(unsigned(c.block))]; }
+        int slow = 0, bypass = 0;
+        double cost(DraftChoice c) { return estimate(c).per_token(); }
     };
     // Attention cost changes at each long-context segment boundary. Do
     // not carry a short-context bypass or draft estimate into the next bin.
@@ -179,19 +187,46 @@ class DraftCosts {
     bool bypassing(int pos) { return bin(pos).bypass > 0; }
 
     DraftChoice choose(int pos, int available, bool assistant, int max_block,
-                       DraftSampling mode = DraftSampling::Off) {
+                       DraftSampling mode = DraftSampling::Off, int remaining = 256) {
         auto &b = bin(pos);
         if (!b.cost({}) || b.bypass)
             return {};
         DraftChoice best{};
-        // Auto pairs both selectors at each size, starting with the least
-        // expensive probe. Keep the greedy lookup-first order unchanged.
-        const bool automatic = mode == DraftSampling::Auto;
-        for (int index = 0; index < 6; ++index) {
-            int arm = automatic ? (index + b.probe_start) % 6 : index;
-            int block = automatic ? 4 << (arm / 2) : 16 >> (arm % 3);
-            auto source = automatic ? (arm % 2 ? DraftSource::Probabilistic : DraftSource::Assistant)
-                          : arm < 3 ? DraftSource::Lookup
+        if (mode == DraftSampling::Auto) {
+            if (!assistant || max_block < 4)
+                return {};
+            // A short reply cannot amortize a sweep of six arms. Expand only
+            // after sustained prefix acceptance on the smaller block.
+            for (int block : {4, 8, 16}) {
+                if (block > max_block || (block == 8 && remaining < 24) ||
+                    (block == 16 && remaining < 128))
+                    break;
+                DraftChoice prob{DraftSource::Probabilistic, block};
+                DraftChoice match{DraftSource::Assistant, block};
+                auto &q = b.estimate(prob);
+                if (q.samples < 4)
+                    return prob;
+                auto winner = prob;
+                if (b.cost(prob) > .95 * b.cost({})) {
+                    if (block == 4 && b.estimate(match).samples < 3)
+                        return match;
+                    if (b.cost(match) && b.cost(match) < b.cost(prob))
+                        winner = match;
+                }
+                if (b.cost(winner) > .95 * b.cost(best))
+                    break;
+                best = winner;
+                if (b.estimate(winner).tokens < .70 * block)
+                    break;
+            }
+            // Retry from the cheapest block after a bounded cooldown.
+            if (best.source == DraftSource::Target)
+                b.bypass = 16;
+            return best;
+        }
+        for (int arm = 0; arm < 6; ++arm) {
+            int block = 16 >> (arm % 3);
+            auto source = arm < 3 ? DraftSource::Lookup
                           : mode == DraftSampling::Probabilistic ? DraftSource::Probabilistic
                                                                  : DraftSource::Assistant;
             if (block > max_block || (source == DraftSource::Lookup ? available < block - 1 : !assistant))
@@ -210,23 +245,27 @@ class DraftCosts {
     }
 
     // Return whether this measurement calibrated a previously unseen arm.
-    bool observe(int pos, DraftChoice c, double ms) {
+    bool observe(int pos, DraftChoice c, double ms, int emitted = 1, bool automatic = false) {
         auto &b = bin(pos);
-        auto &cost = b.cost(c);
-        const bool calibration = !cost;
-        cost = cost ? .75 * cost + .25 * ms : ms;
+        auto &e = b.estimate(c);
+        const bool calibration = !e.samples;
+        // Ratio of smoothed totals gives equal weight to emitted tokens.
+        // Averaging ms/token per cycle overweights early rejections.
+        const double weight = e.samples < 4 && automatic ? 1. / (e.samples + 1)
+                                                        : calibration ? 1. : .25;
+        if (e.samples < 4)
+            ++e.samples;
+        e.ms += weight * (ms - e.ms);
+        e.tokens += weight * (emitted - e.tokens);
         b.active = c;
         if (c.source == DraftSource::Target) {
             b.slow = 0;
             if (b.bypass && --b.bypass == 0) {
-                double target = cost;
-                // Retry a different block size after two slow probes.
-                int next_probe = (b.probe_start + 2) % 6;
+                auto target = e;
                 b = {};
-                b.probe_start = next_probe;
-                b.cost({}) = target;
+                b.estimate({}) = target;
             }
-        } else if (ms > b.cost({})) {
+        } else if (!automatic && ms > b.cost({})) {
             if (++b.slow == 2)
                 b.bypass = 16;
         } else {
@@ -298,7 +337,9 @@ class SpeculativeScheduler {
     double lookup_ms_ = 0.0;
 
     void observe_cost(int pos, DraftChoice choice, double ms, int emitted) {
-        if (costs_.observe(pos, choice, ms / double(emitted))) {
+        const bool automatic = cfg_.sampling == DraftSampling::Auto;
+        if (costs_.observe(pos, choice, automatic ? ms : ms / emitted,
+                           automatic ? emitted : 1, automatic)) {
             ++calibration_cycles_;
             calibration_ms_ += ms;
         }
@@ -318,8 +359,6 @@ class SpeculativeScheduler {
         const int cap_rem = cfg_.capacity - verify_pos;
         const bool bypass = cfg_.adaptive_block && !cfg_.cost_policy && policy_.in_bypass();
         const bool cost_bypass = cfg_.cost_policy && costs_.bypassing(verify_pos);
-        if (cost_bypass)
-            ++total_bypass_steps_;
 
         std::span<const int> copy;
         if (cfg_.lookup && !bypass && !cost_bypass && rem_out > 2 && !is_forced) {
@@ -354,7 +393,8 @@ class SpeculativeScheduler {
         DraftChoice choice{};
         if (!bypass && (is_forced || rem_out > 2)) {
             if (cfg_.cost_policy)
-                choice = costs_.choose(verify_pos, int(copy.size()), cfg_.has_assistant, max_block, cfg_.sampling);
+                choice = costs_.choose(verify_pos, int(copy.size()), cfg_.has_assistant,
+                                       max_block, cfg_.sampling, rem_out);
             else if (!copy.empty()) {
                 int block = max_block;
                 while (block > int(copy.size()) + 1)
@@ -369,7 +409,9 @@ class SpeculativeScheduler {
         SpeculativeStepPlan plan{};
         plan.choice = choice;
         plan.adaptive_bypass = bypass;
-        plan.cost_bypass = cost_bypass;
+        plan.cost_bypass = cost_bypass || (cfg_.cost_policy && costs_.bypassing(verify_pos));
+        if (plan.cost_bypass)
+            ++total_bypass_steps_;
         plan.is_forced = is_forced;
         if (choice.block < 4) {
             plan.kind = SpeculativeStepKind::Standalone;

@@ -341,6 +341,8 @@ inline std::string speculation_json(const DFlashStats &st) {
        << ",\"rejection_ms\":" << (st.timed ? std::to_string(st.rejection_ms) : "null")
        << ",\"accepted_tokens\":" << st.accepted_tokens
        << ",\"rejected_tokens\":" << st.rejected_tokens
+       << ",\"verified_emitted\":" << st.verified_emitted
+       << ",\"standalone_tokens\":" << std::max(0, st.generated_tokens - 1 - st.verified_emitted)
        << ",\"tokens_per_cycle\":" << double(st.verified_emitted) / std::max(1, st.cycles)
        << ",\"spec_ms_per_token\":" << st.decode_ms / std::max(1, st.generated_tokens - 1)
        << ",\"spec_speedup\":null"

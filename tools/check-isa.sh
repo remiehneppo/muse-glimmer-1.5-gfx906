@@ -7,15 +7,16 @@ rm -rf "$out"
 mkdir -p "$out"
 revision=$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("tools/target.json").read_text())["revision"])')
 
-for unit in probe unpack norm swiglu gemm w4a16 lm_head attention kv_q4 muse_run spec_sampling; do
+for unit in probe unpack norm swiglu gemm w4a16 lm_head attention kv_q4 muse_run spec_sampling bench_dflash_context; do
     source_file="src/$unit.hip.cpp"
     if [[ $unit == spec_sampling ]]; then source_file="tests/spec_sampling.hip.cpp"; fi
+    if [[ $unit == bench_dflash_context ]]; then source_file="tools/bench_dflash_context.hip.cpp"; fi
     stem="$out/$unit"
     flags=()
     if [[ $unit != probe && $unit != unpack ]]; then
         flags=(-ffp-contract=off)
     fi
-    if [[ $unit == gemm || $unit == w4a16 || $unit == lm_head || $unit == muse_run ]]; then
+    if [[ $unit == gemm || $unit == w4a16 || $unit == lm_head || $unit == muse_run || $unit == bench_dflash_context ]]; then
         flags=(-ffp-contract=off "-DMUSE_REVISION=\"$revision\"")
     fi
     "$R/lib/llvm/bin/clang++" --rocm-path="$R" --offload-arch=gfx906 -O3 -std=gnu++20 \
