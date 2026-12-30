@@ -42,13 +42,17 @@ void check_code_scale(float s) {
     }
     assert(muse::a8_code(std::nextafter(127.0f * s, inf), s) == 127);
     assert(muse::a8_code(std::nextafter(-127.0f * s, -inf), s) == -127);
-    assert(muse::a8_code(fmax, s) == 127 && muse::a8_code(-fmax, s) == -127);
-    assert(muse::a8_code(inf, s) == 127 && muse::a8_code(-inf, s) == -127);
+    assert(muse::a8_code(fmax, s) == (std::isfinite(fmax / s) ? 127 : 0) && muse::a8_code(-fmax, s) == (std::isfinite(fmax / s) ? -127 : 0));
+    assert(muse::a8_code(inf, s) == 0 && muse::a8_code(-inf, s) == 0);
+    assert(muse::a8_code(std::numeric_limits<float>::quiet_NaN(), s) == 0);
 }
 
 } // namespace
 
 int main() {
+    assert(muse::a8_scale(1e8f) == 65504.0f);
+    assert(muse::a8_code(std::numeric_limits<float>::quiet_NaN(), 1.0f) == 0);
+    assert(muse::a8_code(inf, 1.0f) == 0);
     assert(muse::a8_scale(0.0f) == min_scale);
     assert(muse::a8_scale(std::nextafter(0.0f, 1.0f)) == min_scale);
     assert(muse::a8_scale(127.0f * 0x1p-25f) == min_scale);

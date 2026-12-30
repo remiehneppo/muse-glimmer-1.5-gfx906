@@ -36,10 +36,15 @@ inline void unpack_tile(const uint32_t *src, Codes8 *dst, unsigned words, unsign
     unsigned first = thread * Width;
     if (first >= words)
         return;
-    uint32_t tile[Width];
-    __builtin_memcpy(tile, __builtin_assume_aligned(src + first, sizeof(tile)), sizeof(tile));
-    for (unsigned i = 0; i < Width; ++i)
-        dst[first + i] = unpack_word(tile[i]);
+    if (first + Width <= words) {
+        uint32_t tile[Width];
+        __builtin_memcpy(tile, __builtin_assume_aligned(src + first, sizeof(tile)), sizeof(tile));
+        for (unsigned i = 0; i < Width; ++i)
+            dst[first + i] = unpack_word(tile[i]);
+    } else {
+        for (unsigned i = 0; first + i < words; ++i)
+            dst[first + i] = unpack_word(src[first + i]);
+    }
 }
 
 // --- W4A8 group dot primitives ---

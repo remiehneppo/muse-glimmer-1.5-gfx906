@@ -106,7 +106,8 @@ inline void kv_q4_quantize_group(const float x[kKvQ4GroupSize], KvQ4Group &out) 
         s_bits = uint16_t(s_bits + 1u);
         s = host_f16_to_f32(s_bits);
     }
-    uint16_t o_bits = host_f32_to_f16_rtne(lo / s);
+    float raw_o = std::min(std::max(lo / s, -65504.0f), 65504.0f);
+    uint16_t o_bits = host_f32_to_f16_rtne(raw_o);
     float o = host_f16_to_f32(o_bits);
 
     out.codes[0] = out.codes[1] = out.codes[2] = out.codes[3] = 0u;
@@ -177,7 +178,7 @@ __device__ __forceinline__ void quantize_store_q4_halfwave(float val, KvQ4Group 
             s = __half2float(h_scale);
         }
     }
-    __half h_offset = __float2half(lo / s);
+    __half h_offset = __float2half(fminf(fmaxf(lo / s, -65504.0f), 65504.0f));
     float o = __half2float(h_offset);
 
     float qf = rintf(val / s - o);

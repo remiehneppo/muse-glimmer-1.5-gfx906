@@ -370,7 +370,7 @@ void gemm_prefill(const uint32_t *__restrict__ codes, const Params *__restrict__
     static_assert(!FullM || Aligned);
     auto input_row = [=](unsigned row) { return Aligned && !FullM ? min(row, m - 1) : row; };
     // The 128x64 benchmark tile spills with two K steps in flight on gfx906.
-    constexpr int kUnroll = TileM == 128 ? 1 : (!Aligned || RegM * RegN > 16) ? 2 : TileM == 64 ? 16 : 4;
+    constexpr int kUnroll = TileM == 128 ? 1 : (!Aligned || RegM * RegN > 16 || (TileM == 32 && RegM * RegN == 16)) ? 2 : TileM == 64 ? 16 : 4;
     const bool a_vec_aligned =
         (stride_a_words % 4) == 0 && reinterpret_cast<uintptr_t>(a) % alignof(uint4) == 0;
 

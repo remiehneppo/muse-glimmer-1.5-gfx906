@@ -126,20 +126,20 @@ __device__ inline float sum_half_score(float x) {
 }
 
 // A Wave64 processes one partition. Adjacent heads reuse K/V within a KV head.
-template <typename KV, int Heads = 1, bool Paired = false>
-__global__ __launch_bounds__(64, 2) void wave_attention(
-    const float *__restrict__ q, const KV *__restrict__ keys, const KV *__restrict__ values,
-    float *__restrict__ pm, float *__restrict__ pl, float *__restrict__ po, int pos,
-    const int32_t *device_pos, int slots, bool local, int splits) {
+template <typename KV, int Heads, bool Paired = false>
+__device__ __forceinline__ void wave_attention_body(
+    const float *__restrict__ q_tok, const KV *__restrict__ keys, const KV *__restrict__ values,
+    float *__restrict__ pm, float *__restrict__ pl, float *__restrict__ po, int query_pos,
+    int head_base, size_t out_row_base, int seg, int slots, bool local, int splits) {
     constexpr float log2e = 1.44269504089f, ln2 = 0.69314718056f;
     constexpr bool q4 = std::is_same_v<KV, KvQ4Group>;
     using Vector = std::conditional_t<q4, WaveQ4<Heads == 2>, WaveHalf>;
     constexpr int lanes = q4 ? 8 : 16, width = kHeadDim / lanes, stride = 64 / lanes;
     static_assert(Heads == 1 || Heads == 2 || (!q4 && Heads == 4));
     static_assert((kNumQHeads / kNumKVHeads) % Heads == 0);
-    int head_base = blockIdx.x * Heads, seg = blockIdx.z, lane = threadIdx.x % lanes;
+    int lane = threadIdx.x % lanes;
     int kv_head = head_base / (kNumQHeads / kNumKVHeads);
-    auto ranges = key_ranges(device_pos ? *device_pos : pos, slots, local, seg, splits);
+    auto ranges = key_ranges(query_pos, slots, local, seg, splits);
 
     static_assert(!Paired || (!q4 && Heads > 1));
     using Query = std::conditional_t<Paired, WaveQueryPair, float>;
@@ -149,7 +149,7 @@ __global__ __launch_bounds__(64, 2) void wave_attention(
     for (int g = 0; g < Heads; ++g) {
 #pragma unroll
         for (int i = 0; i < width; ++i) {
-            float x = q[(head_base + g) * kHeadDim + lane * width + i] * (kInvSqrtHeadDim * log2e);
+            float x = q_tok[(head_base + g) * kHeadDim + lane * width + i] * (kInvSqrtHeadDim * log2e);
             if constexpr (Paired) {
                 query[g][i / 2].set(i % 2, x);
             } else {
@@ -201,7 +201,7 @@ __global__ __launch_bounds__(64, 2) void wave_attention(
             for (int u = 0; u < Tile; ++u)
                 next = fmaxf(next, score[g][u]);
             // With multiple heads, skip the exact scale-by-one when the max is unchanged.
-            if (Heads == 1 || next > peak[g]) {
+            if (next > peak[g]) {
                 float scale = exp2f(peak[g] - next);
                 peak[g] = next;
                 sum[g] *= scale;
@@ -215,7 +215,7 @@ __global__ __launch_bounds__(64, 2) void wave_attention(
         for (int u = 0; u < Tile; ++u) {
 #pragma unroll
             for (int g = 0; g < Heads; ++g) {
-                float p = exp2f(score[g][u] - peak[g]);
+                float p = exp2f((peak[g] == -INFINITY) ? -INFINITY : (score[g][u] - peak[g]));
                 sum[g] += p;
                 v[u].add(p, acc[g], offset[g]);
             }
@@ -252,7 +252,7 @@ __global__ __launch_bounds__(64, 2) void wave_attention(
             for (int i = 0; i < width; ++i)
                 acc[g][i] += __shfl_xor(acc[g][i], d);
         }
-        int idx = (head_base + g) * splits + seg;
+        size_t idx = (out_row_base + size_t(g)) * size_t(splits) + size_t(seg);
         if (threadIdx.x == 0) {
             pm[idx] = max_all * ln2;
             pl[idx] = sum[g];
@@ -260,6 +260,16 @@ __global__ __launch_bounds__(64, 2) void wave_attention(
         if (threadIdx.x < lanes)
             __builtin_memcpy(po + idx * kHeadDim + lane * width, acc[g], sizeof(acc[g]));
     }
+}
+
+template <typename KV, int Heads = 1, bool Paired = false>
+__global__ __launch_bounds__(64, 2) void wave_attention(
+    const float *__restrict__ q, const KV *__restrict__ keys, const KV *__restrict__ values,
+    float *__restrict__ pm, float *__restrict__ pl, float *__restrict__ po, int pos,
+    const int32_t *device_pos, int slots, bool local, int splits) {
+    wave_attention_body<KV, Heads, Paired>(q, keys, values, pm, pl, po,
+        device_pos ? *device_pos : pos, blockIdx.x * Heads, size_t(blockIdx.x * Heads),
+        blockIdx.z, slots, local, splits);
 }
 
 inline int q4_heads_per_wave(int splits) {
@@ -291,132 +301,12 @@ __global__ __launch_bounds__(64, 2) void wave_attention_verify(
     const float *__restrict__ q, const KV *__restrict__ keys, const KV *__restrict__ values,
     float *__restrict__ pm, float *__restrict__ pl, float *__restrict__ po, int pos,
     int slots, bool local, int splits) {
-    constexpr float log2e = 1.44269504089f, ln2 = 0.69314718056f;
-    constexpr bool q4 = std::is_same_v<KV, KvQ4Group>;
-    using Vector = std::conditional_t<q4, WaveQ4<Heads == 2>, WaveHalf>;
-    constexpr int lanes = q4 ? 8 : 16, width = kHeadDim / lanes, stride = 64 / lanes;
     static_assert(Heads == 1 || Heads == 2);
-    static_assert((kNumQHeads / kNumKVHeads) % Heads == 0);
     int tok = blockIdx.x;
     int head_base = blockIdx.y * Heads;
-    int seg = blockIdx.z;
-    int lane = threadIdx.x % lanes;
-    int kv_head = head_base / (kNumQHeads / kNumKVHeads);
-    auto ranges = key_ranges(pos + tok, slots, local, seg, splits);
-
-    const float *q_tok = q + size_t(tok) * kNumQHeads * kHeadDim;
-    float query[Heads][width];
-    float q_sum[Heads] = {};
-#pragma unroll
-    for (int g = 0; g < Heads; ++g) {
-#pragma unroll
-        for (int i = 0; i < width; ++i) {
-            float x = q_tok[(head_base + g) * kHeadDim + lane * width + i] *
-                      (kInvSqrtHeadDim * log2e);
-            query[g][i] = x;
-            q_sum[g] += x;
-        }
-    }
-    float acc[Heads][width] = {};
-    float peak[Heads], sum[Heads] = {}, offset[Heads] = {};
-#pragma unroll
-    for (int g = 0; g < Heads; ++g)
-        peak[g] = -INFINITY;
-
-    auto update = [&]<int Tile>(int slot) {
-        Vector k[Tile], v[Tile];
-        float score[Heads][Tile];
-#pragma unroll
-        for (int u = 0; u < Tile; ++u) {
-            int row = (slot + u * stride) * kNumKVHeads + kv_head;
-            k[u].load(keys, row, lane);
-            v[u].load(values, row, lane);
-        }
-#pragma unroll
-        for (int u = 0; u < Tile; ++u) {
-#pragma unroll
-            for (int g = 0; g < Heads; ++g)
-                score[g][u] = k[u].dot(query[g], q_sum[g]);
-        }
-#pragma unroll
-        for (int u = 0; u < Tile; ++u) {
-#pragma unroll
-            for (int g = 0; g < Heads; ++g) {
-                float &x = score[g][u];
-                if constexpr (Heads > 1) {
-                    x = q4 ? sum_eight_score(x) : sum_half_score(x);
-                } else {
-#pragma unroll
-                    for (int d = lanes / 2; d > 0; d >>= 1)
-                        x += __shfl_xor(x, d, lanes);
-                }
-            }
-        }
-
-#pragma unroll
-        for (int g = 0; g < Heads; ++g) {
-            float next = peak[g];
-#pragma unroll
-            for (int u = 0; u < Tile; ++u)
-                next = fmaxf(next, score[g][u]);
-            if (Heads == 1 || next > peak[g]) {
-                float scale = exp2f(peak[g] - next);
-                peak[g] = next;
-                sum[g] *= scale;
-                offset[g] *= scale;
-#pragma unroll
-                for (int i = 0; i < width; ++i)
-                    acc[g][i] *= scale;
-            }
-        }
-#pragma unroll
-        for (int u = 0; u < Tile; ++u) {
-#pragma unroll
-            for (int g = 0; g < Heads; ++g) {
-                float p = exp2f(score[g][u] - peak[g]);
-                sum[g] += p;
-                v[u].add(p, acc[g], offset[g]);
-            }
-        }
-    };
-
-#pragma clang loop unroll(disable)
-    for (int part = 0; part < 2; ++part) {
-        auto span = part ? ranges.second : ranges.first;
-        int t = 0;
-        for (; t + 2 * stride <= span.length; t += 2 * stride)
-            update.template operator()<2>(span.first + t + threadIdx.x / lanes);
-        for (t += threadIdx.x / lanes; t < span.length; t += stride)
-            update.template operator()<1>(span.first + t);
-    }
-
-#pragma unroll
-    for (int g = 0; g < Heads; ++g) {
-        float max_all = peak[g];
-#pragma unroll
-        for (int d = 32; d >= lanes; d >>= 1)
-            max_all = fmaxf(max_all, __shfl_xor(max_all, d));
-        float w = peak[g] == -INFINITY ? 0.0f : exp2f(peak[g] - max_all);
-        sum[g] *= w;
-#pragma unroll
-        for (int i = 0; i < width; ++i)
-            acc[g][i] = (acc[g][i] + offset[g]) * w;
-#pragma unroll
-        for (int d = 32; d >= lanes; d >>= 1) {
-            sum[g] += __shfl_xor(sum[g], d);
-#pragma unroll
-            for (int i = 0; i < width; ++i)
-                acc[g][i] += __shfl_xor(acc[g][i], d);
-        }
-        size_t idx = (size_t(tok) * kNumQHeads + size_t(head_base + g)) * size_t(splits) +
-                     size_t(seg);
-        if (threadIdx.x == 0) {
-            pm[idx] = max_all * ln2;
-            pl[idx] = sum[g];
-        }
-        if (threadIdx.x < lanes)
-            __builtin_memcpy(po + idx * kHeadDim + lane * width, acc[g], sizeof(acc[g]));
-    }
+    wave_attention_body<KV, Heads, false>(
+        q + size_t(tok) * kNumQHeads * kHeadDim, keys, values, pm, pl, po, pos + tok,
+        head_base, size_t(tok) * kNumQHeads + size_t(head_base), blockIdx.z, slots, local, splits);
 }
 
 template <typename KV>

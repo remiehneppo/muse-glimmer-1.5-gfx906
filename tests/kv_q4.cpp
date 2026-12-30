@@ -119,6 +119,19 @@ int main() {
         for (int i = 0; i < 32; ++i) if (i != 0 && i != 7) assert(ra[i] == rb[i]);
     }
 
+    // Extreme lo (+/-1e10) must yield finite scale/offset and dequantized values.
+    for (float lo_val : {1e10f, -1e10f}) {
+        float extreme[32];
+        for (int i = 0; i < 32; ++i) extreme[i] = lo_val;
+        KvQ4Group g{};
+        kv_q4_quantize_group(extreme, g);
+        assert(std::isfinite(host_f16_to_f32(g.scale_bits)));
+        assert(std::isfinite(host_f16_to_f32(g.offset_bits)));
+        float rec[32]{};
+        kv_q4_dequantize_group(g, rec);
+        for (float v : rec) assert(std::isfinite(v));
+    }
+
     std::cout << "kv_q4 host tests PASS\n";
     return 0;
 }

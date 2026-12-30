@@ -88,7 +88,7 @@ __global__ __launch_bounds__(Heads * 16) void gqa_tile_attention_q4(
                     x = __builtin_amdgcn_fdot2(query[i], k[i][j], x, false);
             }
             float score = sum_half_score(x);
-            float p = exp2f(-fabsf(score - peak));
+            float p = (peak == -INFINITY || score == -INFINITY) ? 0.0f : exp2f(-fabsf(score - peak));
             if (score > peak) {
                 peak = score;
                 sum *= p;

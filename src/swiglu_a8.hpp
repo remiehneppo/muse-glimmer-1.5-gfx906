@@ -2,6 +2,7 @@
 #include "a8.hpp"
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
 
 namespace muse {
 #ifdef __HIP__
@@ -148,6 +149,8 @@ __global__ void batched_swiglu_a8_stage2(const float *z_out, const float *peaks,
 
 inline void launch_swiglu_a8(hipStream_t stream, const float *gate_up, int m, int k,
                              float *z, float *peaks, float *sx, int8_t *codes, int32_t *sums) {
+    if (k <= 0 || (k % 256) != 0 || (k / 256) > 256)
+        throw std::invalid_argument("launch_swiglu_a8 requires positive k <= 65536 divisible by 256");
     dim3 grid(k / 256, m);
     hipLaunchKernelGGL(batched_swiglu_stage1, grid, 256, 0, stream, gate_up, k, z, peaks);
     hipLaunchKernelGGL(batched_swiglu_a8_stage2, grid, 256, 0, stream, z, peaks, k, sx, codes, sums);

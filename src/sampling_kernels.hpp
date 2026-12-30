@@ -117,8 +117,8 @@ __global__ void topk_stage1(const float *logits, int n, int top_k, float *out_va
         values[count++][tid] = isfinite(v) ? v : -INFINITY;
     }
     unsigned removed = 0;
-    __shared__ float s_val[256];
-    __shared__ int32_t s_id[256];
+    __shared__ float s_val[4];
+    __shared__ int32_t s_id[4];
 
     for (int r = 0; r < top_k; ++r) {
         int best_loc = -1;
@@ -193,6 +193,8 @@ __global__ void topk_topp_sample_stage2(const float *cand_vals, const int32_t *c
     __shared__ float top_vals[64];
     __shared__ int32_t top_ids[64];
 
+    if (top_k < 1) top_k = 1;
+    if (top_k > 64) top_k = 64;
     for (int r = 0; r < top_k; ++r) {
         int best_loc = -1;
         float bv = -INFINITY;
@@ -244,6 +246,7 @@ __global__ void topk_topp_sample_stage2(const float *cand_vals, const int32_t *c
             }
         };
         if (top_ids[0] == INT32_MAX || !isfinite(top_vals[0])) {
+            if (!batch) *rng_state = next_target_state(*rng_state);
             *out_id = 0;
             write_fallback(0);
             return;
@@ -262,6 +265,7 @@ __global__ void topk_topp_sample_stage2(const float *cand_vals, const int32_t *c
             valid_k = r + 1;
         }
         if (valid_k == 0 || !(sum_e > 0.0f)) {
+            if (!batch) *rng_state = next_target_state(*rng_state);
             *out_id = (top_ids[0] >= 0 && top_ids[0] != INT32_MAX) ? top_ids[0] : 0;
             write_fallback(*out_id);
             return;
@@ -316,40 +320,31 @@ constexpr int kFullVocabBlocks = 64;
 __launch_bounds__(256)
 __global__ void full_vocab_max_stage1(const float *__restrict__ logits, int n,
                                       float *__restrict__ block_max,
-                                      int32_t *__restrict__ block_argmax) {
+                                      int32_t *__restrict__ /*block_argmax*/) {
     int tid = threadIdx.x;
     int bid = blockIdx.x;
     int stride = kFullVocabBlocks * 256;
     float bv = -INFINITY;
-    int32_t bi = INT32_MAX;
     for (int idx = bid * 256 + tid; idx < n; idx += stride) {
         float v = logits[idx];
         if (!isfinite(v))
             continue;
-        if (v > bv || (v == bv && idx < bi)) {
+        if (v > bv)
             bv = v;
-            bi = idx;
-        }
     }
     __shared__ float s_val[256];
-    __shared__ int32_t s_id[256];
     s_val[tid] = bv;
-    s_id[tid] = bi;
     __syncthreads();
     for (int step = 128; step > 0; step >>= 1) {
         if (tid < step) {
             float ov = s_val[tid + step];
-            int32_t oi = s_id[tid + step];
-            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_id[tid])) {
+            if (ov > s_val[tid])
                 s_val[tid] = ov;
-                s_id[tid] = oi;
-            }
         }
         __syncthreads();
     }
     if (tid == 0) {
         block_max[bid] = s_val[0];
-        block_argmax[bid] = s_id[0];
     }
 }
 
@@ -404,7 +399,7 @@ __global__ void full_vocab_pick_stage2(const float *logits, int n, float top_p,
     double total = nucleus_sum(mass, partial);
     uint64_t cutoff = 0;
     if (top_p < 1.f && total > 0) {
-        double threshold = top_p * total;
+        double threshold = fmax(double(top_p) * total, DBL_MIN);
         // Leading one bits in ~id are common to every candidate.
         int id_bits = (n > 1) ? (32 - __clz(unsigned(n - 1))) : 0;
         for (int bit = 63; bit >= 0; --bit) {

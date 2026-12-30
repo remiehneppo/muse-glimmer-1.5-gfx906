@@ -30,7 +30,8 @@ constexpr int kInvShiftDefault = 8;
 constexpr int kInvShiftMax = 9;
 constexpr int kInvMaxSplits = 1 << kInvShiftMax;
 constexpr int inv_segment_keys(int pos, int shift = kInvShiftDefault) {
-    return 1 << (std::bit_width(unsigned(pos) + 1u) - shift);
+    const int bw = int(std::bit_width(unsigned(pos) + 1u));
+    return bw <= shift ? 1 : (1 << (bw - shift));
 }
 
 // Trim only whole Wave64 tiles of empty states. Keep segment boundaries, row
@@ -38,7 +39,8 @@ constexpr int inv_segment_keys(int pos, int shift = kInvShiftDefault) {
 constexpr AttentionSplits compact_inv_splits(int pos, AttentionSplits splits) {
     if (splits.global_seg) {
         const int active = pos / splits.global_seg + 1;
-        splits.global = ((active + 63) / 64) * 64;
+        const int compacted = ((active + 63) / 64) * 64;
+        if (compacted < splits.global) splits.global = compacted;
     }
     return splits;
 }

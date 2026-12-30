@@ -205,6 +205,8 @@ inline void launch_gate_swiglu(hipStream_t stream, const uint32_t *codes, const 
     constexpr unsigned n = 39936, k = 6656;
     if (m == 0u || (m % 64u) != 0u)
         throw std::invalid_argument("launch_gate_swiglu requires positive multiple of 64 rows");
+    if ((reinterpret_cast<uintptr_t>(a) % alignof(uint4)) != 0u)
+        throw std::invalid_argument("launch_gate_swiglu requires 16-byte aligned activation pointer");
     auto kernel = gemm_prefill<64, 64, 4, 4, kProjectionRows, true, true, true, false, false, true>;
     hipLaunchKernelGGL(kernel, dim3(m / 64, n / 64), 256, 0, stream, codes, params, a, k / 4,
                        sums, k / 256, sx, m, n, k / 256, z, n / 2);
@@ -227,10 +229,11 @@ inline void launch_projection(hipStream_t stream, const uint32_t *codes, const P
             throw std::invalid_argument("unsupported interleaved projection");
     }
 
-    auto launch_tile = [&]<unsigned M, unsigned N, unsigned RM, unsigned RN, bool Full = false>(
-                           unsigned rows, bool weight_first, const uint32_t *a_p,
-                           const int32_t *sums_p, const float *sx_p, float *out_p) {
-        if (weight_first) {
+    auto launch_tile = [&]<unsigned M, unsigned N, unsigned RM, unsigned RN, bool Aligned = false,
+                           bool Full = false>(
+                           unsigned rows, const uint32_t *a_p, const int32_t *sums_p,
+                           const float *sx_p, float *out_p) {
+        if constexpr (Aligned) {
             constexpr bool reuse = (M == 64 && N == 64);
             dim3 grid = reuse ? dim3((rows + M - 1) / M, n / N) : dim3(n / N, (rows + M - 1) / M);
             hipLaunchKernelGGL(
@@ -332,32 +335,46 @@ inline void launch_projection(hipStream_t stream, const uint32_t *codes, const P
                                groups, out_p, stride_out);
             break;
         case ProjectionOp::Prefill8x16:
-            launch_tile.template operator()<8, 16, 1, 2>(rows, seg.weight_first, a_p, sums_p, sx_p,
-                                                         out_p);
+            launch_tile.template operator()<8, 16, 1, 2, false>(rows, a_p, sums_p, sx_p, out_p);
             break;
         case ProjectionOp::Prefill8x64:
-            launch_tile.template operator()<8, 64, 2, 4>(rows, seg.weight_first, a_p, sums_p, sx_p,
-                                                         out_p);
+            launch_tile.template operator()<8, 64, 2, 4, false>(rows, a_p, sums_p, sx_p, out_p);
             break;
         case ProjectionOp::Prefill16x16:
-            launch_tile.template operator()<16, 16, 2, 2>(rows, seg.weight_first, a_p, sums_p, sx_p,
-                                                          out_p);
+            launch_tile.template operator()<16, 16, 2, 2, false>(rows, a_p, sums_p, sx_p, out_p);
             break;
         case ProjectionOp::Prefill16x32:
-            launch_tile.template operator()<16, 32, 2, 4>(rows, seg.weight_first, a_p, sums_p, sx_p,
-                                                          out_p);
+            if constexpr (Rows == kProjectionRows) {
+                if (seg.weight_first) {
+                    launch_tile.template operator()<16, 32, 2, 4, true>(rows, a_p, sums_p, sx_p,
+                                                                         out_p);
+                    break;
+                }
+            }
+            launch_tile.template operator()<16, 32, 2, 4, false>(rows, a_p, sums_p, sx_p, out_p);
             break;
         case ProjectionOp::Prefill16x64:
-            launch_tile.template operator()<16, 64, 4, 4>(rows, seg.weight_first, a_p, sums_p, sx_p,
-                                                          out_p);
+            launch_tile.template operator()<16, 64, 4, 4, false>(rows, a_p, sums_p, sx_p, out_p);
             break;
         case ProjectionOp::Prefill32x64:
-            launch_tile.template operator()<32, 64, 4, 4>(rows, seg.weight_first, a_p, sums_p, sx_p,
-                                                          out_p);
+            if constexpr (Rows == kProjectionRows) {
+                if (seg.weight_first) {
+                    launch_tile.template operator()<32, 64, 4, 4, true>(rows, a_p, sums_p, sx_p,
+                                                                         out_p);
+                    break;
+                }
+            }
+            launch_tile.template operator()<32, 64, 4, 4, false>(rows, a_p, sums_p, sx_p, out_p);
             break;
         case ProjectionOp::Prefill64x64:
-            launch_tile.template operator()<64, 64, 4, 4>(rows, seg.weight_first, a_p, sums_p, sx_p,
-                                                          out_p);
+            if constexpr (Rows == kProjectionRows) {
+                if (seg.weight_first) {
+                    launch_tile.template operator()<64, 64, 4, 4, true>(rows, a_p, sums_p, sx_p,
+                                                                         out_p);
+                    break;
+                }
+            }
+            launch_tile.template operator()<64, 64, 4, 4, false>(rows, a_p, sums_p, sx_p, out_p);
             break;
         case ProjectionOp::Prefill64x64Full:
             if constexpr (Rows == kProjectionRows) {
@@ -372,8 +389,8 @@ inline void launch_projection(hipStream_t stream, const uint32_t *codes, const P
                     break;
                 }
 #endif
-                launch_tile.template operator()<64, 64, 4, 4, true>(rows, true, a_p, sums_p, sx_p,
-                                                                    out_p);
+                launch_tile.template operator()<64, 64, 4, 4, true, true>(rows, a_p, sums_p, sx_p,
+                                                                          out_p);
             }
             break;
         case ProjectionOp::Ref:

@@ -96,7 +96,7 @@ __global__ __launch_bounds__(kOrderedThreads<KV>) void ordered_attention(
 #pragma unroll
     for (int i = 0; i < per_lane; ++i) {
         float next = fmaxf(peak, x[i]);
-        float weight = expf(-fabsf(peak - x[i]));
+        float weight = (peak == -INFINITY || x[i] == -INFINITY) ? 0.0f : expf(-fabsf(peak - x[i]));
         scales[per_lane * d + i] = x[i] > peak ? weight : 1;
         scores[per_lane * d + i] = x[i] > peak ? 1 : weight;
         peak = next;
@@ -254,7 +254,7 @@ __global__ __launch_bounds__(kHeadsPerKV * Lanes * TileQ) void prefill_attention
             float score = prefill_score<Lanes>(partial);
             // One of the two softmax factors is exactly one. Rescale
             // the accumulated state only when the running max changes.
-            float p = expf(-fabsf(score - peak));
+            float p = (peak == -INFINITY || score == -INFINITY) ? 0.0f : expf(-fabsf(score - peak));
             if (score > peak) {
                 peak = score;
                 sum *= p;
@@ -628,8 +628,8 @@ __global__ __launch_bounds__(BlockThreads, fa2_min_waves_per_eu(BlockThreads, Ti
                     for (int i = 0; i < width; ++i)
                         acc[i] *= scale;
                 }
-                float p0 = fast_exp2f(s0 - peak);
-                float p1 = fast_exp2f(s1 - peak);
+                float p0 = (peak == -INFINITY) ? 0.0f : fast_exp2f(s0 - peak);
+                float p1 = (peak == -INFINITY) ? 0.0f : fast_exp2f(s1 - peak);
                 sum += p0 + p1;
                 WaveHalf2 pp{_Float16(p0), _Float16(p1)};
 #pragma unroll

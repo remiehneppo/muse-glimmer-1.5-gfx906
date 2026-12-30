@@ -281,7 +281,7 @@ __global__ __launch_bounds__(kHeadDim, 1) void attention_splitk_reduce_long(cons
         const size_t idx = base + first + j % 64;
         float weight = expf(partial_m[idx] - global_m);
         float norm = partial_l[idx] * weight;
-#pragma unroll
+#pragma clang loop unroll_count(8)
         for (int lane = 0; lane < 64; ++lane) {
             float w = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(weight), lane));
             total_l += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(norm), lane));

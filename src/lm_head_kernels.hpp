@@ -105,7 +105,8 @@ __global__ void lm_head_greedy_stage1(const uint32_t *codes, const Params *param
     __shared__ float slot_vals[4];
     __shared__ int32_t slot_ids[4];
     if (lane == 0) {
-        slot_vals[slot] = valid ? softcap_logit(total * sx) : -INFINITY;
+        float sc = valid ? softcap_logit(total * sx) : -INFINITY;
+        slot_vals[slot] = isfinite(sc) ? sc : -INFINITY;
         slot_ids[slot] = valid ? row : INT32_MAX;
     }
     __syncthreads();
@@ -248,6 +249,12 @@ inline unsigned launch_lm_head_verify_argmax_stage1(
     unsigned m, unsigned n, unsigned groups, float *block_vals, int32_t *block_ids) {
     if (m < 1u || m > 16u)
         throw std::invalid_argument("launch_lm_head_verify_argmax_stage1 requires m in [1, 16]");
+    if ((n % kVerifyArgmaxTileN) != 0u)
+        throw std::invalid_argument("launch_lm_head_verify_argmax_stage1 requires (n % kVerifyArgmaxTileN) == 0");
+    if ((stride_a_words % 4u) != 0u)
+        throw std::invalid_argument("launch_lm_head_verify_argmax_stage1 requires (stride_a_words % 4) == 0");
+    if ((uintptr_t(a) % 16u) != 0u)
+        throw std::invalid_argument("launch_lm_head_verify_argmax_stage1 requires a to be 16-byte aligned");
     unsigned nblocks = verify_argmax_blocks(n);
     VerifyArgmaxStore store{block_vals, block_ids};
     if (m <= 8u) {
