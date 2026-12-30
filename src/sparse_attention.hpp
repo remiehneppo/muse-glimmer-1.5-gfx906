@@ -189,6 +189,16 @@ inline void launch_sparse_select(hipStream_t stream, int groups, const float *sc
 struct SparseScratch {
     Buffer mn, mx, qmat, score, list;
     static constexpr size_t plane = size_t(kNumKVHeads) * kHeadDim * kSparseMaxBlocks;
+    static constexpr size_t estimated_bytes(int global_layers) {
+        const size_t summary = plane * size_t(global_layers) * sizeof(float);
+        const size_t qmat_bytes =
+            size_t(kNumKVHeads) * kSparseMaxGroups * kHeadsPerKV * 2u * kHeadDim * sizeof(float);
+        const size_t score_bytes =
+            size_t(kNumKVHeads) * kSparseMaxGroups * kSparseMaxBlocks * sizeof(float);
+        const size_t list_bytes =
+            size_t(kNumKVHeads) * kSparseMaxGroups * kSparseListStride * sizeof(int32_t);
+        return 2u * summary + qmat_bytes + score_bytes + list_bytes;
+    }
     // Only complete 64-key blocks can survive a chunk boundary. Never share
     // summaries across Global layers or restore them from a different session.
     std::vector<int> valid;

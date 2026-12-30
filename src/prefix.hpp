@@ -35,6 +35,7 @@ class PrefixState {
     std::optional<PrefixKey> key;
     std::vector<int> history, chunks;
     size_t ring_watermark_ = 0;
+    size_t prev_ring_watermark_ = 0;
     bool logits = false;
 
   public:
@@ -46,6 +47,7 @@ class PrefixState {
             throw std::invalid_argument("incompatible snapshot");
         history = saved.history;
         chunks = saved.chunks;
+        prev_ring_watermark_ = ring_watermark_;
         ring_watermark_ = history.size();
         key = saved.key;
         logits = saved.logits;
@@ -58,6 +60,7 @@ class PrefixState {
         history.clear();
         chunks.clear();
         ring_watermark_ = 0;
+        prev_ring_watermark_ = 0;
         logits = false;
     }
     void rollback(size_t new_len) {
@@ -75,7 +78,7 @@ class PrefixState {
         if (new_len > history.size())
             throw std::invalid_argument("prefix rollback exceeds history size");
         rollback_unchecked(new_len);
-        ring_watermark_ = new_len;
+        ring_watermark_ = std::max(prev_ring_watermark_, new_len);
     }
 
   private:
@@ -140,6 +143,7 @@ class PrefixState {
             logits = write(position(), ids);
             history.insert(history.end(), ids.begin(), ids.end());
             chunks.push_back(int(ids.size()));
+            prev_ring_watermark_ = ring_watermark_;
             ring_watermark_ = std::max(ring_watermark_, history.size());
         } catch (...) {
             reset();

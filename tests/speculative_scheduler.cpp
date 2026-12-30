@@ -238,7 +238,7 @@ void test_eos_and_emit_cancellation_rollback() {
         assert(out == (std::vector<int>{10, 20, 2}));
         assert(driver.pos == 12);
         assert(driver.rollback_calls == 1);
-        assert(summary.total_accepted == 1);
+        assert(summary.total_accepted == 2);
     }
 
     // Mid-block emit cancellation stops immediately and rolls back un-emitted draft slots.
@@ -263,7 +263,7 @@ void test_eos_and_emit_cancellation_rollback() {
         assert(out == (std::vector<int>{10, 20, 21}));
         assert(driver.pos == 12);
         assert(driver.rollback_calls == 1);
-        assert(summary.total_accepted == 1);
+        assert(summary.total_accepted == 2);
     }
 }
 

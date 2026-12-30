@@ -386,19 +386,46 @@ void test_validation_and_gating() {
 #ifdef MUSE_LZ4
     SessionCache packed(1 << 20, 2, 512, 1, true), native(1 << 20, 2, 512, 1);
     auto many = make_ids(512);
+    // (a) Compressible non-zero patterned KV data.
     t.populate(512, 1);
-    t.clear_device();
+    for (size_t i = 0; i < t.global_kv.size(); ++i)
+        t.global_kv[i] = uint8_t(1 + ((i / 4) % 7));
+    for (size_t i = 0; i < t.local_kv.size(); ++i)
+        t.local_kv[i] = uint8_t(1 + ((i / 4) % 7));
+    const auto expected_g = t.global_kv;
+    const auto expected_l = t.local_kv;
     packed.save("ws", "a", key, make_state(key, many, {512}, 1, 2), t);
     native.save("ws", "a", key, make_state(key, many, {512}, 1, 2), t);
     assert(packed.used() < native.used());
     t.populate(512, 2);
     assert(packed.restore("ws", key, many, t));
-    for (auto byte : t.global_kv)
-        assert(!byte);
-    for (auto byte : t.local_kv)
-        assert(!byte);
+    assert(t.global_kv == expected_g && t.local_kv == expected_l);
     packed.clear();
     assert(packed.used() == 0);
+    // (b) High-entropy incompressible KV data: native fallback, byte-exact restore.
+    // The pattern() hash is compressible by LZ4 (it packs to ~86% of the raw size),
+    // so inject true high-entropy bytes via a deterministic PRNG instead.
+    SessionCache packed2(1 << 20, 2, 512, 1, true), native2(1 << 20, 2, 512, 1);
+    t.populate(512, 1);
+    uint32_t rng_state = 0x9E3779B9u;
+    auto next_rand = [&]() {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 17;
+        rng_state ^= rng_state << 5;
+        return uint8_t(rng_state & 0xFFu);
+    };
+    for (auto &byte : t.global_kv)
+        byte = next_rand();
+    for (auto &byte : t.local_kv)
+        byte = next_rand();
+    const auto expected_g2 = t.global_kv;
+    const auto expected_l2 = t.local_kv;
+    packed2.save("ws", "a", key, make_state(key, many, {512}, 1, 2), t);
+    native2.save("ws", "a", key, make_state(key, many, {512}, 1, 2), t);
+    assert(packed2.used() == native2.used());
+    t.populate(512, 2);
+    assert(packed2.restore("ws", key, many, t));
+    assert(t.global_kv == expected_g2 && t.local_kv == expected_l2);
 #endif
     assert(!cache.restore("ws", key, {}, t).has_value());
 }

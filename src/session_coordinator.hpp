@@ -12,6 +12,7 @@
 #include <cmath>
 #include <concepts>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <iomanip>
 #include <iostream>
@@ -338,9 +339,9 @@ inline bool get_field_from(const std::map<std::string, std::string> &fields, con
     out = *raw;
     return true;
 }
-inline ServeRequest parse_serve_request(const std::string &line, int default_max_tokens,
+inline ServeRequest parse_serve_request(const std::map<std::string, std::string> &fields,
+                                        int default_max_tokens,
                                         const SamplerConfig &default_sampler) {
-    const auto fields = parse_flat_json(line);
     ServeRequest req{};
     auto field = [&](const char *key, std::string fallback) {
         std::string raw;
@@ -399,6 +400,11 @@ inline ServeRequest parse_serve_request(const std::string &line, int default_max
     if (!std::isfinite(req.sampler.temperature) || !std::isfinite(req.sampler.top_p))
         throw std::invalid_argument("nonfinite sampling parameter");
     return req;
+}
+
+inline ServeRequest parse_serve_request(const std::string &line, int default_max_tokens,
+                                        const SamplerConfig &default_sampler) {
+    return parse_serve_request(parse_flat_json(line), default_max_tokens, default_sampler);
 }
 
 inline std::string format_startup_json(const StartupTiming &st) {
@@ -538,13 +544,19 @@ class SessionCoordinator {
                      std::istream *acks = nullptr,
                      const std::function<bool(std::string &)> &ack_reader = nullptr) {
         std::string parsed_request_id;
-        try {
-            auto fields = parse_flat_json(line);
-            if (auto it = fields.find("request_id"); it != fields.end())
-                parsed_request_id = validate_serve_id(it->second);
-        } catch (...) { /* error path below reports generically */ }
         if (line.find_first_not_of(" \t\r") == std::string::npos)
             return false;
+        std::map<std::string, std::string> fields;
+        std::exception_ptr parse_err;
+        try {
+            fields = parse_flat_json(line);
+            if (auto it = fields.find("request_id"); it != fields.end())
+                parsed_request_id = validate_serve_id(it->second);
+        } catch (const std::exception &) {
+            if (parse_err == nullptr)
+                parse_err = std::current_exception();
+            /* error path below reports generically */
+        }
         auto cancelled = [&] { return is_cancelled && is_cancelled(); };
         using Clock = std::chrono::steady_clock;
         auto elapsed = [](auto start) {
@@ -552,8 +564,10 @@ class SessionCoordinator {
         };
         bool touched_engine = false;
         try {
+            if (parse_err)
+                std::rethrow_exception(parse_err);
             const ServeRequest req =
-                parse_serve_request(line, cfg_.default_max_tokens, cfg_.default_sampler);
+                parse_serve_request(fields, cfg_.default_max_tokens, cfg_.default_sampler);
             if (req.token_ack && !acks && !ack_reader)
                 throw std::invalid_argument("no token acknowledgement stream");
             InferenceTrace trace(cfg_.trace_layers || req.trace_layers, req.request_id);
@@ -665,6 +679,8 @@ class SessionCoordinator {
                 }
             };
             auto emit_cb = [&](int token) {
+                if (cancelled())
+                    return false;
                 if (req.stream)
                     out << "{\"request_id\":\"" << req.request_id << "\",\"token\":" << token
                         << (req.token_ack ? ",\"ack\":true}" : "}") << std::endl;

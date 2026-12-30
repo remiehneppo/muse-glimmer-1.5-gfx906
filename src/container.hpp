@@ -1,14 +1,20 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace muse {
@@ -154,6 +160,28 @@ inline size_t dtype_itemsize(uint8_t code) {
     }
 }
 
+// Move-only RAII owner for a container file descriptor.
+struct ContainerFd {
+    int fd = -1;
+
+    explicit ContainerFd(int fd_) : fd(fd_) {}
+    ContainerFd(const ContainerFd &) = delete;
+    ContainerFd &operator=(const ContainerFd &) = delete;
+    ContainerFd(ContainerFd &&other) noexcept : fd(std::exchange(other.fd, -1)) {}
+    ContainerFd &operator=(ContainerFd &&other) noexcept {
+        if (this != &other) {
+            if (fd >= 0)
+                ::close(fd);
+            fd = std::exchange(other.fd, -1);
+        }
+        return *this;
+    }
+    ~ContainerFd() {
+        if (fd >= 0)
+            ::close(fd);
+    }
+};
+
 struct TensorEntry {
     std::string name;
     uint8_t dtype_code = 0;
@@ -168,6 +196,9 @@ class Container {
     std::string revision_;
     uint64_t data_offset_ = 0;
     uint64_t file_size_ = 0;
+    dev_t dev_ = 0;
+    ino_t ino_ = 0;
+    uint64_t stat_size_ = 0;
     std::vector<TensorEntry> entries_;
     std::unordered_map<std::string, size_t> by_name_;
 
@@ -189,6 +220,24 @@ class Container {
         return rem == 0 ? v : v + (align - rem);
     }
 
+    static void pread_exact(int fd, void *dst, size_t nbytes, uint64_t off,
+                            const std::string &label) {
+        size_t got = 0;
+        while (got < nbytes) {
+            ssize_t r = ::pread(fd, static_cast<uint8_t *>(dst) + got, nbytes - got,
+                                static_cast<off_t>(off + got));
+            if (r < 0) {
+                if (errno == EINTR)
+                    continue;
+                throw std::runtime_error("pread failed for " + label + ": " +
+                                         std::strerror(errno));
+            }
+            if (r == 0)
+                throw std::runtime_error("unexpected EOF reading " + label);
+            got += static_cast<size_t>(r);
+        }
+    }
+
 public:
 #ifdef MUSE_REVISION
     static Container open(const std::string &path,
@@ -196,18 +245,22 @@ public:
 #else
     static Container open(const std::string &path, const std::string &expected_revision = "") {
 #endif
-        std::ifstream f(path, std::ios::binary | std::ios::ate);
-        if (!f)
+        int raw_fd = ::open(path.c_str(), O_RDONLY);
+        if (raw_fd < 0)
             throw std::runtime_error("cannot open container: " + path);
-        auto end_pos = f.tellg();
-        if (end_pos < 0 || static_cast<uint64_t>(end_pos) < kContainerHeaderSize)
+        ContainerFd fd(raw_fd);
+        struct stat st{};
+        if (::fstat(fd.fd, &st) != 0)
+            throw std::runtime_error("fstat failed for container: " + path);
+        if (!S_ISREG(st.st_mode))
+            throw std::runtime_error("container is not a regular file: " + path);
+        if (static_cast<int64_t>(st.st_size) < 0 ||
+            uint64_t(st.st_size) < kContainerHeaderSize)
             throw std::runtime_error("container shorter than header");
-        uint64_t actual_size = static_cast<uint64_t>(end_pos);
-        f.seekg(0);
+        uint64_t actual_size = uint64_t(st.st_size);
 
         uint8_t hdr[kContainerHeaderSize];
-        if (!f.read(reinterpret_cast<char *>(hdr), kContainerHeaderSize))
-            throw std::runtime_error("failed to read container header");
+        pread_exact(fd.fd, hdr, kContainerHeaderSize, 0, "container header");
 
         if (std::memcmp(hdr, "MI50CNT\0", 8) != 0)
             throw std::runtime_error("invalid container magic");
@@ -249,8 +302,7 @@ public:
             throw std::runtime_error("container file size mismatch");
 
         std::vector<uint8_t> dir(dir_length);
-        if (!f.read(reinterpret_cast<char *>(dir.data()), static_cast<std::streamsize>(dir_length)))
-            throw std::runtime_error("failed to read container directory");
+        pread_exact(fd.fd, dir.data(), dir_length, kContainerHeaderSize, "container directory");
         auto dir_digest = sha256(dir.data(), dir.size());
         if (std::memcmp(dir_digest.data(), hdr + 104, 32) != 0)
             throw std::runtime_error("container directory checksum mismatch");
@@ -260,6 +312,9 @@ public:
         c.revision_ = revision;
         c.data_offset_ = data_offset;
         c.file_size_ = file_size;
+        c.dev_ = st.st_dev;
+        c.ino_ = st.st_ino;
+        c.stat_size_ = uint64_t(st.st_size);
         if (uint64_t(tensor_count) * kContainerEntryFixedSize > dir.size())
             throw std::runtime_error("container tensor count exceeds directory size");
         c.entries_.reserve(tensor_count);
@@ -356,7 +411,41 @@ public:
         return e;
     }
 
+    void verify_fd_identity(int fd) const {
+        struct stat st{};
+        if (::fstat(fd, &st) != 0)
+            throw std::runtime_error("fstat failed for container: " + path_);
+        if (!S_ISREG(st.st_mode))
+            throw std::runtime_error("container is not a regular file: " + path_);
+        if (st.st_dev != dev_ || st.st_ino != ino_ || uint64_t(st.st_size) != stat_size_)
+            throw std::runtime_error("container file changed on disk (TOCTOU): " + path_);
+    }
+
+    ContainerFd open_verified_fd(int extra_flags = 0) const {
+        int fd = ::open(path_.c_str(), O_RDONLY | extra_flags);
+        if (fd < 0)
+            throw std::runtime_error("cannot reopen container: " + path_);
+        ContainerFd wrapped(fd);
+        verify_fd_identity(fd);
+        return wrapped;
+    }
+
+    void read_tensor_fd(int fd, const TensorEntry &e, void *dst, bool verify_sha256 = true) const {
+        pread_exact(fd, dst, static_cast<size_t>(e.nbytes), e.offset, "tensor " + e.name);
+        if (verify_sha256) {
+            auto got = sha256(dst, static_cast<size_t>(e.nbytes));
+            if (got != e.sha256)
+                throw std::runtime_error("tensor SHA-256 mismatch: " + e.name);
+        }
+    }
+
     std::ifstream open_tensor(const TensorEntry &e) const {
+        struct stat st{};
+        if (::stat(path_.c_str(), &st) != 0)
+            throw std::runtime_error("cannot stat container: " + path_);
+        if (!S_ISREG(st.st_mode) || st.st_dev != dev_ || st.st_ino != ino_ ||
+            uint64_t(st.st_size) != stat_size_)
+            throw std::runtime_error("container file changed on disk (TOCTOU): " + path_);
         std::ifstream f(path_, std::ios::binary);
         if (!f)
             throw std::runtime_error("cannot reopen container: " + path_);
@@ -365,14 +454,8 @@ public:
     }
 
     void read_tensor(const TensorEntry &e, void *dst, bool verify_sha256 = true) const {
-        auto f = open_tensor(e);
-        if (!f.read(static_cast<char *>(dst), static_cast<std::streamsize>(e.nbytes)))
-            throw std::runtime_error("failed reading tensor: " + e.name);
-        if (verify_sha256) {
-            auto got = sha256(dst, static_cast<size_t>(e.nbytes));
-            if (got != e.sha256)
-                throw std::runtime_error("tensor SHA-256 mismatch: " + e.name);
-        }
+        auto fd = open_verified_fd();
+        read_tensor_fd(fd.fd, e, dst, verify_sha256);
     }
 };
 

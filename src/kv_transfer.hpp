@@ -12,6 +12,10 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#if defined(__linux__) || defined(__unix__)
+#include <signal.h>
+#include <pthread.h>
+#endif
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -740,6 +744,12 @@ class KvTransfer {
         workers_.reserve(kCopyThreads);
         for (size_t i = 0; i < kCopyThreads; ++i) {
             workers_.emplace_back([this] {
+#if defined(__linux__) || defined(__unix__)
+                sigset_t sigusr1;
+                sigemptyset(&sigusr1);
+                sigaddset(&sigusr1, SIGUSR1);
+                pthread_sigmask(SIG_BLOCK, &sigusr1, nullptr);
+#endif
                 uint64_t seen_gen = 0;
                 for (;;) {
                     std::unique_lock<std::mutex> lk(pool_mu_);

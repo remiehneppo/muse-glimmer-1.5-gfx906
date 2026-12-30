@@ -142,4 +142,29 @@ int main() {
     assert(threw);
     wm.rollback_restored_ring(2000);
     assert(wm.position() == 2000);
+
+    // Regression: rollback_restored_ring must not drop ring_watermark_ below
+    // prev_ring_watermark_, so a later over-deep rollback is still rejected.
+    {
+        PrefixState wm2(capped);
+        wm2.prepare(base, long_ids);
+        for (int i = 0; i < 2500; i += 128)
+            wm2.forward(std::span(long_ids).subspan(i, std::min(128, 2500 - i)), write);
+        wm2.rollback_restored_ring(2000);
+        assert(wm2.position() == 2000);
+        // Forward a short speculative block; prev_ring_watermark_ is 2432 (the
+        // watermark before the final forward to 2500) and ring_watermark_ is 2432
+        // after the first rollback_restored_ring(2000).
+        wm2.forward(std::span(long_ids).subspan(2000, 10), write);
+        assert(wm2.position() == 2010);
+        wm2.rollback_restored_ring(2000);
+        assert(wm2.position() == 2000);
+        bool overdeep_threw = false;
+        try {
+            wm2.rollback(2000 - (capped.ring - window) - 1);
+        } catch (const std::invalid_argument &) {
+            overdeep_threw = true;
+        }
+        assert(overdeep_threw);
+    }
 }

@@ -36,7 +36,7 @@ concept KvTierPort =
         t.demote_vram_to_host(slab, host, nbytes);
         { t.pinned_l2_pool() } -> std::convertible_to<std::shared_ptr<PinnedHostPool>>;
         { t.logits_bytes() } -> std::convertible_to<size_t>;
-        t.copy_logits_device(slab, false);
+        t.copy_logits_device(slab, false, true);
         t.demote_logits_to_host(slab, host);
         t.copy_logits_to_host(fhost);
         { t.has_assistant() } -> std::convertible_to<bool>;

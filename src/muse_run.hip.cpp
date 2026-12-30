@@ -5,6 +5,7 @@
 #include <cmath>
 #include <csignal>
 #include <cerrno>
+#include <cstdio>
 #include <poll.h>
 #include <signal.h>
 #include <unistd.h>
@@ -24,6 +25,45 @@
 namespace {
 using namespace muse;
 volatile std::sig_atomic_t cancelled = 0;
+
+void validate_prompt_name(const std::string &name) {
+    if (name.empty() || name == "." || name == ".." ||
+        name.find("..") != std::string::npos) {
+        throw std::invalid_argument("invalid prompt name: " + name);
+    }
+    for (unsigned char c : name) {
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+              c == '.' || c == '_' || c == '-')) {
+            throw std::invalid_argument("invalid prompt name: " + name);
+        }
+    }
+}
+
+std::string json_escape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        switch (c) {
+        case '\\': out += "\\\\"; break;
+        case '"': out += "\\\""; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                out += buf;
+            } else {
+                out += static_cast<char>(c);
+            }
+            break;
+        }
+    }
+    return out;
+}
 
 KvMode parse_kv_mode(const std::string &s) {
     if (s == "fp16")
@@ -53,7 +93,9 @@ parse_named_prompts(const std::string &spec) {
         auto colon = part.find(':');
         if (colon == std::string::npos || colon == 0)
             throw std::invalid_argument("invalid --eval-prompts entry: " + part);
-        out.emplace_back(part.substr(0, colon), parse_ids(part.substr(colon + 1)));
+        std::string name = part.substr(0, colon);
+        validate_prompt_name(name);
+        out.emplace_back(std::move(name), parse_ids(part.substr(colon + 1)));
     }
     if (out.empty())
         throw std::invalid_argument("empty --eval-prompts specification");
@@ -63,7 +105,7 @@ parse_named_prompts(const std::string &spec) {
 void print_lora_bench_run_json(std::ostream &os, const char *aname, int rank, double load_ms,
                                size_t ad_bytes, double sw_ms, const RunStats &st,
                                const std::vector<int> &o) {
-    os << "{\"adapter\":\"" << aname << "\",\"rank\":" << rank << ",\"load_ms\":" << load_ms
+    os << "{\"adapter\":\"" << json_escape(aname) << "\",\"rank\":" << rank << ",\"load_ms\":" << load_ms
        << ",\"adapter_vram_mib\":" << (double(ad_bytes) / (1024.0 * 1024.0))
        << ",\"switch_ms\":" << sw_ms << ",\"ttft_ms\":" << st.ttft_ms
        << ",\"prefill_tok_s\":" << st.prefill_tok_s << ",\"decode_tok_s\":" << st.decode_tok_s
@@ -121,6 +163,7 @@ parse_prompts_file(const std::string &path) {
         if (c2 == std::string::npos || c2 == c1 + 1)
             throw std::invalid_argument("invalid prompt line (missing prefix_len): " + line);
         std::string name = line.substr(first, c1 - first);
+        validate_prompt_name(name);
         int prefix_len = parse_strict_int(line.substr(c1 + 1, c2 - c1 - 1), "prefix_len");
         auto ids = parse_ids(line.substr(c2 + 1));
         out.emplace_back(std::move(name), prefix_len, std::move(ids));
@@ -216,6 +259,7 @@ int main(int argc, char **argv) {
         bool adaptive_split_k = false;
         bool qk_int8 = false;
         std::optional<int> sparse_audit_pos;
+        bool sparse_prefill_set = false;
         int sparse_prefill = 0, sparse_rows = 4, sparse_dense_mask = 0;
         bool sparse_adaptive = false;
         int inv_shift = kInvShiftDefault;
@@ -377,6 +421,7 @@ int main(int argc, char **argv) {
                 sparse_rows = parse_strict_int(need("--sparse-rows"), "--sparse-rows");
             else if (arg == "--sparse-prefill") {
                 auto value = need("--sparse-prefill");
+                sparse_prefill_set = true;
                 sparse_adaptive = value == "adaptive";
                 sparse_prefill = sparse_adaptive ? 256 : parse_strict_int(value, "--sparse-prefill");
             } else if (arg == "--sparse-dense-mask")
@@ -413,7 +458,7 @@ int main(int argc, char **argv) {
                     auto wp = WorkspacePlan::create(Plan(cap, std::min(chunk, cap)),
                                                     approx_weights, kvm, 256ULL << 20, batch_slots,
                                                     size_t(vram_mib) << 20,
-                                                    ExtraVramBudget{64ULL << 20, !assistant_path.empty() ? 1900ULL << 20 : 0, sparse_prefill > 0 ? (64ULL << 20) : 0, !vision_path.empty() ? (2048ULL << 20) : 0, !adapter_name.empty() ? (64ULL << 20) : 0});
+                                                    ExtraVramBudget{64ULL << 20, !assistant_path.empty() ? 1900ULL << 20 : 0, sparse_prefill > 0 ? align_up(SparseScratch::estimated_bytes(WorkspacePlan::kGlobalLayers), 256) : 0, !vision_path.empty() ? (2048ULL << 20) : 0, !adapter_name.empty() ? (64ULL << 20) : 0});
                     bool fits = wp.total_required_bytes() <= free_vram;
                     if (!first)
                         std::cout << ",";
@@ -425,6 +470,7 @@ int main(int argc, char **argv) {
                               << ",\"kv_global_mib\":" << (wp.kv_global_bytes >> 20)
                               << ",\"kv_cache_vram_mib\":" << (wp.kv_cache_vram_bytes >> 20)
                               << ",\"scratch_mib\":" << (wp.scratch_bytes >> 20)
+                              << ",\"extra_vram_mib\":" << (wp.extra_vram_bytes >> 20)
                               << ",\"headroom_mib\":" << (wp.headroom_bytes >> 20)
                               << ",\"total_required_mib\":" << (wp.total_required_bytes() >> 20)
                               << ",\"fits\":" << (fits ? "true" : "false") << "}";
@@ -479,8 +525,38 @@ int main(int argc, char **argv) {
         const bool greedy_default = bench || bench_lora || !eval_lora_dir.empty() ||
                                     probe_generation || (!serve && (!assistant_path.empty() || prompt_lookup));
         const float temp = requested_temp.value_or(greedy_default ? 0.0f : 1.0f);
-        if (!std::isfinite(temp) || !std::isfinite(top_p))
-            throw std::invalid_argument("non-finite sampler configuration");
+        // All CLI validations before MuseEngine construction.
+        if (!std::isfinite(temp) || temp < 0.0f)
+            throw std::invalid_argument("invalid --temp");
+        if (top_k < 0)
+            throw std::invalid_argument("invalid --top-k");
+        if (!std::isfinite(top_p) || top_p <= 0.0f || top_p > 1.0f)
+            throw std::invalid_argument("invalid --top-p");
+        if (draft_block_set && !draft_adaptive && draft_block > chunk)
+            throw std::invalid_argument("--draft-block must be <= --chunk");
+        if (inv_shift < 7 || inv_shift > kInvShiftMax)
+            throw std::invalid_argument("inv shift must be in [7, 9]");
+        if (inv_compact && (!adaptive_split_k || kv_mode != KvMode::GlobalQ4))
+            throw std::invalid_argument("--inv-compact requires --adaptive-split-k and Q4 KV");
+        if ((sparse_prefill_set && sparse_prefill <= 0) || sparse_prefill < 0 ||
+            (sparse_dense_mask && !sparse_prefill) ||
+            (sparse_rows != 4 && (!sparse_prefill || qk_int8)))
+            throw std::invalid_argument("invalid sparse prefill configuration");
+        if (sparse_prefill > 0 && (!adaptive_split_k || kv_mode != KvMode::GlobalQ4))
+            throw std::invalid_argument("--sparse-prefill requires --adaptive-split-k and Q4 KV");
+        if (qk_int8 && !adaptive_split_k)
+            throw std::invalid_argument("--qk-int8 requires --adaptive-split-k");
+        if (fuse_gate_up && !adaptive_split_k)
+            throw std::invalid_argument("--fuse-gate-up requires --adaptive-split-k");
+        if (sparse_audit_pos && (!adaptive_split_k || kv_mode != KvMode::GlobalQ4 ||
+                                 sparse_prefill != 0 || qk_int8 || chunk != 512 ||
+                                 *sparse_audit_pos < kSparseMinPos ||
+                                 (*sparse_audit_pos % 512) != 0 ||
+                                 *sparse_audit_pos > std::min(capacity, 262144) - 512))
+            throw std::invalid_argument("--audit-sparse-pos needs dense adaptive Q4, chunk 512 "
+                                        "and a full aligned chunk in [16384, 262144)");
+        if (!std::isfinite(adapter_strength))
+            throw std::invalid_argument("invalid --adapter-strength");
         if (probe_generation && (serve || probe_prefill || verify_cache_tokens || temp != 0 ||
                                  max_tokens < 2 || probe_pos < DFlashDrafter::kWindow ||
                                  probe_pos > capacity - max_tokens || ids.size() < DFlashDrafter::kWindow ||
@@ -518,20 +594,14 @@ int main(int argc, char **argv) {
                           direct_io, size_t(vram_mib) << 20,
                           ExtraVramBudget{64ULL << 20,
                                           !assistant_path.empty() ? 1900ULL << 20 : 0,
-                                          sparse_prefill > 0 ? (64ULL << 20) : 0,
+                                          sparse_prefill > 0 ? align_up(SparseScratch::estimated_bytes(WorkspacePlan::kGlobalLayers), 256) : 0,
                                           !vision_path.empty() ? (2048ULL << 20) : 0,
                                           !adapter_name.empty() ? (64ULL << 20) : 0});
         engine.set_attention_inv_shift(inv_shift, inv_compact);
-        if (sparse_prefill < 0 || (sparse_dense_mask && !sparse_prefill) ||
-            (sparse_rows != 4 && (!sparse_prefill || qk_int8)))
-            throw std::invalid_argument("invalid sparse prefill configuration");
         if (sparse_prefill > 0)
             engine.set_sparse_prefill(sparse_prefill, sparse_rows, sparse_adaptive, sparse_dense_mask);
-        if (qk_int8) {
-            if (!adaptive_split_k)
-                throw std::invalid_argument("--qk-int8 requires --adaptive-split-k");
+        if (qk_int8)
             engine.set_qk_int8(true);
-        }
         if (fuse_gate_up)
             engine.enable_gate_fusion();
         if (sparse_audit_pos)
@@ -1222,14 +1292,14 @@ int main(int argc, char **argv) {
                 if (!first_p)
                     std::cout << ",";
                 first_p = false;
-                std::cout << "\"" << pname << "\":{";
+                std::cout << "\"" << json_escape(pname) << "\":{";
                 bool first_a = true;
                 for (const auto &cfg : configs) {
                     if (!first_a)
                         std::cout << ",";
                     first_a = false;
                     const auto &toks = greedy_samples.at(pname).at(cfg.name);
-                    std::cout << "\"" << cfg.name << "\":[";
+                    std::cout << "\"" << json_escape(cfg.name) << "\":[";
                     for (size_t j = 0; j < toks.size(); ++j)
                         std::cout << (j ? "," : "") << toks[j];
                     std::cout << "]";
@@ -1262,9 +1332,9 @@ int main(int argc, char **argv) {
                     engine.generate_tokens(prefix_ids, max_tokens, SamplerConfig{});
                 if (i)
                     std::cout << ",";
-                std::cout << "{\"name\":\"" << pname << "\",\"prefix_len\":" << prefix_len
+                std::cout << "{\"name\":\"" << json_escape(pname) << "\",\"prefix_len\":" << prefix_len
                           << ",\"decode_steps\":" << top1_ids.size()
-                          << ",\"logits_file\":\"" << logits_file << "\",\"top1_ids\":[";
+                          << ",\"logits_file\":\"" << json_escape(logits_file) << "\",\"top1_ids\":[";
                 for (size_t j = 0; j < top1_ids.size(); ++j)
                     std::cout << (j ? "," : "") << top1_ids[j];
                 std::cout << "],\"greedy_ids\":[";
@@ -1366,52 +1436,86 @@ int main(int argc, char **argv) {
                 SessionCache(size_t(ram_mib) << 20, max_sessions, block_tokens, min_tokens, lz4,
                              size_t(vram_mib) << 20),
                 cfg);
-            std::string line;
+        std::string line;
             std::string stdin_buf;
+            size_t scan_pos = 0;
+            constexpr size_t kMaxStdinLineBytes = 128ULL << 20;
             auto read_stdin_line = [&]() -> bool {
                 while (true) {
-                    if (!stdin_buf.empty() && stdin_buf.find('\n') != std::string::npos) {
-                        auto nl = stdin_buf.find('\n');
+                    if (stdin_buf.size() > kMaxStdinLineBytes)
+                        throw std::runtime_error("stdin line exceeds maximum length");
+                    auto nl = stdin_buf.find('\n', scan_pos);
+                    if (nl != std::string::npos) {
                         line = stdin_buf.substr(0, nl);
                         stdin_buf.erase(0, nl + 1);
+                        scan_pos = 0;
                         if (!line.empty() && line.back() == '\r') line.pop_back();
                         return true;
                     }
+                    scan_pos = stdin_buf.size();
                     pollfd pfd{STDIN_FILENO, POLLIN, 0};
                     int rc;
                     do { rc = ::poll(&pfd, 1, -1); } while (rc < 0 && errno == EINTR);
-                    if (rc <= 0 || (pfd.revents & (POLLIN | POLLHUP | POLLERR)) == 0)
+                    if (rc <= 0 || (pfd.revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+                        if (!stdin_buf.empty()) {
+                            line = stdin_buf;
+                            stdin_buf.clear();
+                            scan_pos = 0;
+                            if (!line.empty() && line.back() == '\r') line.pop_back();
+                            return true;
+                        }
                         return false;
-                    char buf[4096];
+                    }
+                    char buf[65536];
                     ssize_t r;
                     do { r = ::read(STDIN_FILENO, buf, sizeof(buf)); } while (r < 0 && errno == EINTR);
-                    if (r <= 0) return false;
-                    stdin_buf.append(buf, size_t(r));
-                    if (stdin_buf.find('\n') != std::string::npos) {
-                        auto nl = stdin_buf.find('\n');
-                        line = stdin_buf.substr(0, nl);
-                        stdin_buf.erase(0, nl + 1);
-                        if (!line.empty() && line.back() == '\r') line.pop_back();
-                        return true;
+                    if (r <= 0) {
+                        if (!stdin_buf.empty()) {
+                            line = stdin_buf;
+                            stdin_buf.clear();
+                            scan_pos = 0;
+                            if (!line.empty() && line.back() == '\r') line.pop_back();
+                            return true;
+                        }
+                        return false;
                     }
+                    stdin_buf.append(buf, size_t(r));
+                    if (stdin_buf.size() > kMaxStdinLineBytes)
+                        throw std::runtime_error("stdin line exceeds maximum length");
                 }
             };
             auto ack_reader = [&](std::string &ack) -> bool {
+                sigset_t old_mask;
+                (void)pthread_sigmask(SIG_SETMASK, nullptr, &old_mask);
+                sigset_t block_set; sigemptyset(&block_set); sigaddset(&block_set, SIGUSR1);
+                (void)pthread_sigmask(SIG_BLOCK, &block_set, nullptr);
+                struct SigUsr1Guard {
+                    sigset_t old_mask;
+                    ~SigUsr1Guard() noexcept {
+                        (void)pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
+                    }
+                } guard{old_mask};
+                sigset_t unblocked_mask = old_mask;
+                sigdelset(&unblocked_mask, SIGUSR1);
                 while (!cancelled) {
-                    if (auto nl = stdin_buf.find('\n'); nl != std::string::npos) {
+                    auto nl = stdin_buf.find('\n');
+                    if (nl != std::string::npos) {
+                        if (nl > kMaxStdinLineBytes)
+                            throw std::runtime_error("stdin line exceeds maximum length");
                         ack = stdin_buf.substr(0, nl);
                         stdin_buf.erase(0, nl + 1);
+                        scan_pos = 0;
                         if (!ack.empty() && ack.back() == '\r') ack.pop_back();
                         return !cancelled;
                     }
                     pollfd pfd{STDIN_FILENO, POLLIN, 0};
-                    int rc = ::poll(&pfd, 1, -1);
+                    int rc = ::ppoll(&pfd, 1, nullptr, &unblocked_mask);
                     if (rc < 0 && errno == EINTR) {
                         if (cancelled) return false;
                         continue;
                     }
                     if (rc <= 0 || !(pfd.revents & POLLIN)) return false;
-                    char buf[4096];
+                    char buf[65536];
                     ssize_t r = ::read(STDIN_FILENO, buf, sizeof(buf));
                     if (r < 0 && errno == EINTR) {
                         if (cancelled) return false;
@@ -1419,19 +1523,23 @@ int main(int argc, char **argv) {
                     }
                     if (r <= 0) return false;
                     stdin_buf.append(buf, size_t(r));
+                    if (stdin_buf.size() > kMaxStdinLineBytes)
+                        throw std::runtime_error("stdin line exceeds maximum length");
                 }
                 return false;
             };
-            // Unblock SIGUSR1 only on main thread right before --serve loop.
-            if (serve) {
-                sigset_t unblock_set; sigemptyset(&unblock_set); sigaddset(&unblock_set, SIGUSR1);
-                if (pthread_sigmask(SIG_UNBLOCK, &unblock_set, nullptr) != 0)
-                    throw std::runtime_error("failed to unblock SIGUSR1");
-            }
             while (true) {
-                cancelled = 0;
                 if (!read_stdin_line())
                     break;
+                cancelled = 0;
+                struct SigUsr1UnblockGuard {
+                    ~SigUsr1UnblockGuard() noexcept {
+                        sigset_t block_set; sigemptyset(&block_set); sigaddset(&block_set, SIGUSR1);
+                        (void)pthread_sigmask(SIG_BLOCK, &block_set, nullptr);
+                    }
+                } sig_guard{};
+                sigset_t unblock_set; sigemptyset(&unblock_set); sigaddset(&unblock_set, SIGUSR1);
+                (void)pthread_sigmask(SIG_UNBLOCK, &unblock_set, nullptr);
                 coordinator.handle_line(line, std::cout, std::cerr,
                                         [&] { return cancelled != 0; }, nullptr, ack_reader);
             }
@@ -1453,7 +1561,7 @@ int main(int argc, char **argv) {
 
             if (!dump_dflash_dir.empty()) {
                 auto tr = engine.dump_dflash_trace(drafter, ids, draft_block, dump_dflash_dir);
-                std::cout << "{\"dflash_trace_dumped\":true,\"dir\":\"" << dump_dflash_dir
+                std::cout << "{\"dflash_trace_dumped\":true,\"dir\":\"" << json_escape(dump_dflash_dir)
                           << "\",\"block_size\":" << tr.block_size << ",\"drafts\":[";
                 for (size_t i = 0; i < tr.drafts.size(); ++i)
                     std::cout << (i ? "," : "") << tr.drafts[i];

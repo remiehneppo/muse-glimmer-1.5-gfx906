@@ -16,6 +16,8 @@ class LayerTrace {
     int submitted_ = 0;
 
     void marker(const char *name) const {
+        if (!InferenceTrace::current)
+            return;
         const auto id = InferenceTrace::current->request_id;
         std::fprintf(stderr, R"({"event":"%s","request_id":"%.*s","phase":"%s",)"
                      R"("pos":%d,"rows":%d,"count":%d,"submitted":%d})" "\n",
@@ -28,8 +30,8 @@ class LayerTrace {
         if (!InferenceTrace::current || pos < 0)
             return;
         events_ = std::make_unique<Event[]>(count + 1);
-        marker("layers_start");
         HIP(hipEventRecord(events_[0].handle, stream_));
+        marker("layers_start");
     }
 
     void completed(int layer) {
@@ -43,8 +45,9 @@ class LayerTrace {
         if (!events_)
             return;
         HIP(hipEventSynchronize(events_[count_].handle));
+        const std::string_view req_id = InferenceTrace::current ? InferenceTrace::current->request_id : std::string_view{};
         std::ostringstream line;
-        line << R"({"event":"layers","request_id":")" << InferenceTrace::current->request_id
+        line << R"({"event":"layers","request_id":")" << req_id
              << R"(","phase":")" << phase_ << R"(","pos":)" << pos_
              << R"(,"rows":)" << rows_ << R"(,"layers":[)";
         for (int i = 0; i < count_; ++i) {

@@ -535,7 +535,8 @@ SpeculativeLoopSummary run_speculative_loop(
                     limit = int(out.size());
             }
             driver.finish_standalone_batch(done, scheduler.cost_policy());
-            scheduler.observe_standalone(verify_pos, elapsed_ms(c0));
+            if (done > 0)
+                scheduler.observe_standalone(verify_pos, elapsed_ms(c0) / double(done));
             continue;
         }
 
@@ -579,7 +580,7 @@ SpeculativeLoopSummary run_speculative_loop(
         }
 
         const int kv_commit = emitted;
-        const int accepted = std::max(0, kv_commit - 1);
+        const int accepted = std::min(n_match, emitted);
         summary.total_proposed += (cur_block - 1);
         summary.total_accepted += accepted;
         summary.matched_emitted += std::min(n_match, emitted);

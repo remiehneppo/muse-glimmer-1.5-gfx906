@@ -32,7 +32,7 @@ namespace detail_upload {
 
 struct ScopedFd {
     int fd = -1;
-    explicit ScopedFd(const std::string &path, bool direct_io) {
+    explicit ScopedFd(const Container &cnt, bool direct_io) {
         int flags = O_RDONLY;
 #ifdef O_DIRECT
         if (direct_io)
@@ -41,10 +41,11 @@ struct ScopedFd {
         if (direct_io)
             throw std::runtime_error("--direct-io requested but O_DIRECT is unavailable");
 #endif
-        fd = ::open(path.c_str(), flags);
+        fd = ::open(cnt.path().c_str(), flags);
         if (fd < 0)
-            throw std::runtime_error("cannot open container fd: " + path + " (" +
+            throw std::runtime_error("cannot open container fd: " + cnt.path() + " (" +
                                      std::strerror(errno) + ")");
+        cnt.verify_fd_identity(fd);
     }
     ScopedFd(const ScopedFd &) = delete;
     ScopedFd &operator=(const ScopedFd &) = delete;
@@ -188,7 +189,7 @@ inline void upload_weights(const Container &cnt, const std::vector<WeightUpload>
     }
 
     auto t_open = Clock::now();
-    detail_upload::ScopedFd scoped_fd(cnt.path(), direct_io);
+    detail_upload::ScopedFd scoped_fd(cnt, direct_io);
     if (timing)
         timing->open_ms += ms_since(t_open);
 

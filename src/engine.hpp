@@ -110,6 +110,14 @@ struct DecodeProfile {
     double decode_tok_s = 0.0;
 };
 
+struct StreamSyncGuard {
+    hipStream_t stream;
+    ~StreamSyncGuard() noexcept {
+        if (stream)
+            (void)hipStreamSynchronize(stream);
+    }
+};
+
 class MuseEngine {
     Plan plan_;
     KvMode kv_mode_;
@@ -146,6 +154,7 @@ class MuseEngine {
     PrefixState prefix_;
 
     const LoraAdapter *lora_ = nullptr;
+    const float *lora_o_a0_ = nullptr;
     std::string lora_sha256_;
     float lora_strength_ = 0.0f;
     float lora_scale_ = 0.0f;
@@ -174,6 +183,7 @@ class MuseEngine {
         float temp;
         float top_p;
         const LoraAdapter *lora;
+        const float *lora_o_a0;
         std::string lora_sha256;
         float lora_scale;
         bool operator==(const DecodeGraphKey &) const = default;
@@ -437,19 +447,15 @@ public:
         if (!adaptive_split_k_ || kv_mode_ != KvMode::GlobalQ4)
             throw std::invalid_argument("--sparse-prefill requires --adaptive-split-k and Q4 KV");
         // Estimate SparseScratch VRAM footprint (scores + lists + summaries + qmat).
-        const size_t est_bytes = (size_t(kNumKVHeads) * kSparseMaxGroups * kSparseMaxBlocks +
-                                  size_t(WorkspacePlan::kGlobalLayers) * kSparseMaxBlocks * 2u * kHeadDim +
-                                  size_t(kSparseMaxGroups) * kNumQHeads * 2u * kHeadDim) *
-                                     sizeof(float) +
-                                 size_t(kNumKVHeads) * kSparseMaxGroups * kSparseListStride * sizeof(int32_t);
+        const size_t est_bytes = align_up(SparseScratch::estimated_bytes(WorkspacePlan::kGlobalLayers), 256);
         size_t free_now = 0, total_now = 0;
         HIP(hipMemGetInfo(&free_now, &total_now));
-        ws_.extra_vram.sparse_bytes = est_bytes;
-        ws_.extra_vram_bytes = ws_.extra_vram.total();
         if (free_now < checked_add(est_bytes, ws_.headroom_bytes))
             throw std::runtime_error("insufficient VRAM headroom for sparse prefill scratch");
         sparse_ = std::make_unique<SparseScratch>(topk, plan_.capacity, plan_.chunk, rows,
                                                    WorkspacePlan::kGlobalLayers, adaptive, dense_mask);
+        ws_.extra_vram.sparse_bytes = est_bytes;
+        ws_.extra_vram_bytes = ws_.extra_vram.total();
     }
     MuseEngine(const std::string &mi50_path, int capacity, int chunk,
                bool verify_tensor_sha = false, KvMode kv_mode = KvMode::GlobalQ4,
@@ -587,8 +593,9 @@ public:
         auto t_norms = std::chrono::steady_clock::now();
         std::vector<uint16_t> bf16_buf(WorkspacePlan::kHidden);
         std::vector<float> fp32_norms(align_up(n_cursor, 256) / sizeof(float), 0.0f);
+        auto norm_fd = cnt.open_verified_fd();
         for (const auto &ni : norm_items) {
-            cnt.read_tensor(*ni.entry, bf16_buf.data(), verify_tensor_sha);
+            cnt.read_tensor_fd(norm_fd.fd, *ni.entry, bf16_buf.data(), verify_tensor_sha);
             float *dst = fp32_norms.data() + (ni.fp32_offset / sizeof(float));
             for (size_t j = 0; j < WorkspacePlan::kHidden; ++j)
                 dst[j] = bf16_to_f32(bf16_buf[j]);
@@ -603,6 +610,7 @@ public:
         {
             auto t_repack = std::chrono::steady_clock::now();
             Buffer temp;
+            StreamSyncGuard sync_guard{stream_.handle};
             temp.allocate(kRepackBytes);
             HIP(hipMemsetAsync(w_ptr(off_head_c + vocab * head_code_bytes), 0, pad_codes, stream_.handle));
             HIP(hipMemsetAsync(w_ptr(off_head_m + vocab * head_meta_bytes), 0, pad_meta,
@@ -676,9 +684,12 @@ public:
                 }
             }
         }
-        if (lora_ != next_lora || lora_sha256_ != next_sha || lora_scale_ != next_scale)
+        const float *next_o_a0 = next_lora ? next_lora->o_a(0) : nullptr;
+        if (lora_ != next_lora || lora_o_a0_ != next_o_a0 || lora_sha256_ != next_sha ||
+            lora_scale_ != next_scale)
             invalidate_graph();
         lora_ = next_lora;
+        lora_o_a0_ = next_o_a0;
         lora_sha256_ = std::move(next_sha);
         lora_strength_ = next_strength;
         lora_scale_ = next_scale;
@@ -711,14 +722,17 @@ public:
 
     MuseEngine(const MuseEngine &) = delete;
     MuseEngine &operator=(const MuseEngine &) = delete;
-    ~MuseEngine() { invalidate_graph(); }
+    ~MuseEngine() {
+        if (stream_.handle)
+            (void)hipStreamSynchronize(stream_.handle);
+        invalidate_graph();
+    }
 
     void reset() {
         if (sparse_)
             sparse_->truncate(0);
         prefix_.reset();
         rng_initialized_ = false;
-        invalidate_graph();
     }
 
     PrefixKey prefix_key() const {
@@ -1510,6 +1524,7 @@ public:
                            is_greedy ? 0.0f : sampler.temperature,
                            is_greedy ? 1.0f : sampler.top_p,
                            lora_,
+                           lora_o_a0_,
                            lora_sha256_,
                            lora_scale_};
 
@@ -1552,7 +1567,6 @@ public:
             sparse_->truncate(0);
         // A divergent request used to start with reset(). Preserve its RNG state semantics.
         reset_sampler();
-        invalidate_graph();
         return true;
     }
 
@@ -1664,12 +1678,17 @@ public:
         auto t_start = std::chrono::steady_clock::now();
         int reused = prefix_.prepare(prefix_key(), prompt, limit);
         auto suffix = prompt.subspan(size_t(reused));
-
+        Event chunk_ev[2]{};
+        size_t chunk_idx = 0;
         for (size_t off = 0; off < suffix.size(); off += size_t(plan_.chunk)) {
             auto sub = suffix.subspan(off, std::min(size_t(plan_.chunk), suffix.size() - off));
             prefix_.forward(sub, [&](int pos, std::span<const int> ids) {
                 return forward_chunk(pos, ids, false, nullptr);
             });
+            HIP(hipEventRecord(chunk_ev[chunk_idx % 2].handle, stream_.handle));
+            if (chunk_idx >= 1)
+                HIP(hipEventSynchronize(chunk_ev[(chunk_idx - 1) % 2].handle));
+            ++chunk_idx;
             if (checkpoint)
                 checkpoint(off + sub.size() == suffix.size());
         }
@@ -2025,7 +2044,11 @@ public:
 
         auto write_raw = [&](const char *name, const void *ptr, size_t bytes) {
             std::ofstream f(out_dir / name, std::ios::binary | std::ios::trunc);
+            if (!f)
+                throw std::runtime_error(std::string("failed to open ") + name);
             f.write(reinterpret_cast<const char *>(ptr), static_cast<std::streamsize>(bytes));
+            if (!f)
+                throw std::runtime_error(std::string("failed to write ") + name);
         };
         write_raw("taps_bf16.bin", all_taps.data(), all_taps.size() * sizeof(uint16_t));
         write_raw("embed.bin", trace.embed.data(), trace.embed.size() * sizeof(float));
@@ -2041,11 +2064,15 @@ public:
         write_raw("unary_logits.bin", trace.unary_logits.data(),
                   trace.unary_logits.size() * sizeof(float));
         std::ofstream meta(out_dir / "meta.txt", std::ios::trunc);
+        if (!meta)
+            throw std::runtime_error("failed to open meta.txt");
         meta << "prompt_len=" << prompt.size() << "\nanchor=" << anchor
              << "\nblock_size=" << draft_block << "\ndrafts=";
         for (size_t i = 0; i < trace.drafts.size(); ++i)
             meta << (i ? "," : "") << trace.drafts[i];
         meta << "\n";
+        if (!meta)
+            throw std::runtime_error("failed to write meta.txt");
         return trace;
     }
 
@@ -2112,6 +2139,8 @@ public:
         int skip = 0;
         bool resume = false;
         double total_commit_ms = 0.0;
+        Event chunk_ev[2]{};
+        size_t chunk_idx = 0;
         for (size_t off = 0; off < suffix.size(); off += size_t(plan_.chunk)) {
             auto sub = suffix.subspan(off, std::min(size_t(plan_.chunk), suffix.size() - off));
             const int pos = reused + int(off);
@@ -2136,6 +2165,10 @@ public:
                                         gpu_timing ? &cm : nullptr);
             }
             total_commit_ms += cm;
+            HIP(hipEventRecord(chunk_ev[chunk_idx % 2].handle, stream_.handle));
+            if (chunk_idx >= 1)
+                HIP(hipEventSynchronize(chunk_ev[(chunk_idx - 1) % 2].handle));
+            ++chunk_idx;
             if (checkpoint)
                 checkpoint(off + sub.size() == suffix.size());
         }
@@ -2165,6 +2198,10 @@ public:
         });
 
         struct MuseSpeculativeDriver {
+            ~MuseSpeculativeDriver() noexcept {
+                if (engine.stream_.handle)
+                    (void)hipStreamSynchronize(engine.stream_.handle);
+            }
             MuseEngine &engine;
             DFlashDrafter *drafter;
             const SamplerConfig &sampler;
@@ -2282,8 +2319,11 @@ public:
                 // Request-local graphs bind only this sampler's temperature, K and P.
                 auto &graph = sample_graphs[rows == 4 ? 0 : rows == 8 ? 1 : 2][probabilistic];
                 if (gpu_timing || !engine.hip_graph_enabled_ || InferenceTrace::current ||
-                    (!graph.valid() && !graph.capture(stream, enqueue)) || !graph.launch(stream))
+                    (!graph.valid() && !graph.capture(stream, enqueue)) || !graph.launch(stream)) {
+                    if (graph.valid())
+                        graph.reset();
                     enqueue();
+                }
             }
 
             VerifyResult verify_block(int verify_pos, int anchor, const SpeculativeStepPlan &step,
@@ -2489,7 +2529,7 @@ public:
                                      : 0.0;
             int decode_steps = int(out.size()) - 1;
             stats->mean_tokens_per_cycle =
-                (summary.cycles > 0) ? (double(decode_steps) / double(summary.cycles)) : 0.0;
+                (summary.cycles > 0) ? (double(summary.verified_emitted) / double(summary.cycles)) : 0.0;
             stats->prefill_ms = std::chrono::duration<double, std::milli>(t_first - t_start).count();
             stats->decode_ms = std::chrono::duration<double, std::milli>(t_end - t_first).count();
             stats->decode_tok_s =

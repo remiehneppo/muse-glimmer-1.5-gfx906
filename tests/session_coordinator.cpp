@@ -428,6 +428,77 @@ void test_single_draw_restore() {
     assert(engine.restores == 1 && engine.cursor == 125);
 }
 
+void test_pre_cancelled_emit_and_map_overload() {
+    // (a) With is_cancelled() already true, a streaming token_ack request
+    // must not emit '"ack":true' or invoke ack_reader at all.
+    FakeKvTier transfer;
+    FakeServeEngine engine;
+    ServeCoordinatorConfig cfg;
+    cfg.capacity = 4096;
+    cfg.chunk = 64;
+    cfg.default_max_tokens = 4;
+    cfg.cache_enabled = false;
+    SessionCoordinator coord(engine, transfer, SessionCache(0, 1, 64, 64), cfg);
+    std::ostringstream out, err;
+    bool ack_invoked = false;
+    std::function<bool(std::string &)> ack_reader = [&](std::string &) {
+        ack_invoked = true;
+        return true;
+    };
+    assert(coord.handle_line(R"({"ids":[1,2],"stream":true,"token_ack":true,"max_tokens":4})",
+                             out, err, [] { return true; }, nullptr, ack_reader));
+    assert(!ack_invoked);
+    assert(out.str().find(R"("ack":true)") == std::string::npos);
+    assert(out.str().find(R"("token":100)") == std::string::npos);
+    assert(out.str().find(R"("error":"cancelled")") != std::string::npos);
+    // Non-ack streaming request must likewise emit no token JSON.
+    out.str("");
+    assert(coord.handle_line(R"({"ids":[1,2],"stream":true,"max_tokens":2})", out, err,
+                             [] { return true; }));
+    assert(out.str().find(R"("token":)") == std::string::npos);
+
+    // (b) The fields-map overload matches the string overload.
+    SamplerConfig def{0.0f, 0, 1.0f, 906};
+    const std::string line =
+        R"({"workspace_id":"ws.1","session_id":"sess.a_2","request_id":"req-3.0","ids":[1,2,3],"max_tokens":4,"temp":0.5,"seed":77,"stream":true})";
+    auto from_line = parse_serve_request(line, 16, def);
+    auto from_map = parse_serve_request(parse_flat_json(line), 16, def);
+    assert(from_map.workspace_id == from_line.workspace_id &&
+           from_map.session_id == from_line.session_id &&
+           from_map.request_id == from_line.request_id &&
+           from_map.ids == from_line.ids && from_map.max_tokens == from_line.max_tokens &&
+           from_map.seeded == from_line.seeded && from_map.sampler.seed == from_line.sampler.seed &&
+           from_map.sampler.temperature == from_line.sampler.temperature &&
+           from_map.sampler.top_k == from_line.sampler.top_k &&
+           from_map.sampler.top_p == from_line.sampler.top_p && from_map.stream == from_line.stream &&
+           from_map.trace_layers == from_line.trace_layers &&
+           from_map.token_ack == from_line.token_ack && from_map.reset == from_line.reset);
+    // Map overload rejects bad fields just like the string overload.
+    bool threw = false;
+    try {
+        (void)parse_serve_request(parse_flat_json(R"({"workspace_id":"bad/id","ids":[1]})"), 16, def);
+    } catch (const std::invalid_argument &) {
+        threw = true;
+    }
+    assert(threw);
+    // A valid request_id in the map is preserved in error JSON while a bad
+    // later field fails.
+    FakeKvTier transfer2;
+    FakeServeEngine engine2;
+    ServeCoordinatorConfig cfg2;
+    cfg2.capacity = 4096;
+    cfg2.chunk = 64;
+    cfg2.default_max_tokens = 2;
+    cfg2.cache_enabled = false;
+    SessionCoordinator coord2(engine2, transfer2, SessionCache(0, 1, 64, 64), cfg2);
+    std::ostringstream out2, err2;
+    assert(coord2.handle_line(R"({"request_id":"req_bad","ids":[1,,2]})", out2, err2));
+    assert(out2.str().find(R"("request_id":"req_bad")") != std::string::npos);
+    out2.str("");
+    assert(coord2.handle_line(R"({"request_id":"bad id!","ids":[1,,2]})", out2, err2));
+    assert(out2.str().find("request_id") == std::string::npos);
+}
+
 void test_strict_json_rejections_and_request_id_errors() {
     auto expect_bad = [](const std::string &line) {
         bool threw = false;
@@ -469,6 +540,7 @@ int main() {
     test_coordinator_lifecycle_cache_and_cancel();
     test_coordinator_rewind_without_cache();
     test_coordinator_validation_preserves_kv_and_strict_json();
+    test_pre_cancelled_emit_and_map_overload();
     test_strict_json_rejections_and_request_id_errors();
     std::cout << "session coordinator tests PASS\n";
     return 0;

@@ -2,9 +2,11 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -101,6 +103,25 @@ int main() {
     std::vector<uint8_t> out(8);
     c.read_tensor(e, out.data(), true);
     assert((out == std::vector<uint8_t>{1, 2, 3, 4, 5, 6, 7, 8}));
+
+    // TOCTOU: replacing the file after open() must make read_tensor throw.
+    // Keep an open fd to the original file so its inode cannot be recycled
+    // for the replacement (unlink + rewrite would otherwise reuse it).
+    {
+        int keep_fd = ::open(tmp.c_str(), O_RDONLY);
+        assert(keep_fd >= 0);
+        std::filesystem::remove(tmp);
+        write_bytes(tmp, valid);
+        std::vector<uint8_t> replaced_out(8);
+        bool toctou_threw = false;
+        try {
+            c.read_tensor(e, replaced_out.data(), true);
+        } catch (const std::runtime_error &) {
+            toctou_threw = true;
+        }
+        ::close(keep_fd);
+        assert(toctou_threw);
+    }
 
     // Wrong dtype/shape rejected
     expect_throw([&] { (void)c.require("test.weight", DtypeF16, {4}); });
