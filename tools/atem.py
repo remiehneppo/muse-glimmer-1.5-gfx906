@@ -11,6 +11,7 @@ import datetime
 import hashlib
 import html
 import json
+import math
 import re
 import uuid
 from pathlib import Path
@@ -26,14 +27,6 @@ DEFAULT_EOT_ID = 200008
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 GENERATION_TAG_RE = re.compile(r"\{%-?\s*(?:end)?generation\s*-?%\}")
 HEADER_RE = re.compile(r"^to=([^<\r\n]+?)<\|message\|>")
-INVOKE_RE = re.compile(
-    r'<atem:invoke\s+name="([^"]*)"\s*>(.*?)</atem:invoke>',
-    re.DOTALL,
-)
-PARAM_RE = re.compile(
-    r'<atem:parameter\s+name="([^"]*)"\s*>(.*?)</atem:parameter>',
-    re.DOTALL,
-)
 
 STOP_MARKERS: tuple[str, ...] = (
     "<|eom|>",
@@ -43,6 +36,21 @@ STOP_MARKERS: tuple[str, ...] = (
 )
 ATEM_OPEN = "<atem:function_calls>"
 ATEM_CLOSE = "</atem:function_calls>"
+_CLOSE_PARAM = "</" + "atem:parameter>"
+_CLOSE_INVOKE = "</" + "atem:invoke>"
+# Lookahead-safe regexes: only accept a closing tag when followed by
+# another invoke/parameter tag, ATEM_CLOSE, or end-of-text, so literal
+# closing tags inside parameter values are not prematurely truncated.
+_INVOKE_RE = re.compile(
+    r'<atem:invoke\s+name="([^"]+)"\s*>(.*?)'
+    + _CLOSE_INVOKE + r'(?=\s*(?:<atem:invoke\b|' + re.escape(ATEM_CLOSE) + r'|\Z))',
+    re.DOTALL,
+)
+_PARAM_RE = re.compile(
+    r'<atem:parameter\s+name="([^"]+)"\s*>(.*?)'
+    + _CLOSE_PARAM + r'(?=\s*(?:<atem:parameter\b|' + re.escape(_CLOSE_INVOKE) + r'|\Z))',
+    re.DOTALL,
+)
 HEADER_PREFIXES: tuple[str, ...] = (
     "<|start|>",
     "<|eom|>",
@@ -84,7 +92,7 @@ class BackendError(GatewayError):
         self.code = code
 
 
-class ValidationError(GatewayError):
+class ValidationError(GatewayError, ValueError):
     """Client input validation error mapped to HTTP 400."""
 
     def __init__(
@@ -264,6 +272,10 @@ def normalize_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]] 
         ):
             raise ValidationError("expected a JSON schema object for tool parameters")
         if ttype == "namespace":
+            if not isinstance(tool.get("name"), str) or not tool["name"].strip():
+                raise ValidationError("namespace tool requires a name")
+            if tool.get("tools") is not None and not isinstance(tool.get("tools"), list):
+                raise ValidationError("namespace tool requires a list of tools")
             members = tool.get("tools") or []
             ns_tool = dict(tool)
             ns_tool["tools"] = normalize_tools(members) or []
@@ -362,6 +374,11 @@ def _resolve_tool_choice(
                 tool_choice,
             )
         if tc_type == "allowed_tools":
+            if tool_choice.get("tools") is not None and not isinstance(tool_choice.get("tools"), list):
+                raise ValidationError(
+                    "tool_choice allowed_tools requires a list of tools",
+                    param="tool_choice",
+                )
             mode = tool_choice.get("mode", "auto")
             allowed_names: set[str] = set()
             for entry in tool_choice.get("tools") or []:
@@ -484,15 +501,20 @@ def _normalize_messages_for_template(
             filtered_content = kept_parts
         elif content is not None and not isinstance(content, str):
             raise ValidationError("expected text content")
-        item = dict(msg)
-        item["role"] = role
-        item["content"] = filtered_content
-        # Never re-inject private reasoning fields into rendered prompts.
-        item.pop("reasoning", None)
-        item.pop("reasoning_content", None)
-        if role == "assistant" and item.get("tool_calls"):
+        item: dict[str, Any] = {"role": role, "content": filtered_content}
+        if isinstance(msg.get("name"), str) and msg["name"].strip():
+            item["name"] = msg["name"]
+        if isinstance(msg.get("tool_call_id"), str) and msg["tool_call_id"].strip():
+            item["tool_call_id"] = msg["tool_call_id"]
+        if isinstance(msg.get("timestamp"), str):
+            item["timestamp"] = msg["timestamp"]
+        if role == "assistant" and msg.get("recipient") == "commentary":
+            item["recipient"] = "commentary"
+        if role == "assistant" and "tool_calls" in msg and msg["tool_calls"] is not None:
+            if not isinstance(msg["tool_calls"], list):
+                raise ValidationError("tool_calls must be a list")
             fixed_tcs: list[dict[str, Any]] = []
-            for tc in item["tool_calls"]:
+            for tc in msg["tool_calls"]:
                 if (
                     not isinstance(tc, dict)
                     or not isinstance(tc.get("function"), dict)
@@ -560,9 +582,17 @@ def responses_input_to_messages(
 
     call_id_to_name: dict[str, str] = {}
     for m in messages:
-        for tc in m.get("tool_calls") or []:
+        tcs = m.get("tool_calls") if isinstance(m, dict) else None
+        if not isinstance(tcs, list):
+            continue
+        for tc in tcs:
+            if not isinstance(tc, dict):
+                continue
+            fn_obj = tc.get("function")
+            if not isinstance(fn_obj, dict):
+                continue
             tc_id = tc.get("id")
-            fname = (tc.get("function") or {}).get("name")
+            fname = fn_obj.get("name")
             if tc_id and fname:
                 call_id_to_name[str(tc_id)] = str(fname)
 
@@ -626,6 +656,8 @@ def responses_input_to_messages(
             )
             continue
         role = entry.get("role")
+        if "tool_calls" in entry and entry["tool_calls"] is not None and not isinstance(entry["tool_calls"], list):
+            raise ValidationError("tool_calls must be a list")
         if role:
             msg_item: dict[str, Any] = {
                 "role": role,
@@ -636,11 +668,9 @@ def responses_input_to_messages(
                     if "tool_call_id" in entry
                     else {}
                 ),
-                **(
-                    {"tool_calls": entry["tool_calls"]}
-                    if "tool_calls" in entry
-                    else {}
-                ),
+                **({
+                    "tool_calls": entry["tool_calls"]
+                } if "tool_calls" in entry and entry["tool_calls"] is not None else {}),
             }
             if role == "assistant" and entry.get("phase") == "commentary":
                 msg_item["recipient"] = "commentary"
@@ -659,7 +689,10 @@ class MetaAtemTemplate:
         *,
         bos_token: str = DEFAULT_BOS_TOKEN,
     ) -> None:
+        from jinja2 import TemplateError
         from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+        self._template_error_cls = TemplateError
 
         self.bos_token = bos_token
         self.template_path = template_path
@@ -701,16 +734,19 @@ class MetaAtemTemplate:
             )
         norm_tools = normalize_tools(tools)
         norm_messages = _normalize_messages_for_template(messages)
-        return self._compiled.render(
-            bos_token=self.bos_token,
-            messages=norm_messages,
-            tools=norm_tools,
-            response_format=response_format,
-            reasoning_effort=reasoning_effort,
-            add_generation_prompt=add_generation_prompt,
-            cutoff_date=cutoff_date,
-            current_date=current_date or datetime.datetime.now().strftime("%Y-%m-%d"),
-        )
+        try:
+            return self._compiled.render(
+                bos_token=self.bos_token,
+                messages=norm_messages,
+                tools=norm_tools,
+                response_format=response_format,
+                reasoning_effort=reasoning_effort,
+                add_generation_prompt=add_generation_prompt,
+                cutoff_date=cutoff_date,
+                current_date=current_date or datetime.datetime.now().strftime("%Y-%m-%d"),
+            )
+        except (self._template_error_cls, TypeError) as exc:
+            raise ValidationError(f"template rendering failed: {exc}") from exc
 
 
 def _coerce_param_value(raw_val: str, prop_schema: dict[str, Any] | None) -> Any:
@@ -724,6 +760,35 @@ def _coerce_param_value(raw_val: str, prop_schema: dict[str, Any] | None) -> Any
                 return raw_val
         return raw_val
     ptype = prop_schema.get("type")
+    stripped = raw_val.strip()
+    if not ptype and isinstance(prop_schema.get("anyOf"), list):
+        sub_schemas = prop_schema["anyOf"]
+        if stripped == "null" and any(isinstance(s, dict) and s.get("type") == "null" for s in sub_schemas):
+            return None
+        non_null = [s for s in sub_schemas if isinstance(s, dict) and s.get("type") != "null"]
+        if len(non_null) == 1:
+            return _coerce_param_value(raw_val, non_null[0])
+        if len(non_null) > 1:
+            ordered = sorted(non_null, key=lambda s: 0 if s.get("type") != "string" else 1)
+            for sub in ordered:
+                coerced = _coerce_param_value(raw_val, sub)
+                if coerced is not raw_val and coerced != raw_val:
+                    return coerced
+            return raw_val
+    if not ptype and isinstance(prop_schema.get("oneOf"), list):
+        sub_schemas = prop_schema["oneOf"]
+        if stripped == "null" and any(isinstance(s, dict) and s.get("type") == "null" for s in sub_schemas):
+            return None
+        non_null = [s for s in sub_schemas if isinstance(s, dict) and s.get("type") != "null"]
+        if len(non_null) == 1:
+            return _coerce_param_value(raw_val, non_null[0])
+        if len(non_null) > 1:
+            ordered = sorted(non_null, key=lambda s: 0 if s.get("type") != "string" else 1)
+            for sub in ordered:
+                coerced = _coerce_param_value(raw_val, sub)
+                if coerced is not raw_val and coerced != raw_val:
+                    return coerced
+            return raw_val
     if isinstance(ptype, list):
         non_null = [t for t in ptype if t != "null"]
         if raw_val.strip() == "null" and "null" in ptype:
@@ -731,7 +796,6 @@ def _coerce_param_value(raw_val: str, prop_schema: dict[str, Any] | None) -> Any
         ptype = non_null[0] if non_null else None
     if ptype == "string":
         return raw_val
-    stripped = raw_val.strip()
     if ptype == "null" or stripped == "null":
         return None
     if ptype == "boolean":
@@ -748,15 +812,28 @@ def _coerce_param_value(raw_val: str, prop_schema: dict[str, Any] | None) -> Any
             return raw_val
     if ptype == "number":
         try:
-            return float(stripped)
+            val = float(stripped)
         except ValueError:
             return raw_val
+        if not math.isfinite(val):
+            return raw_val
+        return val
     if ptype in ("object", "array"):
         try:
             return json.loads(stripped)
         except json.JSONDecodeError:
             return raw_val
     return raw_val
+
+
+def _sanitize_non_finite(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_non_finite(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_non_finite(v) for v in value]
+    return value
 
 
 def parse_atem_tool_calls(
@@ -766,23 +843,12 @@ def parse_atem_tool_calls(
     """Parse all `<atem:invoke>` blocks from an ATEM tool call message."""
     schemas = tool_schemas or {}
     calls: list[ParsedToolCall] = []
-    # Lookahead-safe regexes: only accept a closing tag when followed by
-    # another invoke/parameter tag, ATEM_CLOSE, or end-of-text, so literal
-    # closing tags inside parameter values are not prematurely truncated.
-    _CLOSE_PARAM = "</" + "atem:parameter>"
-    _CLOSE_INVOKE = "</" + "atem:invoke>"
-    _INVOKE_RE = re.compile(
-        r'<atem:invoke\s+name="([^"]+)"\s*>(.*?)'
-        + _CLOSE_INVOKE + r'(?=\s*(?:<atem:invoke\b|' + re.escape(ATEM_CLOSE) + r'|\Z))',
-        re.DOTALL,
-    )
-    _PARAM_RE = re.compile(
-        r'<atem:parameter\s+name="([^"]+)"\s*>(.*?)'
-        + _CLOSE_PARAM + r'(?=\s*(?:<atem:parameter\b|' + re.escape(_CLOSE_INVOKE) + r'|\Z))',
-        re.DOTALL,
-    )
     for inv in _INVOKE_RE.finditer(text):
         name = html.unescape(inv.group(1)).strip()
+        if name not in schemas and "." in name:
+            prefix, tail = name.rsplit(".", 1)
+            if tail in schemas and (prefix == tail or prefix in ("functions", "default", "tools")):
+                name = tail
         body = inv.group(2)
         schema = schemas.get(name) or {}
         props = schema.get("properties") if isinstance(schema, dict) else None
@@ -792,11 +858,15 @@ def parse_atem_tool_calls(
             pname = html.unescape(param.group(1))
             pval = param.group(2)
             args[pname] = _coerce_param_value(pval, props.get(pname))
+        try:
+            arguments = json.dumps(args, ensure_ascii=False, allow_nan=False)
+        except ValueError:
+            arguments = json.dumps(_sanitize_non_finite(args), ensure_ascii=False, allow_nan=False)
         calls.append(
             ParsedToolCall(
                 id=new_safe_id("call"),
                 name=name,
-                arguments=json.dumps(args, ensure_ascii=False),
+                arguments=arguments,
             )
         )
     return calls
@@ -887,7 +957,7 @@ class AtemStreamParser:
                 self._state = "body"
                 self._recipient = "user"
                 return True
-            if after.startswith("<"):
+            if after.startswith(ATEM_OPEN):
                 self._buf = after
                 return True
             # Plain text starting with "assistant..." (e.g. "assistants are great").
@@ -909,8 +979,9 @@ class AtemStreamParser:
 
         if buf.startswith("to="):
             if final:
-                self._buf = ""
-                return False
+                self._state = "body"
+                self._recipient = "user"
+                return True
             lt = buf.find("<")
             bad_lt = lt != -1 and not "<|message|>".startswith(buf[lt:])
             if len(buf) <= 256 and "\n" not in buf and "\r" not in buf and not bad_lt:
@@ -1001,36 +1072,50 @@ class AtemStreamParser:
 
     def _step_atem(self, events: list[tuple[str, Any]], *, final: bool) -> bool:
         buf = self._buf
-        close_idx = buf.find(ATEM_CLOSE)
         stop_idx, marker = _find_first_marker(buf, STOP_MARKERS)
-        if close_idx != -1 and (stop_idx == -1 or close_idx < stop_idx):
+        _cp = "</" + "atem:parameter>"
+        _ci = "</" + "atem:invoke>"
+        search_from = 0
+        while True:
+            close_idx = buf.find(ATEM_CLOSE, search_from)
+            if close_idx == -1 or (stop_idx != -1 and close_idx > stop_idx):
+                break
             end_pos = close_idx + len(ATEM_CLOSE)
             prefix = buf[:end_pos]
-            _cp = "</" + "atem:parameter>"
-            _ci = "</" + "atem:invoke>"
             rest = buf[end_pos:].lstrip(" \t\r\n")
             balanced = (prefix.count("<atem:invoke") > 0 and prefix.count("<atem:invoke") == prefix.count(_ci) and prefix.count("<atem:parameter") == prefix.count(_cp) and not (rest.startswith(_cp) or rest.startswith(_ci) or rest.startswith(ATEM_CLOSE)))
             if balanced:
                 block = buf[:end_pos]
-                for call in parse_atem_tool_calls(block, self.tool_schemas):
-                    events.append(("tool_call", call))
+                calls = parse_atem_tool_calls(block, self.tool_schemas)
+                if calls:
+                    for call in calls:
+                        events.append(("tool_call", call))
+                else:
+                    events.append(("commentary" if self._return_recipient == "commentary" else "text", block))
                 self._buf = buf[end_pos:]
                 self._state = "body"
                 self._recipient = self._return_recipient
                 return True
-            if stop_idx == -1 and not final:
-                return False
+            search_from = close_idx + len(ATEM_CLOSE)
         if stop_idx != -1 and marker is not None:
             block = buf[:stop_idx]
-            for call in parse_atem_tool_calls(block, self.tool_schemas):
-                events.append(("tool_call", call))
+            calls = parse_atem_tool_calls(block, self.tool_schemas)
+            if calls:
+                for call in calls:
+                    events.append(("tool_call", call))
+            else:
+                events.append(("commentary" if self._return_recipient == "commentary" else "text", block))
             self._buf = buf[stop_idx + len(marker) :]
             self._state = "header"
             self._recipient = ""
             return True
         if final:
-            for call in parse_atem_tool_calls(buf, self.tool_schemas):
-                events.append(("tool_call", call))
+            calls = parse_atem_tool_calls(buf, self.tool_schemas)
+            if calls:
+                for call in calls:
+                    events.append(("tool_call", call))
+            else:
+                events.append(("commentary" if self._return_recipient == "commentary" else "text", buf))
             self._buf = ""
             return False
         return False

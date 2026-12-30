@@ -4,6 +4,7 @@ import base64
 import io
 import math
 import struct
+import zlib
 
 from .atem import ValidationError
 
@@ -52,7 +53,15 @@ def decode_image(url, limit=1024):
                 (cols * 28, rows * 28), getattr(Image, "Resampling", Image).LANCZOS
             )
             return FRAME.pack(cols, rows) + resized.tobytes()
-    except (ValueError, OSError, SyntaxError, Image.DecompressionBombError) as exc:
+    except (
+        ValueError,
+        OSError,
+        SyntaxError,
+        zlib.error,
+        struct.error,
+        EOFError,
+        Image.DecompressionBombError,
+    ) as exc:
         raise ValidationError("invalid image data") from exc
 
 

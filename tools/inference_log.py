@@ -12,13 +12,14 @@ logger.addHandler(logging.NullHandler())
 
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
+        extra = record.msg if isinstance(record.msg, dict) else {"message": record.getMessage()}
         return json.dumps(
             {
                 "time": datetime.fromtimestamp(record.created, timezone.utc).isoformat(  # noqa: UP017
                     timespec="milliseconds"
                 ),
                 "level": record.levelname,
-                **record.msg,
+                **extra,
             },
             ensure_ascii=False,
             separators=(",", ":"),

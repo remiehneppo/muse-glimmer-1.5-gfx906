@@ -38,6 +38,47 @@ class VisionTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             image_payload(messages, False)
 
+    def test_vision_validation_guards(self):
+        from PIL import Image
+        from tools.vision import decode_image
+
+        # Malformed / truncated PNG (corrupt zlib stream -> ValidationError)
+        buf = io.BytesIO()
+        Image.new("RGB", (16, 16), "blue").save(buf, "PNG")
+        truncated = base64.b64encode(buf.getvalue()[:-32]).decode()
+        with self.assertRaises(ValidationError):
+            decode_image(f"data:image/png;base64,{truncated}")
+
+        # >8 MiB base64 payload cap
+        oversized = "A" * (8 * 1024 * 1024 + 4)
+        with self.assertRaises(ValidationError):
+            decode_image(f"data:image/png;base64,{oversized}")
+
+        # >12 megapixel cap (4000 x 3001 = 12,004,000 pixels)
+        big_buf = io.BytesIO()
+        Image.new("1", (4000, 3001), 0).save(big_buf, "PNG")
+        big_b64 = base64.b64encode(big_buf.getvalue()).decode()
+        with self.assertRaises(ValidationError):
+            decode_image(f"data:image/png;base64,{big_b64}")
+
+        # Animated PNG (is_animated=True -> ValidationError)
+        anim_buf = io.BytesIO()
+        f1 = Image.new("RGB", (16, 16), "red")
+        f2 = Image.new("RGB", (16, 16), "green")
+        f1.save(anim_buf, "PNG", save_all=True, append_images=[f2])
+        anim_b64 = base64.b64encode(anim_buf.getvalue()).decode()
+        with self.assertRaises(ValidationError):
+            decode_image(f"data:image/png;base64,{anim_b64}")
+
+        # >4 images per request
+        valid_b64 = base64.b64encode(buf.getvalue()).decode()
+        five = [
+            {"type": "input_image", "image_url": f"data:image/png;base64,{valid_b64}"}
+            for _ in range(5)
+        ]
+        with self.assertRaises(ValidationError):
+            image_payload([{"role": "user", "content": five}], True)
+
 
 class GridTests(unittest.TestCase):
     def test_budget(self):

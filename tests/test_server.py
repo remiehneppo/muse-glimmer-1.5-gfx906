@@ -818,6 +818,87 @@ class ServerUnitTests(unittest.TestCase):
             ev = parser.feed(txt) + parser.finish()
             self.assertEqual("".join(v for k, v in ev if k == "text"), txt)
 
+    def test_subtask_1b1_prose_with_atem_close_preserved(self) -> None:
+        open_tag = server.ATEM_OPEN
+        close_tag = server.ATEM_CLOSE
+        for suffix in ("", " < |eot|>"):
+            parser = server.AtemStreamParser()
+            ev = parser.feed(open_tag + "hello prose" + close_tag + suffix) + parser.finish()
+            self.assertEqual(ev, [("text", open_tag + "hello prose" + close_tag + suffix)])
+        parser = server.AtemStreamParser()
+        ev = parser.feed("to=commentary< |message|>note" + open_tag)
+        ev.extend(parser.feed("oops" + close_tag))
+        ev.extend(parser.finish())
+        # Even if the header prefix is flushed as text, the prose block must
+        # be preserved as text (not dropped) when parsed in atem state.
+        self.assertTrue(any(open_tag + "oops" + close_tag == str(v) for _, v in ev))
+        self.assertFalse(any(k == "tool_call" for k, _ in ev))
+
+    def test_subtask_1b1_inner_literal_close_in_parameter(self) -> None:
+        close = chr(60) + "/" + "atem:" + "function_calls>"
+        open_tag = chr(60) + "atem:" + "function_calls>"
+        param_close = chr(60) + "/" + "atem:parameter>"
+        sample = open_tag + '<atem:invoke name="greet"><atem:parameter name="x">v' + close + "more" + param_close + chr(60) + "/" + "atem:invoke>" + close
+        parser = server.AtemStreamParser()
+        ev = []
+        for ch in sample:
+            ev.extend(parser.feed(ch))
+        ev.extend(parser.finish())
+        calls = [v for k, v in ev if k == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(json.loads(calls[0].arguments)["x"], "v" + close + "more")
+
+    def test_subtask_1b1_namespaced_and_coerce(self) -> None:
+        schemas = {"read": {"properties": {"q": {"type": "string"}, "n": {"type": "number"}}}}
+        def make(name: str) -> str:
+            return (server.ATEM_OPEN + '<atem:invoke name="' + name + '"><atem:parameter name="q">hi</atem:parameter></atem:invoke>' + server.ATEM_CLOSE)
+        for nm in ("read.read", "functions.read", "default.read", "tools.read"):
+            calls = server.parse_atem_tool_calls(make(nm), schemas)
+            self.assertEqual(len(calls), 1, nm)
+            self.assertEqual(calls[0].name, "read", nm)
+        calls = server.parse_atem_tool_calls(make("other.read"), schemas)
+        self.assertEqual(calls[0].name, "other.read")
+        self.assertEqual(server._coerce_param_value("null", {"anyOf": [{"type": "null"}, {"type": "integer"}]}), None)
+        self.assertEqual(server._coerce_param_value("42", {"anyOf": [{"type": "null"}, {"type": "integer"}]}), 42)
+        self.assertEqual(server._coerce_param_value("3.5", {"oneOf": [{"type": "string"}, {"type": "number"}]}), 3.5)
+        self.assertEqual(server._coerce_param_value("hello", {"oneOf": [{"type": "null"}, {"type": "string"}]}), "hello")
+        self.assertEqual(server._coerce_param_value("NaN", {"type": "number"}), "NaN")
+        self.assertEqual(server._coerce_param_value("inf", {"type": "number"}), "inf")
+        self.assertEqual(server._coerce_param_value("1.5", {"type": "number"}), 1.5)
+        obj_calls = server.parse_atem_tool_calls(server.ATEM_OPEN + '<atem:invoke name="read"><atem:parameter name="q">{"a": NaN}</atem:parameter></atem:invoke>' + server.ATEM_CLOSE, {})
+        self.assertEqual(json.loads(obj_calls[0].arguments, parse_constant=lambda x: (_ for _ in ()).throw(ValueError(x))), {"q": {"a": "nan"}})
+
+    def test_subtask_1b1_header_and_validation(self) -> None:
+        parser = server.AtemStreamParser()
+        ev = parser.feed("to=") + parser.finish()
+        self.assertEqual(ev, [("text", "to=")])
+        parser = server.AtemStreamParser()
+        ev = parser.feed("assistant<foo>") + parser.finish()
+        self.assertEqual(ev, [("text", "assistant<foo>")])
+        self.assertTrue(issubclass(server.ValidationError, ValueError))
+        with self.assertRaises(server.ValidationError):
+            server.normalize_tools([{"type": "namespace", "name": 123, "tools": []}])
+        with self.assertRaises(server.ValidationError):
+            server.normalize_tools([{"type": "namespace", "name": "ns", "tools": "bad"}])
+        with self.assertRaises(server.ValidationError):
+            server._resolve_tool_choice(None, {"type": "allowed_tools", "tools": "bad"})
+        out = server._normalize_messages_for_template([{"role": "assistant", "content": "hi", "recipient": "self", "reasoning": "r", "end_turn": True, "name": 123, "tool_call_id": "t1", "timestamp": 123}])
+        self.assertEqual(out, [{"role": "assistant", "content": "hi", "tool_call_id": "t1"}])
+        out = server._normalize_messages_for_template([{"role": "assistant", "content": "hi", "recipient": "commentary", "timestamp": "2026-01-01"}])
+        self.assertEqual(out[0]["recipient"], "commentary")
+        with self.assertRaises(server.ValidationError):
+            server._normalize_messages_for_template([{"role": "assistant", "content": "", "tool_calls": "bad"}])
+        with self.assertRaises(server.ValidationError):
+            server.responses_input_to_messages([{"role": "user", "content": "hi", "tool_calls": "bad"}])
+        out = server.responses_input_to_messages("hi", prior_messages=[{"role": "assistant", "content": "", "tool_calls": "bad"}])
+        self.assertEqual(out[0]["tool_calls"], "bad")
+        with tempfile.TemporaryDirectory() as d:
+            bad = Path(d) / "bad.jinja"
+            bad.write_text("{{ undefined_func() }}")
+            tpl = server.MetaAtemTemplate(bad)
+            with self.assertRaises(server.ValidationError):
+                tpl.render([{"role": "user", "content": "hi"}])
+
     def test_atem_parser_embedded_close_in_parameter(self) -> None:
         close = chr(60) + "/" + "atem:" + "function_calls>"
         open_tag = chr(60) + "atem:" + "function_calls>"
@@ -957,7 +1038,7 @@ class ServerIntegrationTests(unittest.TestCase):
                     "image_url": {"url": url} if field == "messages" else url,
                 }
                 payload = {
-                    "model": server.DEFAULT_MODEL_NAME,
+                    "model": "muse-test",
                     field: [
                         {
                             "role": "user",
@@ -1065,17 +1146,17 @@ class ServerIntegrationTests(unittest.TestCase):
             self.assertEqual(reqs[0]["seed"], 42)
             self.assertEqual(reqs[0]["max_tokens"], 64)
 
-            # Verify health and metrics reflect cache stats from final bench JSON.
-            health = client.get("/health").json()
+            # Verify authenticated health and metrics reflect cache stats from final bench JSON.
+            health = client.get("/health", headers=self.headers_a).json()
             self.assertEqual(health["status"], "ok")
             self.assertEqual(health["engine"]["kv_cache_ram_mib"], 16384)
             self.assertEqual(health["engine"]["kv_cache_max_sessions"], 32)
-            metrics_json = client.get("/metrics?format=json").json()
+            metrics_json = client.get("/metrics?format=json", headers=self.headers_a).json()
             self.assertEqual(metrics_json["cache_bytes"], 4096)
             self.assertEqual(metrics_json["evictions"], 1)
             self.assertEqual(metrics_json["save_ms"], 1.25)
             self.assertEqual(metrics_json["restore_ms"], 0.75)
-            prom = client.get("/metrics").text
+            prom = client.get("/metrics", headers=self.headers_a).text
             self.assertIn("muse_kv_cache_bytes 4096", prom)
             self.assertIn("muse_kv_cache_evictions 1", prom)
 
@@ -2064,12 +2145,96 @@ class ServerIntegrationTests(unittest.TestCase):
             self.assertGreaterEqual(len(events), 1)
             self.assertEqual(events[0][0], "snapshot")
             snap = json.loads(events[0][1])
-            self.assertEqual(snap["metrics"]["requests_total"], 1)
+            self.assertEqual(len(snap["recent_requests"]), 1)
+            self.assertEqual(snap["timeseries"], [])
+            self.assertNotIn("requests_total", snap["metrics"])
 
             # Ctrl+C must end the response even without an http.disconnect.
             st, _, stream = asyncio.run(_read_first_sse(shutdown=True))
             self.assertEqual(st, 200)
             self.assertEqual(len(_parse_sse_lines(stream)), 1)
+
+    def test_subtask_1b3_preauth_health_model_keepalive_and_fairness(self) -> None:
+        with TestClient(self.app) as client:
+            # Pre-auth blocks unauthenticated /metrics and malformed JSON before body parsing
+            self.assertEqual(client.get("/metrics").status_code, 401)
+            bad_json_unauth = client.post(
+                "/v1/chat/completions",
+                content=b"{not-valid-json",
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(bad_json_unauth.status_code, 401)
+
+            # Unauthenticated /health returns minimal liveness without engine or pid
+            anon_health = client.get("/health")
+            self.assertEqual(anon_health.status_code, 200)
+            self.assertEqual(set(anon_health.json().keys()), {"status"})
+
+            # Unknown body.model returns 404 model_not_found
+            bad_chat = client.post(
+                "/v1/chat/completions",
+                headers=self.headers_a,
+                json={"model": "no-such-model", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(bad_chat.status_code, 404)
+            self.assertEqual(bad_chat.json()["error"]["code"], "model_not_found")
+            bad_resp = client.post(
+                "/v1/responses",
+                headers=self.headers_a,
+                json={"model": "no-such-model", "input": "hi"},
+            )
+            self.assertEqual(bad_resp.status_code, 404)
+            self.assertEqual(bad_resp.json()["error"]["code"], "model_not_found")
+
+            # Dashboard CSP includes frame-ancestors 'none' and 429 retry exists in HTML
+            dash_page = client.get("/dashboard")
+            self.assertIn("frame-ancestors 'none'", dash_page.headers.get("content-security-policy", ""))
+            self.assertIn("state.sseRetryMs", dash_page.text)
+
+            # Dashboard workspace filter runs before [:50] slice
+            self.backend.recent_requests.appendleft(
+                {"request_id": "old_alpha", "workspace_id": "ws_alpha", "status": "completed"}
+            )
+            for i in range(60):
+                self.backend.recent_requests.appendleft(
+                    {"request_id": f"beta_{i}", "workspace_id": "ws_beta", "status": "completed"}
+                )
+            alpha_state = client.get("/dashboard/api/state", headers=self.headers_a).json()
+            self.assertTrue(any(r["request_id"] == "old_alpha" for r in alpha_state["recent_requests"]))
+
+            # SSE keepalive emitted while waiting for delayed generation
+            orig_keepalive = server.SSE_KEEPALIVE_S
+            try:
+                server.SSE_KEEPALIVE_S = 0.008
+                stream_resp = client.post(
+                    "/v1/chat/completions",
+                    headers=self.headers_a,
+                    json={"messages": [{"role": "user", "content": "SLOW_CANCEL"}], "max_tokens": 4, "stream": True},
+                )
+                self.assertEqual(stream_resp.status_code, 200)
+                self.assertIn(": keepalive\n\n", stream_resp.text)
+            finally:
+                server.SSE_KEEPALIVE_S = orig_keepalive
+
+        # ResponseStore byte-fairness evicts heavy-byte workspace before light-byte workspace
+        store = server.ResponseStore(max_entries=100, max_bytes=700)
+        store.put(server.StoredResponse("r_light_1", "ws_light", "s1", [{"role": "user", "content": "a"}], {"id": "r_light_1"}, 1.0))
+        store.put(server.StoredResponse("r_light_2", "ws_light", "s2", [{"role": "user", "content": "b"}], {"id": "r_light_2"}, 2.0))
+        store.put(server.StoredResponse("r_heavy_1", "ws_heavy", "s3", [{"role": "user", "content": "x" * 400}], {"id": "r_heavy_1"}, 3.0))
+        store.put(server.StoredResponse("r_light_3", "ws_light", "s4", [{"role": "user", "content": "c"}], {"id": "r_light_3"}, 4.0))
+        self.assertIsNotNone(store.get("r_light_1", "ws_light"))
+        self.assertIsNone(store.get("r_heavy_1", "ws_heavy"))
+
+        # PromptTokenCache byte budget + per-workspace fairness
+        eot = "<" + "|eot|>"
+        cache = server.PromptTokenCache(max_entries=10, max_total_bytes=400)
+        tok = FakeTokenizer()
+        cache.encode(tok, "ws_a", "s1", "hello" + eot + "a")
+        cache.encode(tok, "ws_b", "s1", "x" * 35 + eot + "b")
+        cache.encode(tok, "ws_a", "s2", "world" + eot + "c")
+        self.assertLessEqual(cache._total_bytes, 400)
+        self.assertIn("ws_a", cache._by_ws)
+        self.assertNotIn("ws_b", cache._by_ws)
 
 
 @unittest.skipUnless(
@@ -2147,12 +2312,17 @@ class MuseServeSubprocessTests(unittest.TestCase):
                 while not backend.has_active_request():
                     await asyncio.sleep(.01)
                 second = asyncio.create_task(consume("beta"))
-                await asyncio.sleep(.05)
+                deadline = time.monotonic() + 2.0
+                while backend.metrics_dict(0)["queued_requests"] < 1 and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
                 self.assertTrue(backend.cancel_request("same", "beta"))
                 result, = await asyncio.wait_for(second, 1)
                 self.assertTrue(result.cancelled)
                 self.assertEqual(result.out_ids, [])
                 self.assertFalse(first.done())
+                tok_deadline = time.monotonic() + 2.0
+                while (backend.active_request_snapshot() or {}).get("generated_tokens", 0) < 1 and time.monotonic() < tok_deadline:
+                    await asyncio.sleep(0.01)
                 self.assertTrue(backend.cancel_request("same", "alpha"))
                 self.assertTrue((await first)[0].cancelled)
                 self.assertEqual(backend.metrics_dict(0)["queued_requests"], 0)

@@ -118,8 +118,8 @@ class DashboardTelemetry:
                         "ecc_available": ecc_available,
                         "ecc_clean": ecc_clean,
                     }
-            except Exception as exc:  # pragma: no cover - defensive sysfs guard
-                self._gpu_cached = {"available": False, "error": str(exc)}
+            except Exception:  # pragma: no cover - defensive sysfs guard
+                self._gpu_cached = {"available": False, "error": "telemetry unavailable"}
             self._gpu_cached_at = now
             return self._gpu_cached
 
@@ -128,6 +128,8 @@ class DashboardTelemetry:
         backend: GenerationBackend,
         responses_in_ram: int,
         model_name: str,
+        *,
+        workspace_id: str | None = None,
     ) -> dict[str, Any]:
         gpu = self._sample_gpu()
         metrics = backend.metrics_dict(responses_in_ram)
@@ -164,13 +166,24 @@ class DashboardTelemetry:
                 )
                 self._last_point_at = now_mono
             series = list(self._timeseries)
+        if hasattr(backend, "recent_requests_snapshot"):
+            recent = backend.recent_requests_snapshot(
+                limit=50, workspace_id=workspace_id
+            )
+        else:
+            raw_recent = list(backend.recent_requests)
+            if workspace_id is not None:
+                raw_recent = [
+                    r for r in raw_recent if r.get("workspace_id") == workspace_id
+                ]
+            recent = raw_recent[:50]
         return {
             "ts": now_epoch,
             "model_name": model_name,
             "health": backend.health(responses_in_ram),
             "metrics": metrics,
             "active_request": backend.active_request_snapshot(),
-            "recent_requests": list(backend.recent_requests)[:50],
+            "recent_requests": recent,
             "gpu": gpu,
             "timeseries": series,
         }

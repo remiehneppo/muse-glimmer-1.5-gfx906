@@ -53,8 +53,6 @@ from .atem import (  # noqa: F401
     GENERATION_TAG_RE,
     HEADER_PREFIXES,
     HEADER_RE,
-    INVOKE_RE,
-    PARAM_RE,
     REASONING_EFFORT_ALIASES,
     REASONING_EFFORT_MAP,
     SAFE_ID_RE,
@@ -118,6 +116,32 @@ from .serve_backend import (  # noqa: F401
 from .vision import expand_patches, image_payload
 
 DEFAULT_MAX_RESPONSES = 1024
+SSE_KEEPALIVE_S = 15.0
+
+
+async def _iter_with_keepalive(aiter, interval_s: float):
+    ait = aiter.__aiter__()
+    pending = asyncio.create_task(ait.__anext__())
+    try:
+        while True:
+            done, _ = await asyncio.wait({pending}, timeout=interval_s)
+            if not done:
+                yield ('keepalive', None)
+                continue
+            try:
+                item = pending.result()
+            except StopAsyncIteration:
+                return
+            pending = asyncio.create_task(ait.__anext__())
+            yield ('item', item)
+    finally:
+        if not pending.done():
+            pending.cancel()
+            with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration, Exception):
+                await pending
+        if hasattr(ait, 'aclose'):
+            with contextlib.suppress(Exception):
+                await ait.aclose()
 
 
 def _openai_error_response(
@@ -287,17 +311,24 @@ class ResponseStore:
         self._ws_by_id: dict[str, str] = {}
         self._sizes: dict[str, int] = {}
         self._total_bytes: int = 0
+        self._bytes_by_ws: dict[str, int] = {}
         self._lock = threading.Lock()
 
     def _remove(self, response_id: str) -> None:
         ws = self._ws_by_id.pop(response_id, None)
+        size = self._sizes.pop(response_id, 0)
+        self._total_bytes -= size
         if ws is not None:
             bucket = self._by_ws.get(ws)
             if bucket is not None:
                 bucket.pop(response_id, None)
                 if not bucket:
                     del self._by_ws[ws]
-        self._total_bytes -= self._sizes.pop(response_id, 0)
+            remaining = self._bytes_by_ws.get(ws, 0) - size
+            if not bucket or remaining <= 0:
+                self._bytes_by_ws.pop(ws, None)
+            else:
+                self._bytes_by_ws[ws] = remaining
 
     def put(self, record: StoredResponse) -> None:
         with self._lock:
@@ -312,16 +343,26 @@ class ResponseStore:
             self._ws_by_id[record.response_id] = record.workspace_id
             self._sizes[record.response_id] = size
             self._total_bytes += size
+            self._bytes_by_ws[record.workspace_id] = self._bytes_by_ws.get(record.workspace_id, 0) + size
             while len(self._ws_by_id) > self.max_entries or self._total_bytes > self.max_bytes:
                 # Evict LRU entry from the largest workspace bucket so one tenant
                 # cannot starve other workspaces.
-                victim_ws = max(self._by_ws, key=lambda ws: len(self._by_ws[ws]))
+                if self._total_bytes > self.max_bytes:
+                    victim_ws = max(self._by_ws, key=lambda ws: self._bytes_by_ws.get(ws, 0))
+                else:
+                    victim_ws = max(self._by_ws, key=lambda ws: len(self._by_ws[ws]))
                 victim_bucket = self._by_ws[victim_ws]
                 evicted_id, _ = victim_bucket.popitem(last=False)
+                evicted_size = self._sizes.pop(evicted_id, 0)
                 self._ws_by_id.pop(evicted_id, None)
-                self._total_bytes -= self._sizes.pop(evicted_id, 0)
+                self._total_bytes -= evicted_size
+                remaining = self._bytes_by_ws.get(victim_ws, 0) - evicted_size
                 if not victim_bucket:
                     del self._by_ws[victim_ws]
+                if not victim_bucket or remaining <= 0:
+                    self._bytes_by_ws.pop(victim_ws, None)
+                else:
+                    self._bytes_by_ws[victim_ws] = remaining
 
     def get(self, response_id: str, workspace_id: str) -> StoredResponse | None:
         with self._lock:
@@ -341,9 +382,15 @@ class ResponseStore:
                 return False
             del bucket[response_id]
             self._ws_by_id.pop(response_id, None)
-            self._total_bytes -= self._sizes.pop(response_id, 0)
+            evicted_size = self._sizes.pop(response_id, 0)
+            self._total_bytes -= evicted_size
+            remaining = self._bytes_by_ws.get(workspace_id, 0) - evicted_size
             if not bucket:
                 del self._by_ws[workspace_id]
+            if not bucket or remaining <= 0:
+                self._bytes_by_ws.pop(workspace_id, None)
+            else:
+                self._bytes_by_ws[workspace_id] = remaining
             return True
 
     def __len__(self) -> int:
@@ -505,6 +552,38 @@ def _resolve_bos_and_stops(tokenizer: Any) -> tuple[str, set[int]]:
     return bos_token, stop_ids
 
 
+class PreAuthMiddleware:
+    """Authenticate /v1/, /dashboard/api/ and /metrics before body parsing."""
+
+    def __init__(self, app: ASGIApp, auth: ApiKeyAuth):
+        self.app = app
+        self.auth = auth
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope.get("method") == "OPTIONS":
+            return await self.app(scope, receive, send)
+        path = scope.get("path", "")
+        if path.startswith("/v1/") or path.startswith("/dashboard/api/") or path == "/metrics":
+            headers = {
+                k.decode("latin-1"): v.decode("latin-1")
+                for k, v in scope.get("headers", [])
+            }
+            try:
+                self.auth.authenticate(headers)
+            except HTTPException as exc:
+                err = exc.detail.get("error", {}) if isinstance(exc.detail, dict) else {}
+                resp = _openai_error_response(
+                    exc.status_code,
+                    str(err.get("message", "request error")),
+                    str(err.get("type", "invalid_request_error")),
+                    param=err.get("param"),
+                    code=err.get("code"),
+                )
+                await resp(scope, receive, send)
+                return
+        return await self.app(scope, receive, send)
+
+
 class RequestLimits:
     """Bound streamed bodies and release admission only after the ASGI response ends."""
 
@@ -550,18 +629,62 @@ def _last_boundary_end(text: str) -> int:
 
 
 class PromptTokenCache:
-    def __init__(self, max_entries: int = 64, max_chars: int = 2_000_000) -> None:
+    def __init__(self, max_entries: int = 64, max_chars: int = 2_000_000, max_total_bytes: int = 128 * 1024 * 1024) -> None:
         self._max_entries = max_entries
         self._max_chars = max_chars
+        self._max_total_bytes = max_total_bytes
+        self._by_ws: dict[str, collections.OrderedDict[str, tuple[str, list[int], int]]] = {}
+        self._bytes_by_ws: dict[str, int] = {}
+        self._total_entries: int = 0
+        self._total_bytes: int = 0
         self._entries: collections.OrderedDict[tuple[str, str], tuple[str, list[int]]] = collections.OrderedDict()
         self._lock = threading.Lock()
 
+    def _evict_lru_from(self, victim_ws: str) -> None:
+        bucket = self._by_ws.get(victim_ws)
+        if not bucket:
+            return
+        session_id, (prefix_str, prefix_ids, size) = bucket.popitem(last=False)
+        self._entries.pop((victim_ws, session_id), None)
+        self._total_entries -= 1
+        self._total_bytes -= size
+        remaining = self._bytes_by_ws.get(victim_ws, 0) - size
+        if not bucket:
+            self._by_ws.pop(victim_ws, None)
+        if not bucket or remaining <= 0:
+            self._bytes_by_ws.pop(victim_ws, None)
+        else:
+            self._bytes_by_ws[victim_ws] = remaining
+
     def _store(self, key: tuple[str, str], value: tuple[str, list[int]]) -> None:
+        workspace_id, session_id = key
+        prefix_str, prefix_ids = value
+        size = len(prefix_str.encode('utf-8')) + len(prefix_ids) * 8
+        if size > self._max_total_bytes:
+            return
         with self._lock:
-            self._entries[key] = value
+            bucket = self._by_ws.get(workspace_id)
+            if bucket is not None and session_id in bucket:
+                _, _, old_size = bucket[session_id]
+                bucket[session_id] = (prefix_str, list(prefix_ids), size)
+                bucket.move_to_end(session_id)
+                self._total_bytes += size - old_size
+                self._bytes_by_ws[workspace_id] = self._bytes_by_ws.get(workspace_id, 0) + (size - old_size)
+            else:
+                bucket = self._by_ws.setdefault(workspace_id, collections.OrderedDict())
+                bucket[session_id] = (prefix_str, list(prefix_ids), size)
+                bucket.move_to_end(session_id)
+                self._total_entries += 1
+                self._total_bytes += size
+                self._bytes_by_ws[workspace_id] = self._bytes_by_ws.get(workspace_id, 0) + size
+            self._entries[key] = (prefix_str, list(prefix_ids))
             self._entries.move_to_end(key)
-            while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
+            while self._total_bytes > self._max_total_bytes and self._by_ws:
+                victim_ws = max(self._by_ws, key=lambda ws: self._bytes_by_ws.get(ws, 0))
+                self._evict_lru_from(victim_ws)
+            while self._total_entries > self._max_entries and self._by_ws:
+                victim_ws = max(self._by_ws, key=lambda ws: len(self._by_ws[ws]))
+                self._evict_lru_from(victim_ws)
 
     def encode(self, tokenizer: Any, workspace_id: str, session_id: str, rendered: str) -> list[int]:
         key = (workspace_id, session_id)
@@ -596,10 +719,23 @@ class PromptTokenCache:
     def clear(self, workspace_id: str | None = None, session_id: str | None = None) -> None:
         with self._lock:
             if workspace_id is None and session_id is None:
+                self._by_ws.clear()
+                self._bytes_by_ws.clear()
+                self._total_entries = 0
+                self._total_bytes = 0
                 self._entries.clear()
             else:
-                for key in [k for k in self._entries if (workspace_id is None or k[0] == workspace_id) and (session_id is None or k[1] == session_id)]:
-                    del self._entries[key]
+                for ws in [ws for ws in self._by_ws if workspace_id is None or ws == workspace_id]:
+                    bucket = self._by_ws[ws]
+                    for sess in [s for s in bucket if session_id is None or s == session_id]:
+                        bucket.pop(sess, None)
+                        self._entries.pop((ws, sess), None)
+                    if not bucket:
+                        self._by_ws.pop(ws, None)
+                self._bytes_by_ws = {ws: sum(size for _, _, size in bucket.values()) for ws, bucket in self._by_ws.items() if bucket}
+                self._bytes_by_ws = {ws: v for ws, v in self._bytes_by_ws.items() if v > 0}
+                self._total_bytes = sum(self._bytes_by_ws.values())
+                self._total_entries = sum(len(bucket) for bucket in self._by_ws.values())
 
 
 def create_app(
@@ -631,6 +767,7 @@ def create_app(
             backend.stop()
 
     app = FastAPI(title="MI-Kernel Muse Gateway", lifespan=lifespan)
+    app.add_middleware(PreAuthMiddleware, auth=key_auth)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins if cors_origins is not None else [],
@@ -662,7 +799,9 @@ def create_app(
         request.scope["muse.admission"] = key
 
     max_dashboard_streams = 8
+    max_dashboard_streams_per_ws = 4
     dashboard_stream_count = 0
+    dashboard_streams_by_ws: dict[str, int] = {}
 
     @app.middleware("http")
     async def _check_length_and_log(request: Request, call_next):
@@ -824,13 +963,13 @@ def create_app(
             started_at=req_started,
         )
 
-    def _render_dashboard_html() -> HTMLResponse:
-        content = read_dashboard_html()
+    async def _render_dashboard_html() -> HTMLResponse:
+        content = await asyncio.to_thread(read_dashboard_html)
         sec_headers = {
             "Cache-Control": "no-cache",
             "Content-Security-Policy": (
                 "default-src 'self'; script-src 'unsafe-inline'; "
-                "style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'"
+                "style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
             ),
             "X-Frame-Options": "DENY",
             "X-Content-Type-Options": "nosniff",
@@ -859,6 +998,16 @@ def create_app(
             out["recent_requests"] = [
                 r for r in recent if r.get("workspace_id") == workspace_id
             ]
+        if len({ws for _, ws in getattr(key_auth, "_keys", [])}) > 1:
+            out["timeseries"] = []
+            metrics = out.get("metrics")
+            if isinstance(metrics, dict):
+                out["metrics"] = {k: metrics[k] for k in ("engine_alive", "kv_mode", "capacity", "kv_cache_ram_mib", "kv_cache_vram_mib", "kv_cache_max_sessions", "total_vram_mib", "peak_vram_mib") if k in metrics}
+            health_copy = dict(out.get("health") or {})
+            health_copy.pop("busy", None)
+            health_copy.pop("queued_requests", None)
+            health_copy.pop("responses_in_ram", None)
+            out["health"] = health_copy
         health_copy = dict(out.get("health") or {})
         health_copy.pop("pid", None)
         if isinstance(health_copy.get("engine"), dict):
@@ -873,17 +1022,17 @@ def create_app(
 
     @app.get("/")
     async def dashboard_root() -> HTMLResponse:
-        return _render_dashboard_html()
+        return await _render_dashboard_html()
 
     @app.get("/dashboard")
     async def dashboard_page() -> HTMLResponse:
-        return _render_dashboard_html()
+        return await _render_dashboard_html()
 
     @app.get("/dashboard/api/state")
     async def dashboard_state(request: Request) -> JSONResponse:
         workspace_id = key_auth.authenticate(request.headers)
         snap = await asyncio.to_thread(
-            dashboard_telemetry.snapshot, backend, len(store), model_name
+            lambda: dashboard_telemetry.snapshot(backend, len(store), model_name, workspace_id=(workspace_id if getattr(key_auth, "_keys", None) else None))
         )
         return JSONResponse(
             content=_filter_dashboard_snapshot(snap, workspace_id),
@@ -894,25 +1043,28 @@ def create_app(
     async def dashboard_stream(request: Request) -> Response:
         nonlocal dashboard_stream_count
         workspace_id = key_auth.authenticate(request.headers)
-        if dashboard_stream_count >= max_dashboard_streams:
+        if dashboard_stream_count >= max_dashboard_streams or dashboard_streams_by_ws.get(workspace_id, 0) >= max_dashboard_streams_per_ws:
             return _openai_error_response(
                 429,
                 "too many concurrent dashboard streams",
                 "rate_limit_error",
                 code="stream_limit_exceeded",
             )
-        dashboard_stream_count += 1
 
         async def _gen():
             nonlocal dashboard_stream_count
+            incremented = False
             try:
-                # Uvicorn drains connections before lifespan shutdown. An open
-                # dashboard may never send http.disconnect during that drain.
+                if dashboard_stream_count >= max_dashboard_streams or dashboard_streams_by_ws.get(workspace_id, 0) >= max_dashboard_streams_per_ws:
+                    return
+                dashboard_stream_count += 1
+                dashboard_streams_by_ws[workspace_id] = dashboard_streams_by_ws.get(workspace_id, 0) + 1
+                incremented = True
                 while not app.state.shutdown_requested():
                     if await request.is_disconnected():
                         return
                     payload = await asyncio.to_thread(
-                        dashboard_telemetry.snapshot, backend, len(store), model_name
+                        lambda: dashboard_telemetry.snapshot(backend, len(store), model_name, workspace_id=(workspace_id if getattr(key_auth, "_keys", None) else None))
                     )
                     if app.state.shutdown_requested():
                         return
@@ -922,7 +1074,11 @@ def create_app(
                     delay = 0.5 if backend.has_active_request() else 1.0
                     await asyncio.sleep(delay)
             finally:
-                dashboard_stream_count = max(0, dashboard_stream_count - 1)
+                if incremented:
+                    dashboard_stream_count = max(0, dashboard_stream_count - 1)
+                    dashboard_streams_by_ws[workspace_id] = max(0, dashboard_streams_by_ws.get(workspace_id, 0) - 1)
+                    if dashboard_streams_by_ws.get(workspace_id, 0) <= 0:
+                        dashboard_streams_by_ws.pop(workspace_id, None)
 
         return StreamingResponse(
             _gen(),
@@ -934,11 +1090,18 @@ def create_app(
         )
 
     @app.get("/health")
-    async def health() -> dict[str, Any]:
-        return backend.health(len(store))
+    async def health(request: Request) -> dict[str, Any]:
+        full = backend.health(len(store))
+        if getattr(key_auth, "_keys", None):
+            try:
+                key_auth.authenticate(request.headers)
+            except HTTPException:
+                return {"status": full.get("status", "ok")}
+        return full
 
     @app.get("/metrics")
     async def metrics(request: Request, format: str | None = None) -> Response:
+        key_auth.authenticate(request.headers)
         accept = request.headers.get("accept", "")
         if format == "json" or "application/json" in accept:
             return JSONResponse(content=backend.metrics_dict(len(store)))
@@ -1137,6 +1300,8 @@ def create_app(
     ) -> Response:
         req_started = time.perf_counter()
         workspace_id = key_auth.authenticate(request.headers)
+        if body.model and body.model != model_name:
+            raise HTTPException(status_code=404, detail={'error': {'message': f'model {body.model!r} not found', 'type': 'not_found_error', 'param': 'model', 'code': 'model_not_found'}})
         request_id = _resolve_request_id(request)
         admit(request, workspace_id, request_id)
         if getattr(body, "modalities", None) not in (None, ["text"]):
@@ -1154,6 +1319,8 @@ def create_app(
             request, body.session_id, body.prompt_cache_key
         )
         reasoning_effort = _normalize_reasoning_effort(body.reasoning_effort)
+        if await request.is_disconnected():
+            return _openai_error_response(499, "request cancelled", "server_error", code="request_cancelled")
         prep = await _prepare_generation(
             messages=body.messages,
             effective_tools=effective_tools,
@@ -1199,9 +1366,9 @@ def create_app(
                 if kind == "token":
                     if stop_filter.matched:
                         continue
-                    was_reasoning = getattr(parser, "_state", "") == "body" and getattr(parser, "_recipient", "") == "self"
+                    was_reasoning = parser.in_reasoning
                     parts = parser.feed(decoder.push(val))
-                    if not parts and (was_reasoning or (getattr(parser, "_state", "") == "body" and getattr(parser, "_recipient", "") == "self")):
+                    if not parts and (was_reasoning or parser.in_reasoning):
                         reasoning_tokens += 1
                 else:
                     parts = (
@@ -1339,7 +1506,14 @@ def create_app(
         async def _sse_gen():
             chunk = {**base, "object": "chat.completion.chunk"}
             try:
-                async for delta, finish, usage in chunks():
+                async for ev_kind, payload in _iter_with_keepalive(chunks(), SSE_KEEPALIVE_S):
+                    if ev_kind == "keepalive":
+                        yield ": keepalive\n\n"
+                        continue
+                    delta, finish, usage = payload
+                    if finish == "cancelled":
+                        yield _sse_data({"error": {"message": "request cancelled", "type": "server_error", "param": None, "code": "request_cancelled"}})
+                        return
                     choice = {
                         "index": 0,
                         "delta": delta,
@@ -1379,6 +1553,8 @@ def create_app(
     async def responses_endpoint(body: ResponsesRequest, request: Request) -> Response:
         req_started = time.perf_counter()
         workspace_id = key_auth.authenticate(request.headers)
+        if body.model and body.model != model_name:
+            raise HTTPException(status_code=404, detail={'error': {'message': f'model {body.model!r} not found', 'type': 'not_found_error', 'param': 'model', 'code': 'model_not_found'}})
         request_id = _resolve_request_id(request)
         admit(request, workspace_id, request_id)
         if getattr(body, "modalities", None) not in (None, ["text"]):
@@ -1459,6 +1635,8 @@ def create_app(
             if isinstance(eff, str):
                 reasoning_effort_raw = eff
         reasoning_effort = _normalize_reasoning_effort(reasoning_effort_raw)
+        if await request.is_disconnected():
+            return _openai_error_response(499, "request cancelled", "server_error", code="request_cancelled")
         prep = await _prepare_generation(
             messages=messages,
             effective_tools=effective_tools,
@@ -1688,9 +1866,9 @@ def create_app(
                     model_name=prep.model,
                 ):
                     if kind == "token":
-                        was_reasoning = getattr(parser, "_state", "") == "body" and getattr(parser, "_recipient", "") == "self"
+                        was_reasoning = parser.in_reasoning
                         parts = parser.feed(decoder.push(val))
-                        if not parts and (was_reasoning or (getattr(parser, "_state", "") == "body" and getattr(parser, "_recipient", "") == "self")):
+                        if not parts and (was_reasoning or parser.in_reasoning):
                             reasoning_tokens += 1
                         for ev in consume(parts):
                             yield ev
@@ -1742,11 +1920,19 @@ def create_app(
 
         async def _resp_sse():
             seq = 0
+            saw_terminal = False
+            backend_error = False
             try:
-                async for ev in events():
+                async for ev_kind, ev in _iter_with_keepalive(events(), SSE_KEEPALIVE_S):
+                    if ev_kind == "keepalive":
+                        yield ": keepalive\n\n"
+                        continue
+                    if ev.get("type") in ("response.completed", "response.incomplete", "response.cancelled", "response.failed"):
+                        saw_terminal = True
                     yield _sse_event(ev["type"], dict(ev, sequence_number=seq))
                     seq += 1
             except BackendError as exc:
+                backend_error = True
                 yield _sse_event(
                     "response.failed",
                     {
@@ -1765,6 +1951,8 @@ def create_app(
                         },
                     },
                 )
+            if not saw_terminal and not backend_error:
+                yield _sse_event("response.failed", {"type": "response.failed", "sequence_number": seq, "response": {"id": response_id, "object": "response", "status": "failed", "error": {"message": "generation interrupted", "type": "server_error", "param": None, "code": "generation_interrupted"}}})
 
         return StreamingResponse(
             _resp_sse(),

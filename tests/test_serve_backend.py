@@ -65,10 +65,6 @@ class ServeBackendStdlibTests(unittest.TestCase):
             serve_backend.EngineConfig(inv_shift=10)
 
         self.assertEqual(serve_backend.EngineConfig().ack_timeout_s, 30.0)
-        # token_ack enabled for text_stops with assistant even when spec_draft_sampling off (checked in serve_backend stream payload)
-        cfg2 = serve_backend.EngineConfig(assistant=Path("assistant.mi50"), spec_draft_sampling="off")
-        self.assertEqual(cfg2.spec_draft_sampling, "off")
-        self.assertIsNotNone(cfg2.assistant)
 
     def test_declarative_metrics_and_request_entry(self) -> None:
         cfg = serve_backend.EngineConfig(kv_cache_ram_mib=1024, kv_cache_vram_mib=256)
@@ -217,6 +213,60 @@ class ServeBackendStdlibTests(unittest.TestCase):
                 metrics.last_speculation["spec_fallback_reason"],
                 stats["spec_fallback_reason"],
             )
+
+    def test_token_ack_stop_request_and_encode_error_no_kill(self) -> None:
+        import asyncio, os, sys, tempfile
+        script = '''import json, os, sys
+for line in sys.stdin:
+    if not line.strip(): continue
+    req=json.loads(line)
+    toks=[101,102]
+    out=[]
+    for t in toks:
+        out.append(t)
+        print(json.dumps({"request_id":req["request_id"],"token":t,"ack":True}),flush=True)
+        if req.get("token_ack"):
+            ans=sys.stdin.readline()
+            if ans.strip()=="stop": break
+    final={"request_id":req["request_id"],"out_ids":out,"generated_tokens":len(out),"pid":os.getpid(),"token_ack":bool(req.get("token_ack"))}
+    print(json.dumps(final),flush=True)
+'''
+        async def run():
+            with tempfile.TemporaryDirectory() as d:
+                fake=Path(d)/"fake"; fake.write_text("#!"+sys.executable+"\n"+script); fake.chmod(0o755)
+                marker=Path(d)/"marker"; marker.write_text("x")
+                cfg=serve_backend.EngineConfig(binary=fake, model=marker, assistant=marker, spec_draft_sampling="off")
+                backend=serve_backend.MuseServeBackend(cfg)
+                try:
+                    backend.start()
+                    kw=dict(ids=[1], max_tokens=2, top_k=1, top_p=1.0, seed=1, session_id="s", workspace_id="ws")
+                    # Turn 1: stop on first token
+                    rid="r1"; results=[]; stopped=False
+                    async for kind,val in backend.stream_generate(request_id=rid, temp=0.0, text_stops=True, **kw):
+                        results.append((kind,val))
+                        if kind=="token" and not stopped:
+                            stopped=True
+                            self.assertTrue(backend.stop_request(rid,"ws"))
+                    self.assertTrue(stopped)
+                    kind,val=results[-1]; self.assertEqual(kind,"final")
+                    self.assertFalse(val.cancelled)
+                    pid1=val.stats["pid"]
+                    self.assertTrue(val.stats.get("token_ack"))
+                    self.assertTrue(backend.is_alive())
+                    # Turn 2: NaN temp -> BackendError, no kill
+                    with self.assertRaises(serve_backend.BackendError):
+                        async for _ in backend.stream_generate(request_id="r2", temp=float("nan"), **kw):
+                            pass
+                    self.assertTrue(backend.is_alive())
+                    # Turn 3: normal, same pid
+                    results=[]
+                    async for kind,val in backend.stream_generate(request_id="r3", temp=0.0, **kw):
+                        results.append((kind,val))
+                    kind,val=results[-1]; self.assertEqual(kind,"final")
+                    self.assertEqual(val.stats["pid"], pid1)
+                finally:
+                    backend.stop()
+        asyncio.run(run())
 
     def test_atem_pure_python_parsers(self) -> None:
         self.assertEqual(atem.validate_safe_id("req_ok-1", "id"), "req_ok-1")

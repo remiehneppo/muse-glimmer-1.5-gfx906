@@ -1,6 +1,7 @@
 """Interactive or one-shot text generation CLI backed by muse-run and pinned tokenizer.json."""
 
 import argparse
+from collections import deque
 import json
 import os
 import subprocess
@@ -63,10 +64,13 @@ def run_interactive(args, tok: Tokenizer, env: dict):
     )
     import threading
 
+    stderr_tail: deque[str] = deque(maxlen=64)
+
     def _drain_stderr():
         if proc.stderr:
             try:
                 for _line in proc.stderr:
+                    stderr_tail.append(_line)
                     print(_line, end="", file=sys.stderr, flush=True)
             except Exception:
                 pass
@@ -120,8 +124,7 @@ def run_interactive(args, tok: Tokenizer, env: dict):
             while True:
                 line = proc.stdout.readline()
                 if not line:
-                    err = proc.stderr.read() if proc.stderr else ""
-                    raise RuntimeError(f"muse-run --serve exited unexpectedly: {err}")
+                    raise RuntimeError(f"muse-run --serve exited unexpectedly: {''.join(stderr_tail)}")
                 line = line.strip()
                 if line.startswith("{"):
                     res = json.loads(line)

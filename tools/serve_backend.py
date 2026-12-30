@@ -687,6 +687,11 @@ class MuseServeBackend:
     def __init__(self, config: EngineConfig) -> None:
         self.config = config
         self.metrics = MetricsSnapshot()
+        self._state_lock = threading.Lock()
+        self._active_token_ack: bool = False
+        self._stop_ack_for: str | None = None
+        self._active_client_cancelled: threading.Event | None = None
+        self._active_token_consumed: asyncio.Event | None = None
         self._proc: subprocess.Popen[str] | None = None
         self._stderr_thread: threading.Thread | None = None
         self._reader_thread: threading.Thread | None = None
@@ -696,13 +701,13 @@ class MuseServeBackend:
         self._active_workspace_id: str | None = None
         self._cancel_sent_for: str | None = None
         self._stop_reason_for: dict[tuple[str, str], str] = {}
+        self._active_request_meta: dict[str, Any] | None = None
         self._queued_waiters: dict[tuple[str, str], tuple[asyncio.Task[bool], threading.Event]] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self.tokenizer_ms = 0.0
         self.queue_ms = 0.0
         self.suffix_ms = 0.0
         self._active_runner: asyncio.Task[None] | None = None
-        self._active_request_meta: dict[str, Any] | None = None
         self._started_once = False
         self.recent_requests: collections.deque[dict[str, Any]] = collections.deque(
             maxlen=200
@@ -829,7 +834,30 @@ class MuseServeBackend:
             return False
 
     def stop_request(self, request_id: str, workspace_id: str | None = None) -> bool:
-        """Send SIGUSR1 because a configured stop sequence matched (counts as completed)."""
+        """Stop the active request via the token_ack protocol when possible.
+
+        With `token_ack` the worker replies with `stop` instead of SIGUSR1, so
+        the subprocess stays in sync for the next request. Otherwise fall back
+        to SIGUSR1 via `cancel_request()`.
+        """
+        with self._state_lock:
+            active = self._active_request_id == request_id and workspace_id in (None, self._active_workspace_id)
+            token_ack = self._active_token_ack
+            cancel_sent = self._cancel_sent_for == request_id
+        if active and token_ack and not cancel_sent:
+            with self._state_lock:
+                if self._active_workspace_id is None or self._active_request_id != request_id or self._cancel_sent_for == request_id:
+                    pass
+                else:
+                    self._stop_reason_for[(self._active_workspace_id, request_id)] = "stop_sequence"
+                    self._stop_ack_for = request_id
+                    client_cancelled = self._active_client_cancelled
+                    token_consumed = self._active_token_consumed
+                    if client_cancelled is not None:
+                        client_cancelled.set()
+                    if token_consumed is not None:
+                        token_consumed.set()
+                    return True
         ok = self.cancel_request(request_id, workspace_id=workspace_id)
         if (ok and self._active_workspace_id is not None
                 and workspace_id in (None, self._active_workspace_id)
@@ -871,10 +899,12 @@ class MuseServeBackend:
         return sent
 
     def _record_final_stats(self, stats: dict[str, Any], prompt_fallback: int) -> None:
-        record_final_stats(self.metrics, stats, prompt_fallback)
+        with self._state_lock:
+            record_final_stats(self.metrics, stats, prompt_fallback)
 
     def active_request_snapshot(self) -> dict[str, Any] | None:
-        meta = self._active_request_meta
+        with self._state_lock:
+            meta = dict(self._active_request_meta) if self._active_request_meta is not None else None
         if meta is None:
             return None
         now = time.perf_counter()
@@ -906,7 +936,9 @@ class MuseServeBackend:
 
     def _record_request_entry(self, **kwargs: Any) -> None:
         entry = build_request_entry(**kwargs)
-        self.recent_requests.appendleft(entry)
+        with self._state_lock:
+            self.recent_requests.appendleft(entry)
+            active = dict(self._active_request_meta) if self._active_request_meta is not None else None
         # Do not log raw IPC payloads, token IDs, user content or credentials.
         stats = kwargs.get("stats") or {}
         fields = {k: v for k, v in entry.items() if k not in ("timestamp", "error_message")}
@@ -918,7 +950,6 @@ class MuseServeBackend:
         ):
             if key in stats:
                 fields[key] = stats[key]
-        active = self._active_request_meta
         if active and active["request_id"] == entry["request_id"]:
             fields["engine_wall_ms"] = round((time.perf_counter() - active["started_at"]) * 1000, 3)
         event(
@@ -926,6 +957,17 @@ class MuseServeBackend:
             level=logging.ERROR if entry["status"] == "error" else logging.INFO,
             **fields,
         )
+
+    def recent_requests_snapshot(
+        self, limit: int | None = None, workspace_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        with self._state_lock:
+            entries = [dict(entry) for entry in self.recent_requests]
+        if workspace_id is not None:
+            entries = [e for e in entries if e.get("workspace_id") == workspace_id]
+        if limit is not None:
+            entries = entries[:limit]
+        return entries
 
     def _force_kill_unlocked(self) -> None:
         with self._proc_lock:
@@ -991,8 +1033,9 @@ class MuseServeBackend:
         token_consumed = asyncio.Event()
         if text_stops and (self.config.assistant or self.config.prompt_lookup):
             payload["token_ack"] = True
-        if rgb:
-            payload["rgb_frames"] = rgb.hex()
+        # Keep rgb bytes separate; hex-encode in the worker thread just
+        # before json.dumps so a large frame never blocks this coroutine.
+        _rgb_bytes = rgb
         loop = asyncio.get_running_loop()
         out_q: asyncio.Queue[tuple[str, Any] | None] = asyncio.Queue()
         client_cancelled = threading.Event()
@@ -1014,12 +1057,18 @@ class MuseServeBackend:
             proc_started = False
             protocol_synced = True
             queue_ms = 0.0
+            streamed_tokens = 0
             try:
                 try:
                     acquired = await acquisition
                 except asyncio.CancelledError:
                     if not client_cancelled.is_set():
                         raise
+                # Re-check after the await (and after a swallowed
+                # CancelledError): the acquisition may have completed even
+                # though awaiting it raised, so finally must release.
+                if acquisition.done() and not acquisition.cancelled() and acquisition.exception() is None:
+                    acquired = bool(acquisition.result())
                 self._queued_waiters.pop(key, None)
                 queue_ms = (time.perf_counter() - queued_at) * 1000
                 if client_cancelled.is_set():
@@ -1042,13 +1091,29 @@ class MuseServeBackend:
 
                 self._active_runner = asyncio.current_task()
                 await asyncio.to_thread(self.start)
+                if client_cancelled.is_set():
+                    self.metrics.requests_cancelled += 1
+                    self._record_request_entry(
+                        request_id=request_id,
+                        endpoint=endpoint,
+                        session_id=session_id,
+                        workspace_id=workspace_id,
+                        model=model_name,
+                        status="cancelled",
+                        prompt_tokens=len(ids),
+                        queue_ms=queue_ms,
+                        tokenizer_ms=tokenizer_ms,
+                    )
+                    recorded = True
+                    out_q.put_nowait(("final", GenerationResult(
+                        request_id, [], {"generated_tokens": 0}, cancelled=True)))
+                    return
                 with self._proc_lock:
                     proc = self._proc
                 if proc is None or proc.stdin is None or proc.stdout is None:
                     raise BackendError("muse-run --serve failed to start")
                 tracing = self.config.tracing()
                 proc_started = True
-                protocol_synced = False
                 if tracing:
                     payload["trace_layers"] = True
                 event("request_start", request_id=request_id, pid=proc.pid,
@@ -1057,80 +1122,103 @@ class MuseServeBackend:
                 self._active_request_id = request_id
                 self._active_workspace_id = workspace_id
                 self._cancel_sent_for = None
-                self._active_request_meta = {
-                    "request_id": request_id,
-                    "endpoint": endpoint,
-                    "session_id": session_id,
-                    "workspace_id": workspace_id,
-                    "model": model_name,
-                    "phase": "prefilling",
-                    "prompt_tokens": len(ids),
-                    "generated_tokens": 0,
-                    "started_at": time.perf_counter(),
-                    "first_token_at": None,
-                }
+                self._active_token_ack = bool(payload.get("token_ack"))
+                self._stop_ack_for = None
+                self._active_client_cancelled = client_cancelled
+                self._active_token_consumed = token_consumed
+                with self._state_lock:
+                    self._active_request_meta = {
+                        "request_id": request_id,
+                        "endpoint": endpoint,
+                        "session_id": session_id,
+                        "workspace_id": workspace_id,
+                        "model": model_name,
+                        "phase": "prefilling",
+                        "prompt_tokens": len(ids),
+                        "generated_tokens": 0,
+                        "started_at": time.perf_counter(),
+                        "first_token_at": None,
+                    }
 
                 try:
-                    def write_request() -> tuple[float, float]:
-                        # Encode long token arrays on the same worker that owns the pipe write.
+                    def _encode_request() -> tuple[str, float]:
+                        # Encode (including deferred rgb hex) before any pipe
+                        # write, so a ValueError here leaves protocol_synced.
                         start = time.perf_counter()
+                        if _rgb_bytes:
+                            payload["rgb_frames"] = _rgb_bytes.hex()
                         line = json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n"
-                        encoded = time.perf_counter()
+                        return line, (time.perf_counter() - start) * 1000
+
+                    try:
+                        line, encode_ms = await asyncio.to_thread(_encode_request)
+                    except (ValueError, TypeError) as exc:
+                        raise BackendError(
+                            f"failed encoding request for muse-run --serve: {exc}"
+                        ) from exc
+                    protocol_synced = False
+                    raw_q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+                    def _reader() -> None:
+                        assert proc.stdout is not None
+                        try:
+                            while True:
+                                line2 = proc.stdout.readline()
+                                if not line2:
+                                    loop.call_soon_threadsafe(
+                                        raw_q.put_nowait, ("eof", None)
+                                    )
+                                    return
+                                stripped = line2.strip()
+                                if not stripped.startswith("{"):
+                                    if stripped:
+                                        event("unexpected_stdout", level=logging.WARNING, pid=proc.pid)
+                                    continue
+                                try:
+                                    obj = json.loads(stripped)
+                                except json.JSONDecodeError as exc:
+                                    loop.call_soon_threadsafe(
+                                        raw_q.put_nowait,
+                                        ("error", f"malformed JSON from muse-run: {exc}"),
+                                    )
+                                    return
+                                loop.call_soon_threadsafe(raw_q.put_nowait, ("json", obj))
+                                if "out_ids" in obj or "error" in obj:
+                                    return
+                        except (OSError, ValueError, TypeError) as exc:
+                            loop.call_soon_threadsafe(raw_q.put_nowait, ("error", str(exc)))
+
+                    reader = threading.Thread(
+                        target=_reader, daemon=True, name=f"muse-read-{request_id[:12]}"
+                    )
+                    self._reader_thread = reader
+                    reader.start()
+
+                    def _write_request() -> float:
+                        start = time.perf_counter()
+                        assert proc.stdin is not None
                         proc.stdin.write(line)
                         proc.stdin.flush()
-                        return (encoded - start) * 1000, (time.perf_counter() - encoded) * 1000
+                        return (time.perf_counter() - start) * 1000
 
-                    encode_ms, write_ms = await asyncio.to_thread(write_request)
-                except (OSError, ValueError) as exc:
-                    await asyncio.to_thread(self._force_kill_unlocked)
-                    protocol_synced = True
-                    raise BackendError(
-                        f"failed writing to muse-run --serve: {exc}"
-                    ) from exc
-
-                raw_q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
-
-                def _reader() -> None:
-                    assert proc.stdout is not None
                     try:
-                        while True:
-                            line = proc.stdout.readline()
-                            if not line:
-                                loop.call_soon_threadsafe(
-                                    raw_q.put_nowait, ("eof", None)
-                                )
-                                return
-                            stripped = line.strip()
-                            if not stripped.startswith("{"):
-                                if stripped:
-                                    event("unexpected_stdout", level=logging.WARNING, pid=proc.pid)
-                                continue
-                            try:
-                                obj = json.loads(stripped)
-                            except json.JSONDecodeError as exc:
-                                loop.call_soon_threadsafe(
-                                    raw_q.put_nowait,
-                                    ("error", f"malformed JSON from muse-run: {exc}"),
-                                )
-                                return
-                            loop.call_soon_threadsafe(raw_q.put_nowait, ("json", obj))
-                            if "out_ids" in obj or "error" in obj:
-                                return
-                    except (OSError, ValueError, TypeError) as exc:
-                        loop.call_soon_threadsafe(raw_q.put_nowait, ("error", str(exc)))
-
-                reader = threading.Thread(
-                    target=_reader, daemon=True, name=f"muse-read-{request_id[:12]}"
-                )
-                self._reader_thread = reader
-                reader.start()
+                        write_ms = await asyncio.to_thread(_write_request)
+                    except OSError as exc:
+                        await asyncio.to_thread(self._force_kill_unlocked)
+                        protocol_synced = True
+                        raise BackendError(
+                            f"failed writing to muse-run --serve: {exc}"
+                        ) from exc
+                except BackendError:
+                    raise
 
                 cancel_deadline: float | None = None
                 while True:
                     if (
                         client_cancelled.is_set() or self._cancel_sent_for == request_id
                     ) and cancel_deadline is None:
-                        self.cancel_request(request_id, workspace_id)
+                        if self._stop_ack_for != request_id:
+                            self.cancel_request(request_id, workspace_id)
                         cancel_deadline = (
                             time.monotonic() + self.config.cancel_timeout_s
                         )
@@ -1191,7 +1279,7 @@ class MuseServeBackend:
                     obj = val
                     obj_req_id = obj.get("request_id")
                     if "error" in obj:
-                        if obj_req_id is None or obj_req_id == request_id:
+                        if obj_req_id == request_id:
                             protocol_synced = True
                         if (
                             client_cancelled.is_set()
@@ -1200,6 +1288,8 @@ class MuseServeBackend:
                             stop_reason = self._stop_reason_for.pop(key, None)
                             is_stop_seq = stop_reason == "stop_sequence"
                             if is_stop_seq:
+                                obj.setdefault("generated_tokens", streamed_tokens)
+                                self._record_final_stats(obj, prompt_fallback=len(ids))
                                 self.metrics.requests_succeeded += 1
                             else:
                                 self.metrics.requests_cancelled += 1
@@ -1237,11 +1327,14 @@ class MuseServeBackend:
                             )
                         protocol_synced = True
                         # Publish both timings with the same completed request.
-                        self.tokenizer_ms = tokenizer_ms
-                        self.queue_ms = queue_ms
+                        with self._state_lock:
+                            self.tokenizer_ms = tokenizer_ms
+                            self.queue_ms = queue_ms
+                            self.suffix_ms = obj.get("suffix_ms", 0.0)
                         obj["json_encode_ms"] = encode_ms
                         obj["pipe_write_ms"] = write_ms
-                        self.suffix_ms = obj.get("suffix_ms", 0.0)
+                        if "generated_tokens" not in obj:
+                            obj["generated_tokens"] = streamed_tokens
                         self._record_final_stats(obj, prompt_fallback=len(ids))
                         stop_reason = self._stop_reason_for.pop(key, None)
                         is_stop_seq = stop_reason == "stop_sequence"
@@ -1283,18 +1376,24 @@ class MuseServeBackend:
                         return
 
                     if "token" in obj:
+                        streamed_tokens += 1
                         if obj_req_id is not None and obj_req_id != request_id:
                             raise BackendError(
                                 f"mismatched token request_id: expected {request_id}, got {obj_req_id}"
                             )
-                        if self._active_request_meta is not None:
-                            meta = self._active_request_meta
-                            if meta["first_token_at"] is None:
-                                meta["first_token_at"] = time.perf_counter()
-                                meta["phase"] = "decoding"
-                                event("first_token", request_id=request_id,
-                                      elapsed_ms=round((meta["first_token_at"] - queued_at) * 1000, 3))
-                            meta["generated_tokens"] += 1
+                        with self._state_lock:
+                            is_first = False
+                            first_at = None
+                            if self._active_request_meta is not None:
+                                if self._active_request_meta["first_token_at"] is None:
+                                    self._active_request_meta["first_token_at"] = time.perf_counter()
+                                    self._active_request_meta["phase"] = "decoding"
+                                    is_first = True
+                                    first_at = self._active_request_meta["first_token_at"]
+                                self._active_request_meta["generated_tokens"] += 1
+                        if is_first:
+                            event("first_token", request_id=request_id,
+                                  elapsed_ms=round((first_at - queued_at) * 1000, 3))
                         token_consumed.clear()
                         if not client_cancelled.is_set():
                             out_q.put_nowait(("token", int(obj["token"])))
@@ -1309,10 +1408,12 @@ class MuseServeBackend:
                                     break
                                 except TimeoutError:
                                     continue
-                            stop = client_cancelled.is_set() or self._cancel_sent_for == request_id
                             def _ack_write() -> None:
                                 try:
                                     assert proc.stdin is not None
+                                    if self._cancel_sent_for == request_id:
+                                        return
+                                    stop = client_cancelled.is_set() or self._stop_ack_for == request_id
                                     proc.stdin.write("stop\n" if stop else "next\n")
                                     proc.stdin.flush()
                                 except (OSError, ValueError):
@@ -1362,11 +1463,16 @@ class MuseServeBackend:
                 if acquired:
                     if proc_started and not protocol_synced:
                         await asyncio.to_thread(self._force_kill_unlocked)
-                    self._active_request_id = None
-                    self._active_workspace_id = None
-                    self._active_request_meta = None
                     self._cancel_sent_for = None
+                    self._active_token_ack = False
+                    self._stop_ack_for = None
+                    self._active_client_cancelled = None
+                    self._active_token_consumed = None
                     self._active_runner = None
+                    with self._state_lock:
+                        self._active_request_id = None
+                        self._active_workspace_id = None
+                        self._active_request_meta = None
                     self._lock.release()
                 out_q.put_nowait(None)
 
@@ -1430,26 +1536,33 @@ class MuseServeBackend:
                 if (self._proc is not None and self._proc.poll() is None)
                 else None
             )
+        with self._state_lock:
+            busy = self._active_request_id is not None
         return build_health(
             config=self.config,
             metrics=self.metrics,
             alive=alive,
             pid=pid,
-            busy=self._active_request_id is not None,
+            busy=busy,
             queued=len(self._queued_waiters),
             responses_in_ram=responses_in_ram,
         )
 
     def metrics_dict(self, responses_in_ram: int) -> dict[str, Any]:
+        with self._state_lock:
+            active = self._active_request_id is not None
+            tokenizer_ms = self.tokenizer_ms
+            queue_ms = self.queue_ms
+            suffix_ms = self.suffix_ms
         return build_metrics_dict(
             config=self.config,
             metrics=self.metrics,
             alive=self.is_alive(),
-            active=self._active_request_id is not None,
+            active=active,
             queued=len(self._queued_waiters),
-            tokenizer_ms=self.tokenizer_ms,
-            queue_ms=self.queue_ms,
-            suffix_ms=self.suffix_ms,
+            tokenizer_ms=tokenizer_ms,
+            queue_ms=queue_ms,
+            suffix_ms=suffix_ms,
             responses_in_ram=responses_in_ram,
         )
 

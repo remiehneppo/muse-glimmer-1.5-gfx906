@@ -3759,7 +3759,13 @@
               signal: ctrl.signal,
             });
             if (ctrl.signal.aborted) return;
-            if (res.status === 429) { setConnected(false, "Quá nhiều luồng SSE (giới hạn 8 luồng). Đang tự động kết nối lại..."); return; }
+            if (res.status === 429) {
+              setConnected(false, "Quá nhiều luồng SSE (giới hạn 8 luồng). Đang tự động kết nối lại...");
+              const delay = state.sseRetryMs || 2000;
+              state.sseRetryMs = Math.min(30000, delay * 2);
+              setTimeout(() => { if (state.es === ctrl) connectStream(); }, delay);
+              return;
+            }
             if (res.status === 401) return requestKey("API key hết hiệu lực. Hãy nhập lại.");
             if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
             const reader = res.body.getReader();

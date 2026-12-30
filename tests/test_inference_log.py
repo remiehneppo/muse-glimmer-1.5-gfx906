@@ -51,3 +51,12 @@ class InferenceLogTests(unittest.TestCase):
         ]
         self.assertEqual(len(summarize(lines)), 3)
         self.assertEqual(summarize(lines, "a", "decode"), [("decode", 1, 2, 2, 7, 10)])
+
+    def test_json_formatter_non_dict_message(self):
+        formatter = inference_log.JsonFormatter()
+        record = logging.LogRecord(
+            "muse", logging.INFO, __file__, 1, "hello %s", ("world",), None
+        )
+        parsed = json.loads(formatter.format(record))
+        self.assertEqual(parsed["level"], "INFO")
+        self.assertEqual(parsed["message"], "hello world")
