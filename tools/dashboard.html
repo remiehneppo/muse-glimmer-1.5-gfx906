@@ -1834,6 +1834,8 @@
             </div>
           </div>
 
+          <div id="otherSlots"></div>
+
           <div class="kpi-grid" aria-label="Chỉ số hiệu năng chính">
             <div class="kpi-cell">
               <div class="kpi-top">
@@ -3318,6 +3320,30 @@
         const m = data.metrics || {};
         const g = data.gpu || {};
         const act = data.active_request;
+        const slots = data.active_slots || [];
+        const others = $("otherSlots");
+        // Keep the same button while a request is live across dashboard refreshes.
+        while (others.children.length > Math.max(0, slots.length - 1)) others.lastChild.remove();
+        slots.slice(1).forEach((s, i) => {
+          if (!others.children[i]) {
+            const btn = el("button", { type: "button", class: "ctrl-btn danger", text: "Hủy request" });
+            btn.addEventListener("click", () => cancelRequest(btn));
+            others.append(el("div", { class: "active-band is-busy" }, [
+              el("div", { class: "active-left" }, [
+                el("span", { class: "badge info" }),
+                el("div", { class: "active-copy" }, [
+                  el("div", { class: "active-title" }), el("div", { class: "active-sub" }),
+                ]),
+              ]), btn,
+            ]));
+          }
+          const row = others.children[i];
+          row.querySelector(".badge").textContent = s.phase === "prefilling" ? "PREFILL" : "DECODE";
+          row.querySelector(".active-title").textContent = slotTitle(s);
+          row.querySelector(".active-sub").textContent =
+            `Session: ${s.session_id} · ${fmtInt(s.generated_tokens)} tok · ${fmtNum(s.live_tok_s, 1)} tok/s · ${fmtNum(s.elapsed_ms, 0)} ms`;
+          row.querySelector("button").dataset.reqId = s.request_id;
+        });
 
         // Rail info
         $("railModel").textContent = data.model_name || "muse-glimmer-1.5-30b";
@@ -3379,7 +3405,7 @@
         if (act) {
           $("activeBadge").className = "badge info";
           $("activeBadge").textContent = act.phase === "prefilling" ? "PREFILL" : "DECODE";
-          $("activeTitle").textContent = `${act.endpoint} · ${act.request_id}`;
+          $("activeTitle").textContent = slotTitle(act);
           $("activeSub").textContent = `Session: ${act.session_id} · Prompt: ${fmtInt(act.prompt_tokens)} tok`;
           $("actTtft").textContent = act.live_ttft_ms != null ? `${fmtNum(act.live_ttft_ms, 0)} ms` : "…";
           $("actGen").textContent = `${fmtInt(act.generated_tokens)} tok`;
@@ -3957,8 +3983,13 @@
         }
       });
 
-      $("cancelActiveBtn").addEventListener("click", async () => {
-        const btn = $("cancelActiveBtn");
+      function slotTitle(s) {
+        const label = s.slot == null ? "" : `Slot ${s.slot + 1}${s.dflash_active ? " · DFlash" : ""} · `;
+        return `${label}${s.endpoint} · ${s.request_id}`;
+      }
+
+      $("cancelActiveBtn").addEventListener("click", () => cancelRequest($("cancelActiveBtn")));
+      async function cancelRequest(btn) {
         const reqId = btn.dataset.reqId;
         if (!reqId || btn.getAttribute("aria-busy") === "true") return;
         btn.setAttribute("aria-busy", "true");
@@ -3977,7 +4008,7 @@
           btn.removeAttribute("aria-busy");
           btn.textContent = "Hủy request";
         }
-      });
+      }
 
       $("copyCurlBtn").addEventListener("click", async () => {
         const model = (state.data && state.data.model_name) || "muse-glimmer-1.5-30b";

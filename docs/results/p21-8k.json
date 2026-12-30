@@ -1,0 +1,34 @@
+{
+  "3": {
+    "serial": {
+      "runs": 2,
+      "requests": 6,
+      "queue_ms": 3173.69,
+      "queued_to_first_token_ms": 3179.848,
+      "wall_ms": 6275.0895,
+      "cached_tokens": 8240.0,
+      "prompt_tokens": 8240.0,
+      "completion_tokens": 128.0,
+      "decode_tok_s": 41.335,
+      "total_tok_s": 40.6135,
+      "peak_vram_mib": 31090
+    },
+    "multi": {
+      "runs": 2,
+      "requests": 6,
+      "queue_ms": 0.385,
+      "queued_to_first_token_ms": 24.7905,
+      "wall_ms": 6463.8395,
+      "cached_tokens": 8240.0,
+      "prompt_tokens": 8240.0,
+      "completion_tokens": 128.0,
+      "decode_tok_s": 19.795,
+      "total_tok_s": 56.034,
+      "peak_vram_mib": 30830
+    },
+    "throughput_ratio": 1.3797,
+    "queue_reduction_pct": 99.988,
+    "queue_gate": null,
+    "throughput_gate": true
+  }
+}

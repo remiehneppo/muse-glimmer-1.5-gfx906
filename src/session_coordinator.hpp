@@ -532,7 +532,11 @@ class SessionCoordinator {
   public:
     SessionCoordinator(Engine &engine, Transfer &transfer, SessionCache cache,
                        ServeCoordinatorConfig cfg)
-        : engine_(engine), transfer_(transfer), cache_(std::move(cache)), cfg_(std::move(cfg)) {}
+        : engine_(engine), transfer_(transfer), owned_cache_(std::move(cache)), cache_(*owned_cache_), cfg_(std::move(cfg)) {}
+
+    SessionCoordinator(Engine &engine, Transfer &transfer, std::reference_wrapper<SessionCache> cache,
+                       ServeCoordinatorConfig cfg)
+        : engine_(engine), transfer_(transfer), cache_(cache.get()), cfg_(std::move(cfg)) {}
 
     SessionCache &cache() { return cache_; }
     const std::string &active_workspace() const { return active_ws_; }
@@ -793,7 +797,8 @@ class SessionCoordinator {
   private:
     Engine &engine_;
     Transfer &transfer_;
-    SessionCache cache_;
+    std::optional<SessionCache> owned_cache_;
+    SessionCache &cache_;
     ServeCoordinatorConfig cfg_;
     std::string active_ws_;
     std::string active_session_;

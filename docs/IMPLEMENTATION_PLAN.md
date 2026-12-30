@@ -41,6 +41,7 @@ Bảng mô tả mục tiêu nghiệm thu. Các bước độc lập có thể tr
 | P18 · Độ trễ coding agent | [Kế hoạch](MI50_P18_OPTIMIZATION_PLAN.md) · [Checklist](tickets/P18-agent.md) · [Số đo](results/mi50-p18.md) |
 | P19 · Sửa cuối prompt | [Kế hoạch](MI50_P19_OPTIMIZATION_PLAN.md) · [Checklist](tickets/P19-agent.md) · [Số đo](results/mi50-p19.md) |
 | P20 · Sampling DFlash-2 | [ADR-0004](adr/ADR-0004-dflash-sampling.md) · [Checklist](tickets/P20-sampling.md) · [Số đo](results/mi50-p20.md) |
+| P21 · Phục vụ ba phiên DFlash | [ADR-0005](adr/ADR-0005-multi-request.md) · [Checklist](tickets/P21-multi-request.md) · [Số đo](results/mi50-p21.md) |
 
 P16 kế thừa [các thử nghiệm P15](MI50_LONG_CONTEXT_PLAN.md) và [số liệu nền](results/mi50-p15.md).
 

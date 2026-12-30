@@ -117,6 +117,47 @@ struct WorkspacePlan {
     size_t off_logits = 0;
 
     size_t scratch_bytes = 0;
+    // A slot keeps its most recent logits while another slot occupies the shared stage.
+    size_t off_slot_logits = 0;
+    static constexpr size_t kAssistantRingBytes = 40ULL << 20;
+    static constexpr size_t kVerifySlotBytes = 18ULL << 20;
+    static constexpr size_t kGraphReserveBytes = 128ULL << 20;
+
+    size_t slot_kv_bytes() const { return kv_total_bytes / size_t(batch_slots); }
+    size_t slot_local_bytes() const { return kv_local_bytes / size_t(batch_slots); }
+    size_t slot_offset(int slot) const {
+        if (slot < 0 || slot >= batch_slots)
+            throw std::out_of_range("invalid KV slot");
+        return size_t(slot) * slot_kv_bytes();
+    }
+
+    // In serve mode the L1 allocation is an envelope. Fund additional live
+    // state and a conservative HIP graph allowance from it before allocating.
+    static WorkspacePlan create_serve(const Plan &plan, size_t weights_bytes, KvMode kv_mode,
+                                      size_t headroom_bytes, int batch_slots,
+                                      size_t kv_cache_vram_bytes, ExtraVramBudget extra = {}) {
+        auto w = create(plan, weights_bytes, kv_mode, headroom_bytes, batch_slots,
+                        kv_cache_vram_bytes, extra);
+        if (batch_slots == 1)
+            return w;
+        const size_t slots = size_t(batch_slots);
+        const size_t ring = extra.assistant_bytes ? kAssistantRingBytes : 0;
+        const size_t extra_kv = checked_mul(slots - 1, checked_add(w.slot_kv_bytes(), ring));
+        const size_t verify = checked_mul(slots, kVerifySlotBytes);
+        const size_t graphs = checked_mul(slots - 1, kGraphReserveBytes);
+        w.off_slot_logits = w.scratch_bytes;
+        const size_t logits = align_up(checked_mul(slots, size_t(vocab) * sizeof(float)));
+        const size_t debit = checked_add(extra_kv, checked_add(logits, checked_add(verify, graphs)));
+        if (debit > w.kv_cache_vram_bytes)
+            throw std::invalid_argument("insufficient L1 budget for --batch-slots " +
+                                        std::to_string(batch_slots) + ", need at least " +
+                                        std::to_string(align_up(debit, 1ULL << 20) >> 20) + " MiB");
+        w.kv_cache_vram_bytes -= debit;
+        w.scratch_bytes = checked_add(w.scratch_bytes, logits);
+        w.extra_vram_bytes = checked_add(w.extra_vram_bytes,
+            checked_add(checked_mul(slots - 1, ring), checked_add(verify, graphs)));
+        return w;
+    }
 
     static WorkspacePlan create(const Plan &plan, size_t weights_bytes,
                                 KvMode kv_mode = KvMode::Fp16,
@@ -169,10 +210,10 @@ struct WorkspacePlan {
         w.off_a8_sums = alloc_scratch(checked_mul(m, (kFfnHidden / 256) * sizeof(int32_t)));
         w.off_a8_sx = alloc_scratch(checked_mul(m, sizeof(float)));
         w.off_ids = alloc_scratch(checked_mul(m, sizeof(int32_t)));
-        w.off_out_id = alloc_scratch(sizeof(int32_t));
-        w.off_rng_state = alloc_scratch(sizeof(uint64_t));
-        w.off_decode_pos = alloc_scratch(sizeof(int32_t));
-        w.off_decode_tok = alloc_scratch(sizeof(int32_t));
+        w.off_out_id = alloc_scratch(size_t(batch_slots) * sizeof(int32_t));
+        w.off_rng_state = alloc_scratch(size_t(batch_slots) * sizeof(uint64_t));
+        w.off_decode_pos = alloc_scratch(size_t(batch_slots) * sizeof(int32_t));
+        w.off_decode_tok = alloc_scratch(size_t(batch_slots) * sizeof(int32_t));
         w.off_rope_freq = alloc_scratch(64 * sizeof(double));
 
         w.off_stage_base = align_up(cur, kAlign);

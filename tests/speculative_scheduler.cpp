@@ -457,6 +457,21 @@ void test_forced_cycle_mismatch_throws() {
 } // namespace
 
 int main() {
+    {
+        std::atomic<int> active{3};
+        muse::SpeculativeSchedulerConfig cfg{.draft_block = 16, .has_assistant = true,
+            .adaptive_block = true, .decoders = &active};
+        muse::SpeculativeScheduler scheduler(cfg);
+        for (int count : {3, 2, 1}) {
+            active = count;
+            auto step = scheduler.decide(10, 64, false, {}, 64, {});
+            assert(step.choice.block == (count == 3 ? 4 : count == 2 ? 8 : 16));
+        }
+        active = 3;
+        cfg.adaptive_block = false;
+        muse::SpeculativeScheduler fixed(cfg);
+        assert(fixed.decide(10, 64, false, {}, 64, {}).choice.block == 16);
+    }
     test_auto_calibration_isolation();
     test_sampled_blocks();
     test_tail_and_capacity_guards();

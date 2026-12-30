@@ -21,6 +21,7 @@ from .atem import BackendError, ValidationError, validate_safe_id
 from .inference_log import event
 from .model_dir import model_dir
 from .sampling import TEMPERATURE, TOP_K, TOP_P
+from .serve_mux import ServeMux
 
 DEFAULT_MODEL_NAME = "muse-glimmer-1.5-30b"
 DEFAULT_KV_CACHE_RAM_MIB = 16384
@@ -73,6 +74,7 @@ class EngineConfig:
     vision_max_tokens: int = 1024
     trace: bool = False
     trace_flag: Path | None = None
+    batch_slots: int = 1
 
     def tracing(self) -> bool:
         try:
@@ -82,6 +84,8 @@ class EngineConfig:
             return False
 
     def __post_init__(self) -> None:
+        if self.batch_slots not in (1, 2, 3):
+            raise ValueError("--batch-slots must be in 1..3")
         if not 1 <= self.vision_max_tokens <= 4096:
             raise ValueError("--vision-max-tokens must be in 1..4096")
         if self.vision_a8 and (self.vision is None or not self.adaptive_split_k):
@@ -97,6 +101,11 @@ class EngineConfig:
             if not self.kv_cache_vram_mib and not self.kv_cache_ram_mib:
                 self.kv_cache_vram_mib = 512
 
+        if self.batch_slots > 1:
+            if self.prompt_lookup or min(self.chunk, self.capacity) < 16 * self.batch_slots:
+                raise ValueError("multi-slot requires chunk >= 16 * slots and no prompt lookup")
+            if self.kv_cache_vram_mib <= 0:
+                raise ValueError("multi-slot requires a positive --kv-cache-vram-mib budget")
         if self.kv_cache_tail_checkpoint and not (
             self.kv_cache_vram_mib or self.kv_cache_ram_mib
         ):
@@ -133,6 +142,8 @@ class EngineConfig:
             self.kv_cache_compression,
             "--serve",
         ]
+        if self.batch_slots > 1:
+            cmd.extend(["--batch-slots", str(self.batch_slots)])
         if self.warmup:
             cmd.append("--warmup")
         if self.no_graph:
@@ -627,6 +638,12 @@ def format_metrics_prometheus(
     lines.extend(
         f"{prom} {metrics_dict_obj[key]}" for key, prom in _DFLASH_PROM_ORDER
     )
+    for name in ("active_slots", "batch_slots", "batch_size", "queue_wait_ms",
+                 "e2e_ttft_ms", "inter_token_ms", "total_decode_tok_s",
+                 "dflash_active_slots", "dflash_acceptance_ratio",
+                 "active_kv_bytes", "effective_l1_bytes"):
+        if name in metrics_dict_obj:
+            lines.append(f"muse_{name} {metrics_dict_obj[name]}")
     return "\n".join(lines) + "\n"
 
 
@@ -682,10 +699,11 @@ class GenerationBackend(Protocol):
 
 
 class MuseServeBackend:
-    """Manages a single serial `muse-run --serve` subprocess with JSONL streaming."""
+    """Manages one serial or multiplexed `muse-run --serve` subprocess with JSONL streaming."""
 
     def __init__(self, config: EngineConfig) -> None:
         self.config = config
+        self._mux = ServeMux(self) if config.batch_slots > 1 else None
         self.metrics = MetricsSnapshot()
         self._state_lock = threading.Lock()
         self._active_token_ack: bool = False
@@ -779,9 +797,14 @@ class MuseServeBackend:
             return self._proc is not None and self._proc.poll() is None
 
     def has_active_request(self) -> bool:
-        return self._active_request_id is not None
+        return self.active_count() > 0
+
+    def active_count(self) -> int:
+        return len(self._mux.active) if self._mux else int(self._active_request_id is not None)
 
     def stop(self) -> None:
+        if self._mux:
+            self._mux.shutdown()
         with self._proc_lock:
             proc = self._proc
             self._proc = None
@@ -840,6 +863,8 @@ class MuseServeBackend:
         the subprocess stays in sync for the next request. Otherwise fall back
         to SIGUSR1 via `cancel_request()`.
         """
+        if self._mux:
+            return self._mux.cancel(request_id, workspace_id, stop=True)
         with self._state_lock:
             active = self._active_request_id == request_id and workspace_id in (None, self._active_workspace_id)
             token_ack = self._active_token_ack
@@ -867,6 +892,8 @@ class MuseServeBackend:
 
     def cancel_request(self, request_id: str, workspace_id: str | None = None) -> bool:
         """Cancel a queued lock acquisition or signal the active worker."""
+        if self._mux:
+            return self._mux.cancel(request_id, workspace_id)
         if workspace_id is None:
             if self._active_request_id == request_id:
                 workspace_id = self._active_workspace_id
@@ -902,11 +929,23 @@ class MuseServeBackend:
         with self._state_lock:
             record_final_stats(self.metrics, stats, prompt_fallback)
 
+    def active_snapshots(self) -> list[dict[str, Any]]:
+        if self._mux:
+            return [self._snapshot(t.meta.copy()) for t in self._mux.active.copy().values()]
+        active = self.active_request_snapshot()
+        return [active] if active else []
+
     def active_request_snapshot(self) -> dict[str, Any] | None:
+        if self._mux:
+            return next(iter(self.active_snapshots()), None)
         with self._state_lock:
             meta = dict(self._active_request_meta) if self._active_request_meta is not None else None
         if meta is None:
             return None
+        return self._snapshot(meta)
+
+    @staticmethod
+    def _snapshot(meta: dict[str, Any]) -> dict[str, Any]:
         now = time.perf_counter()
         elapsed_ms = max(0.0, (now - meta["started_at"]) * 1000.0)
         gen = int(meta["generated_tokens"])
@@ -921,6 +960,7 @@ class MuseServeBackend:
             decode_s = max(1e-6, now - first_tok_at)
             live_tok_s = (gen - 1) / decode_s
         return {
+            **{k: meta[k] for k in ("slot", "dflash_active") if k in meta},
             "request_id": meta["request_id"],
             "endpoint": meta["endpoint"],
             "session_id": meta["session_id"],
@@ -946,6 +986,8 @@ class MuseServeBackend:
             "json_encode_ms", "pipe_write_ms", "cold_start_ms", "graph_captures",
             "graph_replays", "launches_per_decode_step", "peak_vram_mib", "decode_ms",
             "cache_bytes", "vram_cache_bytes", "evictions", "dflash_cycles",
+            "target_graph_replays", "packed_draft_heads",
+            "target_passes_b1", "target_passes_b2", "target_passes_b3",
             "dflash_accept_rate", "dflash_mean_tokens_per_cycle",
         ):
             if key in stats:
@@ -1029,6 +1071,13 @@ class MuseServeBackend:
             "workspace_id": workspace_id,
             "stream": True,
         }
+
+        if self._mux:
+            stream = self._mux.stream(payload, rgb, tokenizer_ms, endpoint, model_name, is_disconnected)
+            async with contextlib.aclosing(stream):
+                async for item in stream:
+                    yield item
+            return
 
         token_consumed = asyncio.Event()
         if text_stops and (self.config.assistant or self.config.prompt_lookup):
@@ -1536,17 +1585,19 @@ class MuseServeBackend:
                 if (self._proc is not None and self._proc.poll() is None)
                 else None
             )
-        with self._state_lock:
-            busy = self._active_request_id is not None
-        return build_health(
+        busy = self.has_active_request()
+        result = build_health(
             config=self.config,
             metrics=self.metrics,
             alive=alive,
             pid=pid,
             busy=busy,
-            queued=len(self._queued_waiters),
+            queued=len(self._mux.waiting if self._mux else self._queued_waiters),
             responses_in_ram=responses_in_ram,
         )
+        if self._mux:
+            result["engine"].update(batch_slots=self.config.batch_slots, active_slots=self.active_count())
+        return result
 
     def metrics_dict(self, responses_in_ram: int) -> dict[str, Any]:
         with self._state_lock:
@@ -1554,17 +1605,31 @@ class MuseServeBackend:
             tokenizer_ms = self.tokenizer_ms
             queue_ms = self.queue_ms
             suffix_ms = self.suffix_ms
-        return build_metrics_dict(
+        result = build_metrics_dict(
             config=self.config,
             metrics=self.metrics,
             alive=self.is_alive(),
             active=active,
-            queued=len(self._queued_waiters),
+            queued=len(self._mux.waiting if self._mux else self._queued_waiters),
             tokenizer_ms=tokenizer_ms,
             queue_ms=queue_ms,
             suffix_ms=suffix_ms,
             responses_in_ram=responses_in_ram,
         )
+
+        if self._mux:
+            snapshots = self.active_snapshots()
+            result.update(self._mux.last.copy())
+            result.update(
+                active_requests=len(snapshots), active_slots=len(snapshots),
+                batch_slots=self.config.batch_slots,
+                total_decode_tok_s=round(sum(s["live_tok_s"] for s in snapshots), 2),
+                dflash_acceptance_ratio=self.metrics.last_dflash_accept_rate,
+            )
+            result["dflash_active_slots"] = sum(bool(s.get("dflash_active")) for s in snapshots)
+            if not snapshots:
+                result.update(batch_size=0, active_kv_bytes=0)
+        return result
 
     def metrics_prometheus(self, responses_in_ram: int) -> str:
         return format_metrics_prometheus(

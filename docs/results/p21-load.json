@@ -1,0 +1,525 @@
+{
+  "peak": {
+    "vram_mib": 30867.82,
+    "muse_peak_vram_mib": 30860.0,
+    "junction_c": 79.0,
+    "edge_c": 58.0,
+    "memory_c": 65.0,
+    "ecc_ce": 0,
+    "ecc_ue": 0,
+    "muse_subprocess_restarts_total": 0.0,
+    "muse_dflash_active_slots": 3.0,
+    "muse_batch_size": 3.0,
+    "power_w": 220.0,
+    "cap_w": 178.0
+  },
+  "timestamp_utc": "2026-12-30T13:42:33Z",
+  "engine": {
+    "mode": "grouped",
+    "kv_mode": "q4",
+    "capacity": 262144,
+    "chunk": 512,
+    "kv_cache_ram_mib": 24576,
+    "kv_cache_vram_mib": 10240,
+    "kv_cache_max_sessions": 3,
+    "assistant": true,
+    "spec_draft_sampling": "auto",
+    "draft_block": "adaptive",
+    "adapter": "mrfakename"
+  },
+  "slots": 3,
+  "max_tokens": 128,
+  "errors": [],
+  "summary": {
+    "1": {
+      "wall_ms": {
+        "n": 1,
+        "p50": 2640.106
+      },
+      "queued_to_first_token_ms": {
+        "n": 1,
+        "p50": 395.448
+      },
+      "queue_ms": {
+        "n": 1,
+        "p50": 0.27
+      },
+      "ttft_ms": {
+        "n": 1,
+        "p50": 393.28
+      },
+      "decode_tok_s": {
+        "n": 1,
+        "p50": 56.86
+      },
+      "decode_p95_ms": {
+        "n": 1,
+        "p50": 38.93
+      },
+      "cached_tokens": {
+        "n": 1,
+        "p50": 0
+      },
+      "dflash_cycles": {
+        "n": 1,
+        "p50": 41
+      },
+      "dflash_accept_rate": {
+        "n": 1,
+        "p50": 0.291525
+      },
+      "verified_emitted": {
+        "n": 1,
+        "p50": 127
+      },
+      "standalone_tokens": {
+        "n": 1,
+        "p50": 0
+      },
+      "save_ms": {
+        "n": 1,
+        "p50": 0.0
+      },
+      "restore_ms": {
+        "n": 1,
+        "p50": 0.0
+      },
+      "peak_vram_mib": {
+        "n": 1,
+        "p50": 30860
+      },
+      "completion_tok_s": {
+        "n": 1,
+        "p50": 48.483
+      }
+    },
+    "2": {
+      "wall_ms": {
+        "n": 2,
+        "p50": 5401.9310000000005
+      },
+      "queued_to_first_token_ms": {
+        "n": 2,
+        "p50": 608.659
+      },
+      "queue_ms": {
+        "n": 2,
+        "p50": 0.21500000000000002
+      },
+      "ttft_ms": {
+        "n": 2,
+        "p50": 407.11
+      },
+      "decode_tok_s": {
+        "n": 2,
+        "p50": 26.64
+      },
+      "decode_p95_ms": {
+        "n": 2,
+        "p50": 70.63
+      },
+      "cached_tokens": {
+        "n": 2,
+        "p50": 0.0
+      },
+      "dflash_cycles": {
+        "n": 2,
+        "p50": 38.5
+      },
+      "dflash_accept_rate": {
+        "n": 2,
+        "p50": 0.27604399999999996
+      },
+      "verified_emitted": {
+        "n": 2,
+        "p50": 118.5
+      },
+      "standalone_tokens": {
+        "n": 2,
+        "p50": 8.5
+      },
+      "save_ms": {
+        "n": 2,
+        "p50": 0.0
+      },
+      "restore_ms": {
+        "n": 2,
+        "p50": 0.0
+      },
+      "peak_vram_mib": {
+        "n": 2,
+        "p50": 30860.0
+      },
+      "completion_tok_s": {
+        "n": 1,
+        "p50": 47.274
+      }
+    },
+    "3": {
+      "wall_ms": {
+        "n": 3,
+        "p50": 7886.47
+      },
+      "queued_to_first_token_ms": {
+        "n": 3,
+        "p50": 1073.266
+      },
+      "queue_ms": {
+        "n": 3,
+        "p50": 0.22
+      },
+      "ttft_ms": {
+        "n": 3,
+        "p50": 569.68
+      },
+      "decode_tok_s": {
+        "n": 3,
+        "p50": 18.7
+      },
+      "decode_p95_ms": {
+        "n": 3,
+        "p50": 110.93
+      },
+      "cached_tokens": {
+        "n": 3,
+        "p50": 0
+      },
+      "dflash_cycles": {
+        "n": 3,
+        "p50": 37
+      },
+      "dflash_accept_rate": {
+        "n": 3,
+        "p50": 0.271186
+      },
+      "verified_emitted": {
+        "n": 3,
+        "p50": 117
+      },
+      "standalone_tokens": {
+        "n": 3,
+        "p50": 10
+      },
+      "save_ms": {
+        "n": 3,
+        "p50": 0.0
+      },
+      "restore_ms": {
+        "n": 3,
+        "p50": 0.0
+      },
+      "peak_vram_mib": {
+        "n": 3,
+        "p50": 30860
+      },
+      "completion_tok_s": {
+        "n": 1,
+        "p50": 47.972
+      }
+    },
+    "4": {
+      "wall_ms": {
+        "n": 4,
+        "p50": 8015.431500000001
+      },
+      "queued_to_first_token_ms": {
+        "n": 4,
+        "p50": 1143.06
+      },
+      "queue_ms": {
+        "n": 4,
+        "p50": 0.24
+      },
+      "ttft_ms": {
+        "n": 4,
+        "p50": 758.65
+      },
+      "decode_tok_s": {
+        "n": 4,
+        "p50": 19.740000000000002
+      },
+      "decode_p95_ms": {
+        "n": 4,
+        "p50": 97.69
+      },
+      "cached_tokens": {
+        "n": 4,
+        "p50": 0.0
+      },
+      "dflash_cycles": {
+        "n": 4,
+        "p50": 36.5
+      },
+      "dflash_accept_rate": {
+        "n": 4,
+        "p50": 0.2813555
+      },
+      "verified_emitted": {
+        "n": 4,
+        "p50": 122.0
+      },
+      "standalone_tokens": {
+        "n": 4,
+        "p50": 5.0
+      },
+      "save_ms": {
+        "n": 4,
+        "p50": 0.0
+      },
+      "restore_ms": {
+        "n": 4,
+        "p50": 0.0
+      },
+      "peak_vram_mib": {
+        "n": 4,
+        "p50": 30860.0
+      },
+      "completion_tok_s": {
+        "n": 1,
+        "p50": 49.357
+      }
+    },
+    "8": {
+      "wall_ms": {
+        "n": 8,
+        "p50": 15227.4415
+      },
+      "queued_to_first_token_ms": {
+        "n": 8,
+        "p50": 8106.463
+      },
+      "queue_ms": {
+        "n": 8,
+        "p50": 7616.45
+      },
+      "ttft_ms": {
+        "n": 8,
+        "p50": 456.63
+      },
+      "decode_tok_s": {
+        "n": 8,
+        "p50": 18.555
+      },
+      "decode_p95_ms": {
+        "n": 8,
+        "p50": 108.245
+      },
+      "cached_tokens": {
+        "n": 8,
+        "p50": 0.0
+      },
+      "dflash_cycles": {
+        "n": 8,
+        "p50": 34.5
+      },
+      "dflash_accept_rate": {
+        "n": 8,
+        "p50": 0.29661
+      },
+      "verified_emitted": {
+        "n": 8,
+        "p50": 122.0
+      },
+      "standalone_tokens": {
+        "n": 8,
+        "p50": 5.0
+      },
+      "save_ms": {
+        "n": 8,
+        "p50": 0.0
+      },
+      "restore_ms": {
+        "n": 8,
+        "p50": 0.0
+      },
+      "peak_vram_mib": {
+        "n": 8,
+        "p50": 30860.0
+      },
+      "completion_tok_s": {
+        "n": 1,
+        "p50": 50.387
+      }
+    },
+    "16": {
+      "wall_ms": {
+        "n": 16,
+        "p50": 21635.2155
+      },
+      "queued_to_first_token_ms": {
+        "n": 16,
+        "p50": 15190.165
+      },
+      "queue_ms": {
+        "n": 16,
+        "p50": 14714.61
+      },
+      "ttft_ms": {
+        "n": 16,
+        "p50": 419.36
+      },
+      "decode_tok_s": {
+        "n": 16,
+        "p50": 19.939999999999998
+      },
+      "decode_p95_ms": {
+        "n": 16,
+        "p50": 101.505
+      },
+      "cached_tokens": {
+        "n": 16,
+        "p50": 0.0
+      },
+      "dflash_cycles": {
+        "n": 16,
+        "p50": 30.5
+      },
+      "dflash_accept_rate": {
+        "n": 16,
+        "p50": 0.311538
+      },
+      "verified_emitted": {
+        "n": 16,
+        "p50": 126.0
+      },
+      "standalone_tokens": {
+        "n": 16,
+        "p50": 1.0
+      },
+      "save_ms": {
+        "n": 16,
+        "p50": 0.0
+      },
+      "restore_ms": {
+        "n": 16,
+        "p50": 0.0
+      },
+      "peak_vram_mib": {
+        "n": 16,
+        "p50": 30860.0
+      },
+      "completion_tok_s": {
+        "n": 1,
+        "p50": 53.205
+      }
+    },
+    "32": {
+      "wall_ms": {
+        "n": 32,
+        "p50": 42444.162,
+        "p95": 75380.842
+      },
+      "queued_to_first_token_ms": {
+        "n": 32,
+        "p50": 35994.973,
+        "p95": 69983.286
+      },
+      "queue_ms": {
+        "n": 32,
+        "p50": 35541.7,
+        "p95": 69511.97
+      },
+      "ttft_ms": {
+        "n": 32,
+        "p50": 409.235,
+        "p95": 664.29
+      },
+      "decode_tok_s": {
+        "n": 32,
+        "p50": 19.82,
+        "p95": 24.24
+      },
+      "decode_p95_ms": {
+        "n": 32,
+        "p50": 108.63499999999999,
+        "p95": 151.68
+      },
+      "cached_tokens": {
+        "n": 32,
+        "p50": 0.0,
+        "p95": 0
+      },
+      "dflash_cycles": {
+        "n": 32,
+        "p50": 29.0,
+        "p95": 37
+      },
+      "dflash_accept_rate": {
+        "n": 32,
+        "p50": 0.33,
+        "p95": 0.364312
+      },
+      "verified_emitted": {
+        "n": 32,
+        "p50": 126.0,
+        "p95": 127
+      },
+      "standalone_tokens": {
+        "n": 32,
+        "p50": 1.0,
+        "p95": 10
+      },
+      "save_ms": {
+        "n": 32,
+        "p50": 0.0,
+        "p95": 0.0
+      },
+      "restore_ms": {
+        "n": 32,
+        "p50": 0.0,
+        "p95": 0.0
+      },
+      "peak_vram_mib": {
+        "n": 32,
+        "p50": 30860.0,
+        "p95": 30860
+      },
+      "completion_tok_s": {
+        "n": 1,
+        "p50": 54.227
+      }
+    }
+  },
+  "groups": [
+    {
+      "clients": 1,
+      "max_overlapping_streams": 1,
+      "min_dflash_cycles": 41
+    },
+    {
+      "clients": 2,
+      "max_overlapping_streams": 2,
+      "min_dflash_cycles": 36
+    },
+    {
+      "clients": 3,
+      "max_overlapping_streams": 3,
+      "min_dflash_cycles": 36
+    },
+    {
+      "clients": 4,
+      "max_overlapping_streams": 3,
+      "min_dflash_cycles": 28
+    },
+    {
+      "clients": 8,
+      "max_overlapping_streams": 3,
+      "min_dflash_cycles": 28
+    },
+    {
+      "clients": 16,
+      "max_overlapping_streams": 3,
+      "min_dflash_cycles": 23
+    },
+    {
+      "clients": 32,
+      "max_overlapping_streams": 3,
+      "min_dflash_cycles": 23
+    }
+  ],
+  "power_samples": {
+    "total": 82,
+    "over_178w": 39,
+    "average_w": 175.6
+  }
+}

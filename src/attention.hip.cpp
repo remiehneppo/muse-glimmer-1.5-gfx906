@@ -659,7 +659,7 @@ void bench_fa2_q4_verify_and_prefill(const char *label, int pos, int m, int spli
                                    dim3(unsigned(m), kNumQHeads / 2, unsigned(splits)), 64, 0,
                                    stream, d_q.as<float>(), d_k.as<KvQ4Group>(), d_v.as<KvQ4Group>(),
                                    d_pm.as<float>(), d_pl.as<float>(), d_po.as<float>(), pos, slots,
-                                   false, splits);
+                                   false, splits, nullptr);
             },
             reinterpret_cast<const void *>(wave_attention_verify<KvQ4Group, 2>), nullptr, 0.0);
         ref_out = std::move(r.first);

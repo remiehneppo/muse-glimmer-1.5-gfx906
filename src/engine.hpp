@@ -24,6 +24,7 @@
 #include "workspace.hpp"
 #include "session_cache.hpp"
 #include "session_coordinator.hpp"
+#include "multi_serve.hpp"
 #include "kv_transfer.hpp"
 #include <functional>
 #include <memory>
@@ -143,7 +144,6 @@ class MuseEngine {
     Buffer d_sample_ids_;
     Buffer d_dflash_taps_;
     Buffer d_dflash_swa_backup_;
-    AutoCalibration sampling_calibration_;
     Buffer d_dflash_batch_vals_;
     Buffer d_dflash_batch_ids_;
     Buffer d_dflash_batch_preds_;
@@ -151,7 +151,6 @@ class MuseEngine {
     PinnedBuffer h_dflash_preds_;
     Buffer d_lora_low_;
     WorkspacePlan ws_;
-    PrefixState prefix_;
 
     const LoraAdapter *lora_ = nullptr;
     const float *lora_o_a0_ = nullptr;
@@ -171,8 +170,6 @@ class MuseEngine {
     double cold_start_ms_ = 0.0;
     size_t peak_vram_bytes_ = 0;
     size_t total_vram_bytes_ = 0;
-    uint64_t rng_seed_ = 906;
-    bool rng_initialized_ = false;
 
     struct DecodeGraphKey {
         KvMode kv_mode;
@@ -188,8 +185,23 @@ class MuseEngine {
         float lora_scale;
         bool operator==(const DecodeGraphKey &) const = default;
     };
-    HipGraphSlot decode_graph_;
-    std::optional<DecodeGraphKey> decode_graph_key_;
+    struct SlotState {
+        explicit SlotState(Plan plan) : prefix(plan) {}
+        PrefixState prefix;
+        AutoCalibration calibration;
+        uint64_t rng_seed = 906;
+        bool rng_initialized = false;
+        HipGraphSlot decode_graph;
+        std::optional<DecodeGraphKey> graph_key;
+    };
+    // Slots stay at stable addresses for the lifetime of speculative schedulers.
+    std::vector<std::unique_ptr<SlotState>> slots_;
+    int active_slot_ = 0;
+    SlotState &slot_state() const { return *slots_[size_t(active_slot_)]; }
+    void *kv_base() const { return d_kv_.as<char>() + ws_.slot_offset(active_slot_); }
+    template <class T> T *slot_scalar(size_t offset) const {
+        return scratch_ptr<T>(offset) + active_slot_;
+    }
     bool hip_graph_enabled_ = true;
     bool hip_graph_failed_ = false;
     int graph_captures_ = 0;
@@ -197,8 +209,8 @@ class MuseEngine {
     int last_decode_launches_ = 0;
 
     void invalidate_graph() {
-        decode_graph_.reset();
-        decode_graph_key_.reset();
+        slot_state().decode_graph.reset();
+        slot_state().graph_key.reset();
     }
 
     static float bf16_to_f32(uint16_t bits) {
@@ -243,8 +255,8 @@ class MuseEngine {
     ScratchViews scratch_views() const {
         return ScratchViews{
             .ids = scratch_ptr<int32_t>(ws_.off_ids),
-            .decode_pos = scratch_ptr<int32_t>(ws_.off_decode_pos),
-            .decode_tok = scratch_ptr<int32_t>(ws_.off_decode_tok),
+            .decode_pos = slot_scalar<int32_t>(ws_.off_decode_pos),
+            .decode_tok = slot_scalar<int32_t>(ws_.off_decode_tok),
             .rope_freq = scratch_ptr<double>(ws_.off_rope_freq),
             .x = scratch_ptr<float>(ws_.off_x),
             .norm = scratch_ptr<float>(ws_.off_norm_out),
@@ -263,8 +275,8 @@ class MuseEngine {
             .swiglu_peaks = scratch_ptr<float>(ws_.off_swiglu_peaks),
             .down = scratch_ptr<float>(ws_.off_down),
             .logits = scratch_ptr<float>(ws_.off_logits),
-            .out_id = scratch_ptr<int32_t>(ws_.off_out_id),
-            .rng_state = scratch_ptr<uint64_t>(ws_.off_rng_state),
+            .out_id = slot_scalar<int32_t>(ws_.off_out_id),
+            .rng_state = slot_scalar<uint64_t>(ws_.off_rng_state),
         };
     }
 
@@ -276,17 +288,17 @@ class MuseEngine {
             base = size_t(local_idx * 2 + (is_v ? 1 : 0)) * ws_.kv_local_per_layer_kv_bytes;
         } else {
             int global_idx = layer / 4;
-            base = ws_.kv_local_bytes +
+            base = ws_.slot_local_bytes() +
                    size_t(global_idx * 2 + (is_v ? 1 : 0)) * ws_.kv_global_per_layer_kv_bytes;
         }
-        return reinterpret_cast<__half *>(static_cast<char *>(d_kv_.ptr) + base);
+        return reinterpret_cast<__half *>(static_cast<char *>(kv_base()) + base);
     }
 
     KvQ4Group *kv_global_q4_ptr(int layer, bool is_v) const {
         int global_idx = layer / 4;
-        size_t base = ws_.kv_local_bytes +
+        size_t base = ws_.slot_local_bytes() +
                       size_t(global_idx * 2 + (is_v ? 1 : 0)) * ws_.kv_global_per_layer_kv_bytes;
-        return reinterpret_cast<KvQ4Group *>(static_cast<char *>(d_kv_.ptr) + base);
+        return reinterpret_cast<KvQ4Group *>(static_cast<char *>(kv_base()) + base);
     }
 
     void project(const uint32_t *codes, const Params *params, const uint32_t *a,
@@ -317,20 +329,20 @@ class MuseEngine {
             if (verify && adaptive_split_k_ && splits > 1) {
                 if constexpr (std::is_same_v<KV, KvQ4Group>) {
                     if (seg_keys > 0) {
-                        launch_fa2_inv(stream_.handle, q, k, v, pm, pl, po, pos, nullptr, m, slots,
+                        launch_fa2_inv(stream_.handle, q, k, v, pm, pl, po, pos, device_pos, m, slots,
                                        splits, seg_keys);
                         return;
                     }
                 }
                 launch_wave_attention_verify(stream_.handle, q, k, v, pm, pl, po, pos, m, slots,
-                                             local, splits);
+                                             local, splits, device_pos);
                 return;
             }
             if (verify) {
                 hipLaunchKernelGGL(ordered_attention<KV>, dim3(kNumQHeads, m, splits),
                                    kOrderedThreads<KV>, 0, stream_.handle, q, k, v,
                                    splits == 1 ? qkvg : nullptr, out, pm, pl, po,
-                                   pos, nullptr, slots, local, splits);
+                                   pos, device_pos, slots, local, splits);
                 return;
             }
             launch_prefill_attention(stream_.handle, q, k, v, qkvg, out, pm, pl, po, pos, m, slots,
@@ -396,10 +408,10 @@ class MuseEngine {
 
     void sync_rng(uint64_t seed) {
         uint64_t s = seed ? seed : 0x9e3779b97f4a7c15ULL;
-        if (!rng_initialized_ || rng_seed_ != s) {
-            rng_seed_ = s;
-            rng_initialized_ = true;
-            HIP(hipMemcpyAsync(scratch_ptr<uint64_t>(ws_.off_rng_state), &rng_seed_,
+        if (!slot_state().rng_initialized || slot_state().rng_seed != s) {
+            slot_state().rng_seed = s;
+            slot_state().rng_initialized = true;
+            HIP(hipMemcpyAsync(slot_scalar<uint64_t>(ws_.off_rng_state), &slot_state().rng_seed,
                                sizeof(uint64_t), hipMemcpyHostToDevice, stream_.handle));
         }
     }
@@ -461,9 +473,8 @@ public:
                bool verify_tensor_sha = false, KvMode kv_mode = KvMode::GlobalQ4,
                bool adaptive_split_k = false, bool direct_io = false,
                size_t kv_cache_vram_bytes = 0,
-               ExtraVramBudget extra_budget = {})
-        : plan_(capacity, chunk), kv_mode_(kv_mode), adaptive_split_k_(adaptive_split_k),
-          prefix_(plan_) {
+               ExtraVramBudget extra_budget = {}, int batch_slots = 1)
+        : plan_(capacity, chunk), kv_mode_(kv_mode), adaptive_split_k_(adaptive_split_k) {
         auto t0 = std::chrono::steady_clock::now();
         size_t free_vram = require_mi50();
         void *host = nullptr, *mapped = nullptr;
@@ -543,9 +554,11 @@ public:
         size_t total_w = checked_add(align_up(w_cursor, 256), align_up(n_cursor, 256));
         ExtraVramBudget budget = extra_budget;
         budget.staging_bytes = std::max<size_t>(budget.staging_bytes, size_t(64) << 20);
-        ws_ = WorkspacePlan::create(plan_, total_w, kv_mode_, 256ULL << 20, 1,
+        ws_ = WorkspacePlan::create_serve(plan_, total_w, kv_mode_, 256ULL << 20, batch_slots,
                                     kv_cache_vram_bytes, budget);
         ws_.check_vram(free_vram);
+        for (int i = 0; i < batch_slots; ++i)
+            slots_.push_back(std::make_unique<SlotState>(plan_));
 
         d_weights_.allocate(align_up(w_cursor, 256));
         d_norms_.allocate(align_up(n_cursor, 256));
@@ -657,7 +670,7 @@ public:
     const uint32_t *lm_head_codes() const { return lm_head_codes_; }
     const Params *lm_head_meta() const { return lm_head_meta_; }
     hipStream_t stream_handle() const { return stream_.handle; }
-    int prefix_position() const { return prefix_.position(); }
+    int prefix_position() const { return slot_state().prefix.position(); }
 
     void set_hip_graph(bool enabled) {
         if (hip_graph_enabled_ != enabled) {
@@ -679,7 +692,7 @@ public:
                 next_strength = strength;
                 if (!d_lora_low_.ptr) {
                     size_t elems = std::max<size_t>(size_t(plan_.chunk) * 8u,
-                                                    DFlashDrafter::kMaxBlock * 64u * 8u);
+                                                    DFlashDrafter::kMaxBlock * slots_.size() * 64u * 8u);
                     d_lora_low_.allocate(elems * sizeof(float));
                 }
             }
@@ -699,7 +712,7 @@ public:
                           unsigned m, unsigned n, unsigned k, bool verify = false) {
         float *d_low = d_lora_low_.as<float>();
         // Verify each proposal with the same FP32 reduction order as M=1 decode.
-        if ((m <= 4u || (verify && m <= DFlashDrafter::kMaxBlock)) &&
+        if ((m <= 4u || (verify && m <= DFlashDrafter::kMaxBlock * slots_.size())) &&
             (k % 256u) == 0u && (n % 2u) == 0u) {
             unsigned chunks64 = k / 256u;
             unsigned splits = (k == 4096u) ? 16u : ((k == 19968u) ? 39u : std::min(chunks64, 32u));
@@ -731,8 +744,8 @@ public:
     void reset() {
         if (sparse_)
             sparse_->truncate(0);
-        prefix_.reset();
-        rng_initialized_ = false;
+        slot_state().prefix.reset();
+        slot_state().rng_initialized = false;
     }
 
     PrefixKey prefix_key() const {
@@ -767,11 +780,220 @@ public:
     // Run 52 blocks starting at absolute `pos` for `ids.size() <= plan.chunk` tokens.
     // Returns true because valid logits for the last token (or all tokens if `all_logits`) are
     // left in `scratch[off_logits]`.
+    // Each continuation owns its proposal until rollback, including across a
+    // blocked client ACK. The layer arena is shared only during a forward.
+    struct VerifyStorage {
+        float logits[16 * vocab];
+        uint16_t draft_hidden[15 * DFlashDrafter::kHidden];
+        uint16_t taps[16 * DFlashDrafter::kTapHidden];
+        uint32_t backup[WorkspacePlan::kLocalLayers * 2 * 16 * 128];
+        int32_t ids[16], predictions[16];
+    };
+    static_assert(sizeof(VerifyStorage) <= WorkspacePlan::kVerifySlotBytes);
+    struct Segment {
+        int slot, pos, rows;
+        uint16_t *tap_dst;
+        bool greedy;
+        bool done = false;
+        int width = 0;
+        std::exception_ptr error;
+        bool replayed = false;
+        DFlashDrafter *drafter = nullptr;
+        DFlashDrafter::Head *head = nullptr;
+    };
+    struct PackedKey {
+        struct Part {
+            int slot, rows;
+            AttentionSplits splits;
+            bool operator==(const Part &) const = default;
+        };
+        std::array<Part, 3> parts{};
+        bool fused;
+        bool adaptive;
+        const LoraAdapter *adapter;
+        std::string sha;
+        float scale;
+        bool operator==(const PackedKey &) const = default;
+    };
+    struct PackedGraph {
+        HipGraphSlot graph;
+        std::optional<PackedKey> key;
+        int hits = 0;
+    };
+    std::array<PackedGraph, 2> packed_graphs_;
+    bool packed_graph_failed_ = false;
+    Buffer batch_storage_;
+    std::vector<Segment *> pending_;
+    VerifyStorage *storage(int slot) { return batch_storage_.as<VerifyStorage>() + slot; }
+    void prepare_batch() {
+        ensure_dflash_buffers();
+        batch_storage_.allocate(sizeof(VerifyStorage) * slots_.size());
+        pending_.reserve(slots_.size());
+    }
+
+    void copy_device(void *dst, const void *src, size_t bytes) {
+        HIP(hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, stream_.handle));
+    }
+
+    // Use the same rendezvous for the assistant head and target verify.
+    // A second rotation here would fragment a full three-slot batch.
+    void finish_heads() {
+        std::array<DFlashDrafter::Head *, 3> heads{};
+        size_t count = 0;
+        DFlashDrafter *draft = nullptr;
+        for (auto *segment : pending_) {
+            if (!segment->head) continue;
+            draft = segment->drafter;
+            heads[count++] = segment->head;
+        }
+        if (draft) draft->project_heads(stream_.handle, std::span(heads).first(count));
+    }
+
+    // One bounded graph per width. Never capture a block that crosses an
+    // attention split boundary: its row offsets depend on absolute position.
+    bool run_packed(int count, int32_t *predictions) {
+        auto enqueue = [&](bool dynamic_pos) {
+            forward_chunk(0, {}, true, nullptr, d_dflash_taps_.as<uint16_t>(),
+                          predictions, true, count, "verify", true, true, pending_, dynamic_pos);
+        };
+        auto eager = [&] { enqueue(false); return false; };
+        if (pending_.size() < 2 || !hip_graph_enabled_ || hip_graph_failed_ ||
+            packed_graph_failed_ || InferenceTrace::current)
+            return eager();
+        PackedKey key{{}, predictions != nullptr, adaptive_split_k_, lora_, lora_sha256_, lora_scale_};
+        for (size_t i = 0; i < pending_.size(); ++i) {
+            auto &job = *pending_[i];
+            auto splits = splits_for(job.pos);
+            if (splits != splits_for(job.pos + job.rows - 1)) return eager();
+            key.parts[i] = {job.slot, job.rows, splits};
+        }
+        auto &entry = packed_graphs_[pending_.size() - 2];
+        if (entry.key != key) {
+            entry.key = std::move(key);
+            entry.hits = 0;
+            return eager();
+        }
+        if (++entry.hits < 3) return eager();
+        for (const auto *job : pending_) {
+            auto *position = scratch_ptr<int32_t>(ws_.off_decode_pos) + job->slot;
+            HIP(hipMemcpyAsync(position, &job->pos, sizeof(int32_t), hipMemcpyHostToDevice,
+                               stream_.handle));
+        }
+        if ((entry.hits == 3 && !entry.graph.capture(stream_.handle, [&] { enqueue(true); })) ||
+            !entry.graph.launch(stream_.handle)) {
+            packed_graph_failed_ = true;
+            return eager();
+        }
+        return true;
+    }
+
+    // One ticket rotation lets the other runnable slots submit their rows.
+    // The first continuation back executes all pending rows in a single pass.
+    void batch_forward(int pos, int rows, const int *host_ids, uint16_t *taps,
+                       bool raw, bool greedy = false, DFlashDrafter *draft = nullptr,
+                       DFlashDrafter::Head *head = nullptr) {
+        auto &turn = *ServeTurn::current;
+        Segment job{current_slot(), pos, rows, taps, greedy, false, 0, {}, false, draft, head};
+        auto sv = scratch_views();
+        // With a single active request no other slot can have pending rows.
+        // Keep the ticket and consume logits in place before the next yield.
+        if (!head && turn.active->load() == 1 && pending_.empty()) {
+            if (host_ids)
+                HIP(hipMemcpyAsync(sv.ids, host_ids, rows * sizeof(int32_t),
+                                   hipMemcpyHostToDevice, stream_.handle));
+            Segment *single[] = {&job};
+            forward_chunk(0, {}, true, nullptr, taps,
+                          greedy ? d_dflash_batch_preds_.as<int32_t>() : nullptr,
+                          true, rows, "verify", true, raw, single);
+            turn.record_target_pass(1);
+            return;
+        }
+        auto *saved = storage(job.slot);
+        if (host_ids)
+            HIP(hipMemcpyAsync(saved->ids, host_ids, rows * sizeof(int32_t),
+                               hipMemcpyHostToDevice, stream_.handle));
+        else if (!head) {
+            copy_device(saved->ids, sv.ids, rows * sizeof(int32_t));
+        }
+        pending_.push_back(&job);
+        try {
+            turn.rotate();
+        } catch (...) {
+            std::erase(pending_, &job);
+            throw;
+        }
+        if (!job.done) {
+            try {
+                std::sort(pending_.begin(), pending_.end(),
+                          [](auto *a, auto *b) { return a->slot < b->slot; });
+                finish_heads();
+                int count = 0;
+                for (auto *s : pending_) {
+                    copy_device(sv.ids + count, storage(s->slot)->ids, s->rows * sizeof(int32_t));
+                    count += s->rows;
+                }
+                const bool fused = count <= DFlashDrafter::kMaxBlock &&
+                    std::all_of(pending_.begin(), pending_.end(), [](auto *s) { return s->greedy; });
+                auto *predictions = d_dflash_batch_preds_.as<int32_t>();
+                const bool replayed = run_packed(count, fused ? predictions : nullptr);
+                int first = 0;
+                for (auto *s : pending_) {
+                    s->replayed = replayed;
+                    auto *dst = storage(s->slot);
+                    if (fused) {
+                        copy_device(dst->predictions, predictions + first, s->rows * sizeof(int32_t));
+                    } else if (s->greedy) {
+                        // Mixed sampler batches share raw logits. Only greedy rows run argmax.
+                        const int n = (vocab + 255) / 256;
+                        for (int row = 0; row < s->rows; ++row) {
+                            hipLaunchKernelGGL(logits_argmax_stage1, dim3(n), dim3(256), 0,
+                                stream_.handle, sv.logits + size_t(first + row) * vocab,
+                                vocab, d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>());
+                            hipLaunchKernelGGL(greedy_stage2, dim3(1), dim3(256), 0, stream_.handle,
+                                d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>(), n,
+                                dst->predictions + row, nullptr);
+                        }
+                    } else {
+                        copy_device(dst->logits, sv.logits + size_t(first) * vocab,
+                                    size_t(s->rows) * vocab * sizeof(float));
+                    }
+                    if (s->tap_dst)
+                        copy_device(s->tap_dst, d_dflash_taps_.as<uint16_t>() +
+                                    size_t(first) * DFlashDrafter::kTapHidden,
+                                    size_t(s->rows) * DFlashDrafter::kTapHidden * sizeof(uint16_t));
+                    first += s->rows;
+                }
+            } catch (...) {
+                for (auto *s : pending_) s->error = std::current_exception();
+            }
+            for (auto *s : pending_) {
+                s->done = true;
+                s->width = int(pending_.size());
+            }
+            pending_.clear();
+        }
+        if (job.error) std::rethrow_exception(job.error);
+        turn.record_target_pass(job.width);
+        if (job.replayed) ++turn.target_graph_replays;
+        if (head && head->packed) ++turn.packed_draft_heads;
+        if (greedy) {
+            copy_device(d_dflash_batch_preds_.ptr, saved->predictions, rows * sizeof(int32_t));
+            return;
+        }
+        copy_device(sv.logits, saved->logits, size_t(rows) * vocab * sizeof(float));
+        if (!raw) {
+            size_t n = size_t(rows) * vocab;
+            hipLaunchKernelGGL(apply_softcap, dim3((n + 255) / 256), dim3(256), 0, stream_.handle,
+                               sv.logits, n);
+        }
+    }
+
     bool forward_chunk(int pos, std::span<const int> ids, bool all_logits = false,
                        TraceData *trace = nullptr, uint16_t *d_taps_out = nullptr,
                        int32_t *d_verify_preds_out = nullptr, bool ids_on_device = false,
                        int device_m = 0, const char *phase = "prefill", bool verify = false,
-                       bool defer_softcap = false) {
+                       bool defer_softcap = false, std::span<Segment *> segments = {},
+                       bool dynamic_pos = false) {
         const auto sv = scratch_views();
         int32_t *d_ids = sv.ids;
         int m = 0;
@@ -822,7 +1044,7 @@ public:
                                d_x);
         }
 
-        if (vision_) vision_->apply(pos, m, d_x);
+        if (vision_ && segments.empty()) vision_->apply(pos, m, d_x);
 
         auto should_trace = [&](int layer) {
             if (!trace)
@@ -874,50 +1096,81 @@ public:
             // DFlash verification must reproduce the partition used by standalone
             // decode for each query. A draft can straddle a graph threshold.
             const auto attn_policy = attention_policy();
-            auto attend_chunk = [&](auto *keys, auto *values) {
-                for (int first = 0; first < m;) {
-                    const auto step =
-                        next_attention_step(pos, m, first, local, verify, i / 4, attn_policy);
-                    if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(keys)>>,
-                                                 KvQ4Group>) {
-                        if (step.kernel == AttentionKernelKind::SparseFa2) {
-                            sparse_->select(stream_.handle, keys, d_q, pos, m, i / 4);
-                            sparse_->attend(stream_.handle, keys, values, d_q, d_qkvg, d_attn_out,
-                                            d_pm, d_pl, d_po, pos, plan_.capacity, m, qk_int8_);
-                            launch_attention_reduce(stream_.handle, step.reducer, d_pm, d_pl, d_po,
-                                                    d_qkvg, d_attn_out, m, step.splits);
-                            return;
-                        }
-                    }
-                    auto *gate = d_qkvg + step.offset * kQkvgCols;
-                    auto *out = d_attn_out + step.offset * kNumQHeads * kHeadDim;
-                    // FA2 changes the reduction order and can flip greedy argmax.
-                    // All draft sources must use the same partitions as M=1.
-                    attend(d_q + step.offset * kNumQHeads * kHeadDim, keys, values, gate, out,
-                           d_pm, d_pl, d_po, pos + step.offset, step.rows, nullptr, slots, local,
-                           step.splits, step.fast_prefill, verify, step.seg_keys);
-                    if (step.splits > 1) {
-                        launch_attention_reduce(stream_.handle, AttentionReducerKind::Short, d_pm,
-                                                d_pl, d_po, gate, out, step.rows, step.splits);
-                    }
-                    first += step.rows;
-                }
-            };
             bool global_q4 = (!local && kv_mode_ == KvMode::GlobalQ4);
-            if (global_q4) {
-                KvQ4Group *k_q4 = kv_global_q4_ptr(i, false);
-                KvQ4Group *v_q4 = kv_global_q4_ptr(i, true);
-                hipLaunchKernelGGL(qkv_norm_kv_write_global_q4, dim3(36, m), dim3(64), 0,
-                                   stream_.handle, d_qkvg, d_q, k_q4, v_q4, pos, m);
-                attend_chunk(k_q4, v_q4);
-                if (pos == sparse_audit_pos_ && !verify && m == 512)
-                    audit_sparse_layer(stream_.handle, i, pos, m, plan_.capacity, k_q4, v_q4,
-                                       d_q, d_qkvg, d_attn_out, d_pm, d_pl, d_po, copy_vec);
+            // All projections share the packed rows. RoPE and attention see
+            // only one contiguous sequence and its own ring/absolute position.
+            auto attend_segment = [&](int pos, int m, int first_row, int slot) {
+                auto delta = (ptrdiff_t(slot) - current_slot()) * ptrdiff_t(ws_.slot_kv_bytes() / sizeof(__half));
+                auto *k_cache = kv_ptr(i, false) + delta;
+                auto *v_cache = kv_ptr(i, true) + delta;
+                auto *d_qkvg = sv.qkvg + first_row * kQkvgCols;
+                auto *d_q = sv.q + first_row * kNumQHeads * kHeadDim;
+                auto *d_attn_out = sv.attn_out + first_row * kNumQHeads * kHeadDim;
+                const auto *position = dynamic_pos ? scratch_ptr<int32_t>(ws_.off_decode_pos) + slot : nullptr;
+                auto attend_chunk = [&](auto *keys, auto *values) {
+                    for (int first = 0; first < m;) {
+                        const auto step =
+                            next_attention_step(pos, m, first, local, verify, i / 4, attn_policy);
+                        if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(keys)>>,
+                                                     KvQ4Group>) {
+                            if (step.kernel == AttentionKernelKind::SparseFa2) {
+                                sparse_->select(stream_.handle, keys, d_q, pos, m, i / 4);
+                                sparse_->attend(stream_.handle, keys, values, d_q, d_qkvg, d_attn_out,
+                                                d_pm, d_pl, d_po, pos, plan_.capacity, m, qk_int8_);
+                                launch_attention_reduce(stream_.handle, step.reducer, d_pm, d_pl, d_po,
+                                                        d_qkvg, d_attn_out, m, step.splits);
+                                return;
+                            }
+                        }
+                        auto *gate = d_qkvg + step.offset * kQkvgCols;
+                        auto *out = d_attn_out + step.offset * kNumQHeads * kHeadDim;
+                        // FA2 changes the reduction order and can flip greedy argmax.
+                        // All draft sources must use the same partitions as M=1.
+                        attend(d_q + step.offset * kNumQHeads * kHeadDim, keys, values, gate, out,
+                               d_pm, d_pl, d_po, pos + step.offset, step.rows, position, slots, local,
+                               step.splits, step.fast_prefill, verify, step.seg_keys);
+                        if (step.splits > 1) {
+                            launch_attention_reduce(stream_.handle, AttentionReducerKind::Short, d_pm,
+                                                    d_pl, d_po, gate, out, step.rows, step.splits);
+                        }
+                        first += step.rows;
+                    }
+                };
+                if (global_q4) {
+                    KvQ4Group *k_q4 = reinterpret_cast<KvQ4Group *>(k_cache);
+                    KvQ4Group *v_q4 = reinterpret_cast<KvQ4Group *>(v_cache);
+                    if (dynamic_pos) {
+                        hipLaunchKernelGGL(qkv_norm_kv_write_global_q4_devpos, dim3(36, m), dim3(64), 0,
+                                           stream_.handle, d_qkvg, d_q, k_q4, v_q4, position);
+                    } else {
+                        hipLaunchKernelGGL(qkv_norm_kv_write_global_q4, dim3(36, m), dim3(64), 0,
+                                           stream_.handle, d_qkvg, d_q, k_q4, v_q4, pos, m);
+                    }
+                    attend_chunk(k_q4, v_q4);
+                    if (pos == sparse_audit_pos_ && !verify && m == 512)
+                        audit_sparse_layer(stream_.handle, i, pos, m, plan_.capacity, k_q4, v_q4,
+                                           d_q, d_qkvg, d_attn_out, d_pm, d_pl, d_po, copy_vec);
+                } else {
+                    if (dynamic_pos) {
+                        hipLaunchKernelGGL(qkv_norm_rope_kv_write_devpos, dim3(36, m), dim3(64), 0,
+                                           stream_.handle, d_qkvg, d_q, k_cache, v_cache, position, d_rope_freq, slots, local);
+                    } else {
+                        hipLaunchKernelGGL(qkv_norm_rope_kv_write, dim3(36, m), dim3(64), 0, stream_.handle,
+                                           d_qkvg, d_q, k_cache, v_cache, pos, m, slots, local,
+                                           d_rope_freq);
+                    }
+                    attend_chunk(k_cache, v_cache);
+                }
+
+            };
+            if (segments.empty()) {
+                attend_segment(pos, m, 0, current_slot());
             } else {
-                hipLaunchKernelGGL(qkv_norm_rope_kv_write, dim3(36, m), dim3(64), 0, stream_.handle,
-                                   d_qkvg, d_q, k_cache, v_cache, pos, m, slots, local,
-                                   d_rope_freq);
-                attend_chunk(k_cache, v_cache);
+                int first = 0;
+                for (auto *segment : segments) {
+                    attend_segment(segment->pos, segment->rows, first, segment->slot);
+                    first += segment->rows;
+                }
             }
 
             bool do_trace = should_trace(i);
@@ -1158,7 +1411,7 @@ public:
     // GPU top-k (k <= 64) modes!
     int sample_token(const SamplerConfig &cfg, int logit_row_idx = 0) {
         const float *d_logits = scratch_ptr<float>(ws_.off_logits) + size_t(logit_row_idx) * vocab;
-        int32_t *d_out_id = scratch_ptr<int32_t>(ws_.off_out_id);
+        int32_t *d_out_id = slot_scalar<int32_t>(ws_.off_out_id);
 
         if (cfg.temperature <= 0.0f || cfg.top_k == 1) {
             int num_blocks = (vocab + 255) / 256;
@@ -1186,7 +1439,7 @@ public:
             hipLaunchKernelGGL(full_vocab_pick_stage2, dim3(1), dim3(256), 0, stream_.handle,
                                d_logits, vocab, cfg.top_p,
                                d_sample_vals_.as<float>() + kFullVocabBlocks,
-                               scratch_ptr<uint64_t>(ws_.off_rng_state), d_out_id);
+                               slot_scalar<uint64_t>(ws_.off_rng_state), d_out_id);
             int32_t tok = -1;
             HIP(hipMemcpyAsync(&tok, d_out_id, sizeof(int32_t), hipMemcpyDeviceToHost,
                                stream_.handle));
@@ -1203,7 +1456,7 @@ public:
             hipLaunchKernelGGL(topk_topp_sample_stage2, dim3(1), dim3(256), 0, stream_.handle,
                                d_sample_vals_.as<float>(), d_sample_ids_.as<int32_t>(),
                                kStage1Blocks * cfg.top_k, cfg.top_k, cfg.temperature, cfg.top_p,
-                               scratch_ptr<uint64_t>(ws_.off_rng_state), d_out_id);
+                               slot_scalar<uint64_t>(ws_.off_rng_state), d_out_id);
             int32_t tok = -1;
             HIP(hipMemcpyAsync(&tok, d_out_id, sizeof(int32_t), hipMemcpyDeviceToHost,
                                stream_.handle));
@@ -1214,7 +1467,7 @@ public:
         // Fallback for top_k > 64: sanitize non-finite logits before partial_sort.
         sync_rng(cfg.seed);
         uint64_t state;
-        HIP(hipMemcpyAsync(&state, scratch_ptr<uint64_t>(ws_.off_rng_state), sizeof(state),
+        HIP(hipMemcpyAsync(&state, slot_scalar<uint64_t>(ws_.off_rng_state), sizeof(state),
                            hipMemcpyDeviceToHost, stream_.handle));
         std::vector<float> logits(vocab);
         HIP(hipMemcpyAsync(logits.data(), d_logits, size_t(vocab) * sizeof(float),
@@ -1257,7 +1510,7 @@ public:
         state ^= state << 25;
         state ^= state >> 27;
         uint64_t rnd = state * 0x2545F4914F6CDD1DULL;
-        HIP(hipMemcpyAsync(scratch_ptr<uint64_t>(ws_.off_rng_state), &state, sizeof(state),
+        HIP(hipMemcpyAsync(slot_scalar<uint64_t>(ws_.off_rng_state), &state, sizeof(state),
                            hipMemcpyHostToDevice, stream_.handle));
         HIP(hipStreamSynchronize(stream_.handle));
         double u = double(rnd >> 11) * (1.0 / double(1ULL << 53));
@@ -1529,19 +1782,19 @@ public:
                            lora_scale_};
 
         if (hip_graph_enabled_ && !hip_graph_failed_ && !InferenceTrace::current) {
-            if (!decode_graph_.valid() || decode_graph_key_ != key) {
+            if (!slot_state().decode_graph.valid() || slot_state().graph_key != key) {
                 invalidate_graph();
-                if (!decode_graph_.capture(stream_.handle, [&]() {
+                if (!slot_state().decode_graph.capture(stream_.handle, [&]() {
                         enqueue_decode_step(splits, sampler, can_fused_greedy);
                     })) {
                     hip_graph_failed_ = true;
                     enqueue_decode_step(splits, sampler, can_fused_greedy);
                     return !can_fused_greedy;
                 }
-                decode_graph_key_ = key;
+                slot_state().graph_key = key;
                 ++graph_captures_;
             }
-            if (!decode_graph_.launch(stream_.handle)) {
+            if (!slot_state().decode_graph.launch(stream_.handle)) {
                 invalidate_graph();
                 hip_graph_failed_ = true;
                 enqueue_decode_step(splits, sampler, can_fused_greedy);
@@ -1555,13 +1808,41 @@ public:
         return !can_fused_greedy;
     }
 
+    int current_slot() const { return active_slot_; }
+    size_t slot_bytes() const { return ws_.slot_kv_bytes(); }
+    size_t effective_l1_bytes() const { return ws_.kv_cache_vram_bytes; }
+
+    // Only switch at step boundaries, after rollback and assistant commit. The
+    // shared stage aliases logits with attention and FFN temporaries. Preserve
+    // the one reusable logits row before the next slot writes to that stage.
+    void bind_slot(int slot, KvTransfer &transfer, DFlashDrafter *draft) {
+        (void)ws_.slot_offset(slot);
+        static_assert(KvTransfer::kAssistantTotalBytes == WorkspacePlan::kAssistantRingBytes);
+        if (slot != active_slot_) {
+            auto *stage = scratch_ptr<float>(ws_.off_logits);
+            auto *rows = scratch_ptr<float>(ws_.off_slot_logits);
+            if (slot_state().prefix.has_logits())
+                HIP(hipMemcpyAsync(rows + size_t(active_slot_) * vocab, stage, size_t(vocab) * sizeof(float),
+                                   hipMemcpyDeviceToDevice, stream_.handle));
+            active_slot_ = slot;
+            if (slot_state().prefix.has_logits())
+                HIP(hipMemcpyAsync(stage, rows + size_t(slot) * vocab, size_t(vocab) * sizeof(float),
+                                   hipMemcpyDeviceToDevice, stream_.handle));
+        }
+        transfer.bind_target(kv_base());
+        if (draft) {
+            draft->bind_slot(slot);
+            transfer.attach_assistant(draft->kv_cache_dev(), draft->kv_cache_bytes());
+        }
+    }
+
     KvTransfer transfer(size_t pinned_l2_cap_bytes = 0) {
-        return KvTransfer(d_kv_.ptr, ws_, stream_.handle, d_vram_cache_.ptr,
+        return KvTransfer(kv_base(), ws_, stream_.handle, d_vram_cache_.ptr,
                           ws_.kv_cache_vram_bytes, scratch_ptr<float>(ws_.off_logits),
                           pinned_l2_cap_bytes);
     }
     bool rewind_target_tail(std::span<const int> prompt) {
-        if (!prefix_.rewind_last_chunk(prefix_key(), prompt))
+        if (!slot_state().prefix.rewind_last_chunk(prefix_key(), prompt))
             return false;
         if (sparse_)
             sparse_->truncate(0);
@@ -1570,16 +1851,16 @@ public:
         return true;
     }
 
-    const PrefixState &active_prefix() const { return prefix_; }
-    void reset_sampler() { rng_initialized_ = false; }
+    const PrefixState &active_prefix() const { return slot_state().prefix; }
+    void reset_sampler() { slot_state().rng_initialized = false; }
 
     SessionCache::State snapshot(const DFlashDrafter *drafter = nullptr,
                                  KvTransfer *transfer = nullptr) {
-        SessionCache::State state{prefix_, {}, 0, rng_seed_, rng_initialized_, 0, {}, {},
+        SessionCache::State state{slot_state().prefix, {}, 0, slot_state().rng_seed, slot_state().rng_initialized, 0, {}, {},
                                   PayloadResidency::None, PayloadResidency::None};
         bool need_sync = false;
         const bool l1_active = (transfer && transfer->vram_capacity() > 0);
-        if (prefix_.has_logits()) {
+        if (slot_state().prefix.has_logits()) {
             if (l1_active) {
                 state.logits_residency = PayloadResidency::DeviceResident;
             } else {
@@ -1590,15 +1871,15 @@ public:
                 need_sync = true;
             }
         }
-        if (rng_initialized_) {
-            HIP(hipMemcpyAsync(&state.rng, scratch_ptr<uint64_t>(ws_.off_rng_state),
+        if (slot_state().rng_initialized) {
+            HIP(hipMemcpyAsync(&state.rng, slot_scalar<uint64_t>(ws_.off_rng_state),
                                sizeof(state.rng), hipMemcpyDeviceToHost, stream_.handle));
             need_sync = true;
         }
         if (need_sync)
             HIP(hipStreamSynchronize(stream_.handle));
         if (drafter && transfer && transfer->has_assistant() &&
-            drafter->ctx_len() == prefix_.position() && drafter->ctx_len() > 0) {
+            drafter->ctx_len() == slot_state().prefix.position() && drafter->ctx_len() > 0) {
             state.assistant_ctx_len = drafter->ctx_len();
             state.assistant_revision = drafter->revision();
             // When an L1 HBM2 cache pool is active, SessionCache::save copies D2D into L1
@@ -1631,7 +1912,7 @@ public:
             }
         }
         if (state.initialized) {
-            HIP(hipMemcpyAsync(scratch_ptr<uint64_t>(ws_.off_rng_state), &state.rng,
+            HIP(hipMemcpyAsync(slot_scalar<uint64_t>(ws_.off_rng_state), &state.rng,
                                sizeof(state.rng), hipMemcpyHostToDevice, stream_.handle));
             need_sync = true;
         }
@@ -1639,9 +1920,9 @@ public:
             HIP(hipStreamSynchronize(stream_.handle));
         if (sparse_)
             sparse_->truncate(0);
-        prefix_.restore(state.prefix);
-        rng_initialized_ = state.initialized;
-        rng_seed_ = state.seed;
+        slot_state().prefix.restore(state.prefix);
+        slot_state().rng_initialized = state.initialized;
+        slot_state().rng_seed = state.seed;
         if (drafter) {
             const bool assistant_meta_ok =
                 transfer && transfer->has_assistant() &&
@@ -1663,6 +1944,32 @@ public:
         }
     }
 
+    template <class RunChunk>
+    void prefill_chunks(std::span<const int> suffix, const std::function<void(bool)> &checkpoint,
+                        RunChunk run_chunk) {
+        Event chunk_ev[2]{};
+        size_t chunk_idx = 0;
+        for (size_t off = 0; off < suffix.size();) {
+            auto *turn = ServeTurn::current;
+            auto begin_chunk = std::chrono::steady_clock::now();
+            int chunk = turn ? turn->chunk(plan_.chunk) : plan_.chunk;
+            auto sub = suffix.subspan(off, std::min(size_t(chunk), suffix.size() - off));
+            run_chunk(off, sub);
+            HIP(hipEventRecord(chunk_ev[chunk_idx % 2].handle, stream_.handle));
+            if (chunk_idx >= 1)
+                HIP(hipEventSynchronize(chunk_ev[(chunk_idx - 1) % 2].handle));
+            ++chunk_idx;
+            if (checkpoint)
+                checkpoint(off + sub.size() == suffix.size());
+            off += sub.size();
+            if (turn && off < suffix.size()) {
+                HIP(hipStreamSynchronize(stream_.handle));
+                turn->prefill(std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - begin_chunk).count());
+            }
+        }
+    }
+
     std::vector<int> generate_tokens(std::span<const int> prompt, int limit,
                                      const SamplerConfig &sampler, RunStats *stats = nullptr,
                                      std::function<void(bool)> checkpoint = {},
@@ -1676,22 +1983,14 @@ public:
         int cap0 = graph_captures_;
         int rep0 = graph_replays_;
         auto t_start = std::chrono::steady_clock::now();
-        int reused = prefix_.prepare(prefix_key(), prompt, limit);
+        int reused = slot_state().prefix.prepare(prefix_key(), prompt, limit);
         auto suffix = prompt.subspan(size_t(reused));
-        Event chunk_ev[2]{};
-        size_t chunk_idx = 0;
-        for (size_t off = 0; off < suffix.size(); off += size_t(plan_.chunk)) {
-            auto sub = suffix.subspan(off, std::min(size_t(plan_.chunk), suffix.size() - off));
-            prefix_.forward(sub, [&](int pos, std::span<const int> ids) {
+        prefill_chunks(suffix, checkpoint, [&](size_t, std::span<const int> sub) {
+            slot_state().prefix.forward(sub, [&](int pos, std::span<const int> ids) {
                 return forward_chunk(pos, ids, false, nullptr);
             });
-            HIP(hipEventRecord(chunk_ev[chunk_idx % 2].handle, stream_.handle));
-            if (chunk_idx >= 1)
-                HIP(hipEventSynchronize(chunk_ev[(chunk_idx - 1) % 2].handle));
-            ++chunk_idx;
-            if (checkpoint)
-                checkpoint(off + sub.size() == suffix.size());
-        }
+        });
+        if (ServeTurn::current) ServeTurn::current->start_decode();
         int token = sample_token(sampler);
         auto t_first = std::chrono::steady_clock::now();
 
@@ -1706,19 +2005,19 @@ public:
         std::vector<double> step_times_ms;
         step_times_ms.reserve(size_t(limit));
 
-        if (use_gpu_sampler && token != eos && token != eot && int(out.size()) < limit) {
-            int32_t h_pos = int32_t(prefix_.position());
+        if (!ServeTurn::current && use_gpu_sampler && token != eos && token != eot && int(out.size()) < limit) {
+            int32_t h_pos = int32_t(slot_state().prefix.position());
             int32_t h_tok = int32_t(token);
-            HIP(hipMemcpyAsync(scratch_ptr<int32_t>(ws_.off_decode_pos), &h_pos, sizeof(int32_t),
+            HIP(hipMemcpyAsync(slot_scalar<int32_t>(ws_.off_decode_pos), &h_pos, sizeof(int32_t),
                                hipMemcpyHostToDevice, stream_.handle));
-            HIP(hipMemcpyAsync(scratch_ptr<int32_t>(ws_.off_decode_tok), &h_tok, sizeof(int32_t),
+            HIP(hipMemcpyAsync(slot_scalar<int32_t>(ws_.off_decode_tok), &h_tok, sizeof(int32_t),
                                hipMemcpyHostToDevice, stream_.handle));
             if (!is_greedy)
                 sync_rng(sampler.seed);
 
             while (token != eos && token != eot && int(out.size()) < limit) {
                 auto s0 = std::chrono::steady_clock::now();
-                prefix_.forward(std::span<const int>(&token, 1), [&](int pos, std::span<const int>) {
+                slot_state().prefix.forward(std::span<const int>(&token, 1), [&](int pos, std::span<const int>) {
                     return run_decode_device_step(pos, sampler);
                 });
                 HIP(hipStreamSynchronize(stream_.handle));
@@ -1732,8 +2031,12 @@ public:
         } else {
             while (token != eos && token != eot && int(out.size()) < limit) {
                 auto s0 = std::chrono::steady_clock::now();
-                prefix_.forward(std::span<const int>(&token, 1),
+                slot_state().prefix.forward(std::span<const int>(&token, 1),
                                 [&](int pos, std::span<const int> ids) {
+                                    if (ServeTurn::current) {
+                                        batch_forward(pos, 1, ids.data(), nullptr, false);
+                                        return true;
+                                    }
                                     return forward_chunk(pos, ids, false, nullptr, nullptr, nullptr,
                                                          false, 0, "decode");
                                 });
@@ -1771,7 +2074,7 @@ public:
             }
             stats->graph_captures = graph_captures_ - cap0;
             stats->graph_replays = graph_replays_ - rep0;
-            const auto last_splits = splits_for(std::max(0, prefix_.position() - 1));
+            const auto last_splits = splits_for(std::max(0, slot_state().prefix.position() - 1));
             stats->launches_per_decode_step =
                 (use_gpu_sampler && hip_graph_enabled_ && !hip_graph_failed_ &&
                  stats->graph_replays > 0)
@@ -1943,7 +2246,7 @@ public:
     // unit scale and zero offset. No prompt tokens are cached for reuse.
     void seed_probe_kv() {
         reset();
-        HIP(hipMemsetAsync(d_kv_.ptr, 0, ws_.kv_total_bytes, stream_.handle));
+        HIP(hipMemsetAsync(kv_base(), 0, ws_.slot_kv_bytes(), stream_.handle));
         if (kv_mode_ == KvMode::GlobalQ4) {
             KvQ4Group clean{};
             clean.scale_bits = host_f32_to_f16_rtne(1.0f);
@@ -1973,15 +2276,15 @@ public:
         if (suffix < DFlashDrafter::kWindow || size_t(suffix) > prompt.size())
             throw std::invalid_argument("generation probe needs a full assistant window");
         seed_probe_kv();
-        prefix_.prepare(prefix_key(), prompt, limit);
+        slot_state().prefix.prepare(prefix_key(), prompt, limit);
         auto synthetic = prompt.first(prompt.size() - suffix);
         while (!synthetic.empty()) {
             auto part = synthetic.first(std::min(synthetic.size(), size_t(plan_.chunk)));
-            prefix_.forward(part, [](int, std::span<const int>) { return false; });
+            slot_state().prefix.forward(part, [](int, std::span<const int>) { return false; });
             synthetic = synthetic.subspan(part.size());
         }
         if (drafter)
-            drafter->set_ctx_len(prefix_.position());
+            drafter->set_ctx_len(slot_state().prefix.position());
     }
 
     DecodeProfile bench_decode_at(int target_pos, int token_id, int steps = 8) {
@@ -2019,7 +2322,7 @@ public:
         ensure_dflash_buffers();
         reset();
         drafter.reset();
-        prefix_.prepare(prefix_key(), prompt, draft_block);
+        slot_state().prefix.prepare(prefix_key(), prompt, draft_block);
 
         std::filesystem::create_directories(out_dir);
         std::vector<uint16_t> all_taps;
@@ -2027,7 +2330,7 @@ public:
         uint16_t *d_taps = d_dflash_taps_.as<uint16_t>();
         for (size_t off = 0; off < prompt.size(); off += size_t(plan_.chunk)) {
             auto sub = prompt.subspan(off, std::min(size_t(plan_.chunk), prompt.size() - off));
-            prefix_.forward(sub, [&](int pos, std::span<const int> ids) {
+            slot_state().prefix.forward(sub, [&](int pos, std::span<const int> ids) {
                 return forward_chunk(pos, ids, false, nullptr, d_taps);
             });
             size_t elems = sub.size() * DFlashDrafter::kTapHidden;
@@ -2126,11 +2429,11 @@ public:
         const int drep0 = (drafter ? drafter->graph_replays() : graph_replays_);
         auto t_start = std::chrono::steady_clock::now();
 
-        int reused = prefix_.prepare(prefix_key(), prompt, limit);
+        int reused = slot_state().prefix.prepare(prefix_key(), prompt, limit);
         if (drafter && reused != drafter->ctx_len()) {
-            prefix_.reset();
+            slot_state().prefix.reset();
             drafter->reset();
-            reused = prefix_.prepare(prefix_key(), prompt, limit);
+            reused = slot_state().prefix.prepare(prefix_key(), prompt, limit);
         }
         auto suffix = prompt.subspan(size_t(reused));
         uint16_t *d_taps = drafter ? d_dflash_taps_.as<uint16_t>() : nullptr;
@@ -2139,16 +2442,13 @@ public:
         int skip = 0;
         bool resume = false;
         double total_commit_ms = 0.0;
-        Event chunk_ev[2]{};
-        size_t chunk_idx = 0;
-        for (size_t off = 0; off < suffix.size(); off += size_t(plan_.chunk)) {
-            auto sub = suffix.subspan(off, std::min(size_t(plan_.chunk), suffix.size() - off));
+        prefill_chunks(suffix, checkpoint, [&](size_t off, std::span<const int> sub) {
             const int pos = reused + int(off);
             const bool drop = dflash_expired_prefix(int(suffix.size() - off), plan_.chunk,
-                                                    DFlashDrafter::kWindow, drafter && window_prefill,
+                                                    DFlashDrafter::kWindow, drafter && window_prefill && !ServeTurn::current,
                                                     pos, checkpoint_tokens, tail_checkpoint) > 0;
             auto *taps = drop ? nullptr : d_taps;
-            prefix_.forward(sub, [&](int pos, std::span<const int> ids) {
+            slot_state().prefix.forward(sub, [&](int pos, std::span<const int> ids) {
                 return forward_chunk(pos, ids, false, nullptr, taps);
             });
             double cm = 0.0;
@@ -2165,14 +2465,13 @@ public:
                                         gpu_timing ? &cm : nullptr);
             }
             total_commit_ms += cm;
-            HIP(hipEventRecord(chunk_ev[chunk_idx % 2].handle, stream_.handle));
-            if (chunk_idx >= 1)
-                HIP(hipEventSynchronize(chunk_ev[(chunk_idx - 1) % 2].handle));
-            ++chunk_idx;
-            if (checkpoint)
-                checkpoint(off + sub.size() == suffix.size());
-        }
+        });
         const double prefill_commit_ms = total_commit_ms;
+        if (ServeTurn::current) {
+            ServeTurn::current->start_decode();
+            ServeTurn::current->speculative = drafter != nullptr;
+            d_taps = storage(current_slot())->taps;
+        }
         int anchor = sample_token(sampler);
         auto t_first = std::chrono::steady_clock::now();
 
@@ -2184,7 +2483,7 @@ public:
 
         SpeculativeScheduler scheduler(SpeculativeSchedulerConfig{
             .draft_block = draft_block,
-            .chunk_size = plan_.chunk,
+            .chunk_size = ServeTurn::current ? 16 : plan_.chunk,
             .capacity = plan_.capacity,
             .has_assistant = (drafter != nullptr),
             .adaptive_block = adaptive_block,
@@ -2192,9 +2491,10 @@ public:
             .cost_policy = cost_policy,
             .sampling = sampling,
             .calibration = sampling == DraftSampling::Auto
-                               ? sampling_calibration_.for_request(
+                               ? slot_state().calibration.for_request(
                                      sampler, InferenceTrace::current != nullptr, gpu_timing)
                                : nullptr,
+            .decoders = ServeTurn::current ? ServeTurn::current->decoders : nullptr,
         });
 
         struct MuseSpeculativeDriver {
@@ -2241,7 +2541,7 @@ public:
                 }
             }
 
-            int position() const { return engine.prefix_.position(); }
+            int position() const { return engine.slot_state().prefix.position(); }
 
             void ensure_capacity_for_token(int pos, int tok) {
                 engine.plan_.validate(pos, std::span<const int>(&tok, 1));
@@ -2257,23 +2557,27 @@ public:
             int step_standalone(int verify_pos, int anchor, int done, bool &device_ready) {
                 if (drafter) {
                     auto *tap_dst = d_taps + size_t(done) * DFlashDrafter::kTapHidden;
-                    engine.prefix_.forward(std::span<const int>(&anchor, 1),
+                    engine.slot_state().prefix.forward(std::span<const int>(&anchor, 1),
                                            [&](int pos, std::span<const int> ids) {
+                                               if (ServeTurn::current) {
+                                                   engine.batch_forward(pos, 1, ids.data(), tap_dst, false);
+                                                   return true;
+                                               }
                                                return engine.forward_chunk(pos, ids, false, nullptr,
                                                                            tap_dst, nullptr, false, 0, "decode");
                                            });
                     return engine.sample_token(sampler);
                 }
                 if (!device_ready) {
-                    HIP(hipMemcpyAsync(engine.scratch_ptr<int32_t>(engine.ws_.off_decode_pos),
+                    HIP(hipMemcpyAsync(engine.slot_scalar<int32_t>(engine.ws_.off_decode_pos),
                                        &verify_pos, sizeof(int), hipMemcpyHostToDevice,
                                        engine.stream_.handle));
-                    HIP(hipMemcpyAsync(engine.scratch_ptr<int32_t>(engine.ws_.off_decode_tok),
+                    HIP(hipMemcpyAsync(engine.slot_scalar<int32_t>(engine.ws_.off_decode_tok),
                                        &anchor, sizeof(int), hipMemcpyHostToDevice,
                                        engine.stream_.handle));
                     device_ready = true;
                 }
-                engine.prefix_.forward(std::span<const int>(&anchor, 1), [&](int pos, auto) {
+                engine.slot_state().prefix.forward(std::span<const int>(&anchor, 1), [&](int pos, auto) {
                     return engine.run_decode_device_step(pos, sampler);
                 });
                 HIP(hipStreamSynchronize(engine.stream_.handle));
@@ -2340,9 +2644,18 @@ public:
                 if (sampled)
                     hipLaunchKernelGGL(prepare_spec_samples, dim3(1), dim3(64), 0,
                                        engine.stream_.handle, drafter->samples(),
-                                       engine.scratch_ptr<uint64_t>(engine.ws_.off_rng_state),
+                                       engine.slot_scalar<uint64_t>(engine.ws_.off_rng_state),
                                        sampler.temperature);
-                if (device_draft) {
+                std::optional<DFlashDrafter::Head> head;
+                auto *turn = ServeTurn::current;
+                if (device_draft && turn && !gpu_timing && !InferenceTrace::current &&
+                    turn->decoders->load() > 1 && cur_block <= 8) {
+                    const int slot = engine.current_slot();
+                    auto *saved = engine.storage(slot);
+                    drafter->prepare_head(engine.stream_.handle, anchor, cur_block, saved->draft_hidden);
+                    head.emplace(DFlashDrafter::Head{slot, anchor, cur_block, probabilistic,
+                                                    saved->draft_hidden, saved->ids});
+                } else if (device_draft) {
                     drafter->draft_block_async(engine.stream_.handle, anchor, cur_block,
                                                gpu_timing ? &dev_ev : nullptr, probabilistic);
                     hipLaunchKernelGGL(dflash_pack_verify_ids_kernel, dim3(1), dim3(64), 0,
@@ -2361,20 +2674,25 @@ public:
                         dim3(unsigned(cur_block), unsigned(WorkspacePlan::kLocalLayers * 2)),
                         dim3(128), 0, engine.stream_.handle, kv_local, layer_stride_u32,
                         verify_pos, engine.plan_.ring,
-                        engine.d_dflash_swa_backup_.as<uint32_t>());
+                        (ServeTurn::current ? engine.storage(engine.current_slot())->backup : engine.d_dflash_swa_backup_.as<uint32_t>()));
                 }
                 if (gpu_timing)
                     HIP(hipEventRecord(ev_v0.handle, engine.stream_.handle));
                 try {
                     auto host_ids = device_draft ? std::span<const int>{}
                                                  : std::span<const int>(verify_ids);
-                    engine.forward_chunk(
+                    if (ServeTurn::current) {
+                        engine.batch_forward(verify_pos, cur_block, host_ids.data(), d_taps, true,
+                                             !sampled, drafter, head ? &*head : nullptr);
+                    } else engine.forward_chunk(
                         verify_pos, host_ids, true, nullptr, d_taps,
                         sampled ? nullptr : engine.d_dflash_batch_preds_.as<int32_t>(),
                         device_draft, cur_block, "verify", true, sampled);
                     if (gpu_timing)
                         HIP(hipEventRecord(ev_v1.handle, engine.stream_.handle));
-                    if (sampled) sample_rows(cur_block, probabilistic);
+                    if (sampled) {
+                        sample_rows(cur_block, probabilistic);
+                    }
                     if (device_draft && !sampled) {
                         HIP(hipMemcpyAsync(engine.h_dflash_drafts_.ptr, drafter->draft_out_dev(),
                                            size_t(cur_block - 1) * sizeof(int32_t),
@@ -2395,10 +2713,10 @@ public:
                     std::copy_n(h_preds, cur_block, preds.begin());
                     // Workspace row zero is not the last committed row.
                     int valid = sampled ? h_preds[cur_block] + 1 : cur_block;
-                    engine.prefix_.forward(std::span(verify_ids).first(valid),
+                    engine.slot_state().prefix.forward(std::span(verify_ids).first(valid),
                                            [](int, std::span<const int>) { return false; });
                 } catch (...) {
-                    engine.prefix_.reset();
+                    engine.slot_state().prefix.reset();
                     throw;
                 }
                 if (gpu_timing) {
@@ -2423,7 +2741,7 @@ public:
             void rollback_and_commit(int verify_pos, int kv_commit, int cur_block,
                                      bool need_swa_backup, bool sync_for_cost) {
                 if (sampled)
-                    HIP(hipMemcpyAsync(engine.scratch_ptr<uint64_t>(engine.ws_.off_rng_state),
+                    HIP(hipMemcpyAsync(engine.slot_scalar<uint64_t>(engine.ws_.off_rng_state),
                                        &drafter->samples()->after[kv_commit - 1], sizeof(uint64_t),
                                        hipMemcpyDeviceToDevice, engine.stream_.handle));
                 if (kv_commit < cur_block) {
@@ -2436,10 +2754,10 @@ public:
                                  unsigned(WorkspacePlan::kLocalLayers * 2)),
                             dim3(128), 0, engine.stream_.handle, kv_local, layer_stride_u32,
                             verify_pos, kv_commit, cur_block, engine.plan_.ring,
-                            engine.d_dflash_swa_backup_.as<uint32_t>());
-                        engine.prefix_.rollback_restored_ring(size_t(verify_pos + kv_commit));
+                            (ServeTurn::current ? engine.storage(engine.current_slot())->backup : engine.d_dflash_swa_backup_.as<uint32_t>()));
+                        engine.slot_state().prefix.rollback_restored_ring(size_t(verify_pos + kv_commit));
                     } else {
-                        engine.prefix_.rollback(size_t(verify_pos + kv_commit));
+                        engine.slot_state().prefix.rollback(size_t(verify_pos + kv_commit));
                     }
                     if (gpu_timing) {
                         HIP(hipEventRecord(ev_rb1.handle, engine.stream_.handle));
@@ -2466,7 +2784,7 @@ public:
             .drafter = drafter,
             .sampler = sampler,
             .d_taps = d_taps,
-            .kv_local = static_cast<uint32_t *>(d_kv_.ptr),
+            .kv_local = static_cast<uint32_t *>(kv_base()),
             .layer_stride_u32 = ws_.kv_local_per_layer_kv_bytes / sizeof(uint32_t),
             .gpu_timing = gpu_timing,
             .total_commit_ms = total_commit_ms,

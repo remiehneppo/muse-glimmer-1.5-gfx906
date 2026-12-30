@@ -300,29 +300,30 @@ template <typename KV, int Heads = 1>
 __global__ __launch_bounds__(64, 2) void wave_attention_verify(
     const float *__restrict__ q, const KV *__restrict__ keys, const KV *__restrict__ values,
     float *__restrict__ pm, float *__restrict__ pl, float *__restrict__ po, int pos,
-    int slots, bool local, int splits) {
+    int slots, bool local, int splits, const int32_t *device_pos) {
     static_assert(Heads == 1 || Heads == 2);
     int tok = blockIdx.x;
     int head_base = blockIdx.y * Heads;
     wave_attention_body<KV, Heads, false>(
-        q + size_t(tok) * kNumQHeads * kHeadDim, keys, values, pm, pl, po, pos + tok,
+        q + size_t(tok) * kNumQHeads * kHeadDim, keys, values, pm, pl, po, (device_pos ? *device_pos : pos) + tok,
         head_base, size_t(tok) * kNumQHeads + size_t(head_base), blockIdx.z, slots, local, splits);
 }
 
 template <typename KV>
 inline void launch_wave_attention_verify(hipStream_t stream, const float *q, const KV *k,
                                          const KV *v, float *pm, float *pl, float *po, int pos,
-                                         int count, int slots, bool local, int splits) {
+                                         int count, int slots, bool local, int splits,
+                                         const int32_t *device_pos = nullptr) {
     constexpr bool q4 = std::is_same_v<KV, KvQ4Group>;
     if (q4 ? q4_heads_per_wave(splits) == 2 : local && splits >= 16) {
         hipLaunchKernelGGL(HIP_KERNEL_NAME(wave_attention_verify<KV, 2>),
                            dim3(unsigned(count), kNumQHeads / 2, unsigned(splits)), 64, 0, stream,
-                           q, k, v, pm, pl, po, pos, slots, local, splits);
+                           q, k, v, pm, pl, po, pos, slots, local, splits, device_pos);
         return;
     }
     hipLaunchKernelGGL(wave_attention_verify<KV>,
                        dim3(unsigned(count), kNumQHeads, unsigned(splits)), 64, 0, stream, q, k, v,
-                       pm, pl, po, pos, slots, local, splits);
+                       pm, pl, po, pos, slots, local, splits, device_pos);
 }
 } // namespace muse
 #endif

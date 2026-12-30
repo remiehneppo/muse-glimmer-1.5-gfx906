@@ -1,0 +1,45 @@
+{
+  "requests": {
+    "greedy-0": {
+      "exact": true,
+      "tokens": 48,
+      "cycles": 30,
+      "peak_mib": 30832
+    },
+    "greedy-1": {
+      "exact": true,
+      "tokens": 48,
+      "cycles": 31,
+      "peak_mib": 30836
+    },
+    "greedy-2": {
+      "exact": true,
+      "tokens": 48,
+      "cycles": 19,
+      "peak_mib": 30828
+    },
+    "sample-0": {
+      "exact": true,
+      "tokens": 48,
+      "cycles": 18,
+      "peak_mib": 30842
+    },
+    "sample-1": {
+      "exact": true,
+      "tokens": 48,
+      "cycles": 17,
+      "peak_mib": 30842
+    },
+    "sample-2": {
+      "exact": true,
+      "tokens": 48,
+      "cycles": 40,
+      "peak_mib": 30842
+    }
+  },
+  "emitted_by_width": {
+    "1": 118,
+    "2": 127,
+    "3": 43
+  }
+}

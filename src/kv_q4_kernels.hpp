@@ -251,9 +251,9 @@ __global__ void qkv_norm_kv_write_global_q4(const float *qkvg, float *q_out, KvQ
 __global__ void qkv_norm_kv_write_global_q4_devpos(const float *qkvg, float *q_out,
                                                    KvQ4Group *k_cache, KvQ4Group *v_cache,
                                                    const int32_t *d_pos) {
-    if (blockIdx.y != 0 || threadIdx.x >= 64)
+    if (threadIdx.x >= 64)
         return;
-    qkv_norm_kv_write_global_q4_impl(qkvg, q_out, k_cache, v_cache, *d_pos, 0);
+    qkv_norm_kv_write_global_q4_impl(qkvg, q_out, k_cache, v_cache, *d_pos + int(blockIdx.y), int(blockIdx.y));
 }
 
 // Global NoPE GQA attention reading shared fractional Q4 group-32 tiles into LDS.

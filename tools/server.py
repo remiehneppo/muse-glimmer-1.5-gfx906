@@ -1,4 +1,4 @@
-"""FastAPI OpenAI-compatible gateway backed by a serial `muse-run --serve` subprocess.
+"""FastAPI OpenAI-compatible gateway backed by a single `muse-run --serve` subprocess.
 
 Supports:
 - OpenAI Chat Completions API (`POST /v1/chat/completions`) with real token-level SSE streaming
@@ -7,7 +7,7 @@ Supports:
 - API key -> workspace authentication (`Authorization: Bearer ...` or `x-api-key`)
 - Meta ATEM chat template rendering and `<atem:function_calls>` parsing
 - Private reasoning (`to=self`) exclusion from all outputs and streams
-- `SIGUSR1` cancellation of active generation (client disconnect or cancel endpoint)
+- Request cancellation via handle in multi-slot mode and `SIGUSR1` in serial mode
 - Health and Prometheus/JSON metrics endpoints including KV-cache RAM telemetry
 """
 
@@ -584,10 +584,56 @@ class PreAuthMiddleware:
         return await self.app(scope, receive, send)
 
 
+@dataclasses.dataclass(eq=False)
+class SessionReservation:
+    """Admission order survives asynchronous image processing and tokenization."""
+
+    session_id: str
+    lane: collections.deque
+    ready: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    preparing: asyncio.Task | None = None
+    cancelled: bool = False
+    dispatched: bool = False
+
+    def __post_init__(self):
+        if not self.lane:
+            self.ready.set()
+        self.lane.append(self)
+
+    def release(self):
+        if self in self.lane:
+            self.lane.remove(self)
+            if self.lane:
+                self.lane[0].ready.set()
+
+    def cancel(self):
+        self.cancelled = True
+        self.release()
+        self.ready.set()
+        if self.preparing is not None:
+            self.preparing.cancel()
+
+    async def prepare(self, coroutine):
+        self.preparing = asyncio.create_task(coroutine)
+        if self.cancelled:
+            self.preparing.cancel()
+        try:
+            return await self.preparing
+        except asyncio.CancelledError:
+            if not self.cancelled:
+                raise
+            raise HTTPException(499, detail={"error": {
+                "message": "request cancelled", "code": "request_cancelled",
+                "type": "server_error",
+            }}) from None
+        finally:
+            self.preparing = None
+
+
 class RequestLimits:
     """Bound streamed bodies and release admission only after the ASGI response ends."""
 
-    def __init__(self, app: ASGIApp, limit: int, admitted: set[tuple[str, str]]):
+    def __init__(self, app: ASGIApp, limit: int, admitted: dict[tuple[str, str], SessionReservation]):
         self.admitted = admitted
         self.app = app
         self.limit = limit
@@ -613,7 +659,7 @@ class RequestLimits:
         finally:
             key = scope.pop("muse.admission", None)
             if key is not None:
-                self.admitted.discard(key)
+                self.admitted.pop(key).release()
 
 
 _BOUNDARY_TOKENS = ("<|eot|>", "<|eom|>", "<|end_of_text|>")
@@ -777,10 +823,10 @@ def create_app(
         expose_headers=["X-Request-Id", "openai-processing-ms"],
     )
     max_body_bytes = 16 * 1024 * 1024
-    admitted: set[tuple[str, str]] = set()
+    admitted: dict[tuple[str, str], SessionReservation] = {}
     app.add_middleware(RequestLimits, limit=max_body_bytes, admitted=admitted)
 
-    def admit(request: Request, workspace_id: str, request_id: str) -> None:
+    def admit(request: Request, workspace_id: str, request_id: str, session_id: str) -> SessionReservation:
         # One event loop owns both check and reservation. Include tokenization
         # and streaming in the lifetime of the reservation.
         key = (workspace_id, request_id)
@@ -789,14 +835,44 @@ def create_app(
                 "message": "request ID is already in use", "type": "invalid_request_error",
                 "code": "duplicate_request_id", "param": "request_id",
             }})
-        if len(admitted) >= MAX_QUEUED_REQUESTS + int(backend.has_active_request()):
+        active_count = getattr(backend, "active_count", backend.has_active_request)
+        if len(admitted) >= MAX_QUEUED_REQUESTS + int(active_count()):
             event("queue_full", level=logging.WARNING, endpoint=request.url.path, queued=MAX_QUEUED_REQUESTS)
             raise HTTPException(429, detail={"error": {
                 "message": "gateway queue is full; retry later", "type": "rate_limit_error",
                 "code": "queue_full",
             }})
-        admitted.add(key)
+        lane = next((t.lane for (ws, _), t in admitted.items()
+                     if ws == workspace_id and t.session_id == session_id), None)
+        ticket = SessionReservation(session_id, lane if lane is not None else collections.deque())
+        admitted[key] = ticket
         request.scope["muse.admission"] = key
+        return ticket
+
+    def cancel_admitted(request_id: str, workspace_id: str) -> bool:
+        ticket = admitted.get((workspace_id, request_id))
+        if ticket is not None and not ticket.dispatched:
+            ticket.cancel()
+            return True
+        return backend.cancel_request(request_id, workspace_id=workspace_id)
+
+    async def ordered_stream(ticket: SessionReservation, **options):
+        while not ticket.ready.is_set():
+            try:
+                await asyncio.wait_for(ticket.ready.wait(), 0.2)
+            except asyncio.TimeoutError:  # noqa: UP041 - Python 3.10
+                if await options["is_disconnected"]():
+                    return
+        if ticket.cancelled:
+            yield "final", GenerationResult(options["request_id"], [], {}, True)
+            return
+        # No suspension between releasing the next admission and entering
+        # stream_generate, which registers the turn before its first await.
+        ticket.dispatched = True
+        ticket.release()
+        async with contextlib.aclosing(backend.stream_generate(**options)) as stream:
+            async for item in stream:
+                yield item
 
     max_dashboard_streams = 8
     max_dashboard_streams_per_ws = 4
@@ -993,6 +1069,9 @@ def create_app(
         active = out.get("active_request")
         if isinstance(active, dict) and active.get("workspace_id") != workspace_id:
             out["active_request"] = None
+        if "active_slots" in out:
+            out["active_slots"] = [a for a in out["active_slots"] if a["workspace_id"] == workspace_id]
+            out["active_request"] = next(iter(out["active_slots"]), None)
         recent = out.get("recent_requests")
         if isinstance(recent, list):
             out["recent_requests"] = [
@@ -1013,6 +1092,9 @@ def create_app(
         if isinstance(health_copy.get("engine"), dict):
             engine_copy = dict(health_copy["engine"])
             engine_copy.pop("pid", None)
+            if len({ws for _, ws in key_auth._keys}) > 1:
+                for key in ("active_slots", "busy", "queued_requests"):
+                    engine_copy.pop(key, None)
             health_copy["engine"] = engine_copy
         out["health"] = health_copy
         gpu_copy = dict(out.get("gpu") or {})
@@ -1153,7 +1235,7 @@ def create_app(
     ) -> dict[str, Any]:
         workspace_id = key_auth.authenticate(request.headers)
         safe_req_id = validate_safe_id(request_id, "request_id")
-        cancelled = backend.cancel_request(safe_req_id, workspace_id=workspace_id)
+        cancelled = cancel_admitted(safe_req_id, workspace_id)
         if not cancelled:
             raise HTTPException(
                 status_code=404,
@@ -1234,7 +1316,7 @@ def create_app(
                         }
                     },
                 )
-            cancelled = backend.cancel_request(active_req_id, workspace_id=workspace_id)
+            cancelled = cancel_admitted(active_req_id, workspace_id)
             if not cancelled:
                 raise HTTPException(
                     status_code=409,
@@ -1303,7 +1385,6 @@ def create_app(
         if body.model and body.model != model_name:
             raise HTTPException(status_code=404, detail={'error': {'message': f'model {body.model!r} not found', 'type': 'not_found_error', 'param': 'model', 'code': 'model_not_found'}})
         request_id = _resolve_request_id(request)
-        admit(request, workspace_id, request_id)
         if getattr(body, "modalities", None) not in (None, ["text"]):
             raise ValidationError("only text output is supported", param="modalities")
         if body.n is not None and body.n != 1:
@@ -1319,9 +1400,10 @@ def create_app(
             request, body.session_id, body.prompt_cache_key
         )
         reasoning_effort = _normalize_reasoning_effort(body.reasoning_effort)
+        ticket = admit(request, workspace_id, request_id, session_id)
         if await request.is_disconnected():
             return _openai_error_response(499, "request cancelled", "server_error", code="request_cancelled")
-        prep = await _prepare_generation(
+        prep = await ticket.prepare(_prepare_generation(
             messages=body.messages,
             effective_tools=effective_tools,
             tool_instruction=tool_instruction,
@@ -1333,7 +1415,7 @@ def create_app(
             req_started=req_started,
             workspace_id=workspace_id,
             session_id=session_id,
-        )
+        ))
         completion_id = new_safe_id("chatcmpl")
         created = int(time.time())
         include_usage = bool((body.stream_options or {}).get("include_usage"))
@@ -1346,7 +1428,7 @@ def create_app(
             yield {"role": "assistant", "content": ""}, None, None
             calls = 0
             reasoning_tokens = 0
-            async for kind, val in backend.stream_generate(
+            async for kind, val in ordered_stream(ticket,
                 ids=prep.prompt_ids,
                 rgb=prep.rgb,
                 max_tokens=prep.max_tokens,
@@ -1556,7 +1638,6 @@ def create_app(
         if body.model and body.model != model_name:
             raise HTTPException(status_code=404, detail={'error': {'message': f'model {body.model!r} not found', 'type': 'not_found_error', 'param': 'model', 'code': 'model_not_found'}})
         request_id = _resolve_request_id(request)
-        admit(request, workspace_id, request_id)
         if getattr(body, "modalities", None) not in (None, ["text"]):
             raise ValidationError("only text output is supported", param="modalities")
         effective_tools, tool_instruction, resolved_tool_choice = _resolve_tool_choice(
@@ -1635,9 +1716,10 @@ def create_app(
             if isinstance(eff, str):
                 reasoning_effort_raw = eff
         reasoning_effort = _normalize_reasoning_effort(reasoning_effort_raw)
+        ticket = admit(request, workspace_id, request_id, session_id)
         if await request.is_disconnected():
             return _openai_error_response(499, "request cancelled", "server_error", code="request_cancelled")
-        prep = await _prepare_generation(
+        prep = await ticket.prepare(_prepare_generation(
             messages=messages,
             effective_tools=effective_tools,
             tool_instruction=tool_instruction,
@@ -1649,7 +1731,7 @@ def create_app(
             req_started=req_started,
             workspace_id=workspace_id,
             session_id=session_id,
-        )
+        ))
         response_id = new_safe_id("resp")
         created_at = int(time.time())
         serialized_tools = _serialize_responses_tools(effective_tools)
@@ -1849,7 +1931,7 @@ def create_app(
                     "type": "response.in_progress",
                     "response": response("in_progress"),
                 }
-                async for kind, val in backend.stream_generate(
+                async for kind, val in ordered_stream(ticket,
                     ids=prep.prompt_ids,
                     rgb=prep.rgb,
                     max_tokens=prep.max_tokens,
@@ -1991,6 +2073,7 @@ def make_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--kv-mode", choices=("fp16", "q4"), default="q4")
     parser.add_argument("--capacity", type=int, default=8192)
     parser.add_argument("--chunk", type=int, default=512)
+    parser.add_argument("--batch-slots", type=int, choices=(1, 2, 3), default=1)
     parser.add_argument("--max-tokens", type=int, default=512)
     add_sampling_args(parser)
     parser.add_argument("--seed", type=int, default=906)
@@ -2116,6 +2199,7 @@ def main(argv: list[str] | None = None) -> None:
         kv_mode=args.kv_mode,
         capacity=args.capacity,
         chunk=args.chunk,
+        batch_slots=args.batch_slots,
         max_tokens=args.max_tokens,
         temp=args.temp,
         top_k=args.top_k,

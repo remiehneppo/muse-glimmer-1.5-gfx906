@@ -1,6 +1,6 @@
 # Tiến độ triển khai
 
-Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối để tới thẳng việc có thể làm. Các ô trong file giai đoạn là nguồn tiến độ. Bảng đếm số bước đã kiểm, không ước lượng phần trăm công sức. `P5`–`P7` là phần mở rộng tùy chọn đã kiểm; `P8`–`P20` là các giai đoạn tối ưu phần cứng MI50 ([lộ trình chi tiết](../MI50_OPTIMIZATION_ROADMAP.md)).
+Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối để tới thẳng việc có thể làm. Các ô trong file giai đoạn là nguồn tiến độ. Bảng đếm số bước đã kiểm, không ước lượng phần trăm công sức. `P5`–`P7` là phần mở rộng tùy chọn đã kiểm; `P8`–`P21` là các giai đoạn tối ưu phần cứng MI50 ([lộ trình chi tiết](../MI50_OPTIMIZATION_ROADMAP.md)).
 
 <!-- progress -->
 
@@ -21,7 +21,7 @@ Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối đ
 | [P8 · Tối ưu trần decode M=1 và LoRA đa-CU](P8-decode-and-lora.md) | 0/4 | 4/12 | [P8-01](P8-decode-and-lora.md#p8-01), [P8-02](P8-decode-and-lora.md#p8-02), [P8-04](P8-decode-and-lora.md#p8-04) |
 | [P9 · Attention ngữ cảnh dài fdot2 và TileQ](P9-long-context-attention.md) | 3/8 | 12/25 | [P9-01](P9-long-context-attention.md#p9-01), [P9-06](P9-long-context-attention.md#p9-06), [P9-07](P9-long-context-attention.md#p9-07), [P9-08](P9-long-context-attention.md#p9-08) |
 | [P10 · Đại tu DFlash-2 v2 và tích hợp serve](P10-dflash-v2.md) | 7/7 | 22/22 | — |
-| [P11 · Cache KV tầng VRAM và batched decode](P11-vram-cache-and-batching.md) | 3/5 | 10/16 | [P11-04](P11-vram-cache-and-batching.md#p11-04) |
+| [P11 · Cache KV tầng VRAM và batched decode](P11-vram-cache-and-batching.md) | 3/5 | 12/16 | [P11-04](P11-vram-cache-and-batching.md#p11-04) |
 | [P12 · Occupancy GEMM và container v2](P12-gemm-occupancy-and-container-v2.md) | 2/4 | 6/12 | [P12-02](P12-gemm-occupancy-and-container-v2.md#p12-02) |
 | [P13 · Quản lý điện năng 178W và xung nhịp MI50](P13-mi50-power-and-clocks.md) | 1/3 | 4/10 | [P13-02](P13-mi50-power-and-clocks.md#p13-02) |
 | [P14 · Tối ưu một coding agent trên MI50](P14-single-agent-optimization.md) | 0/8 | 5/24 | [P14-01](P14-single-agent-optimization.md#p14-01) |
@@ -30,9 +30,10 @@ Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối đ
 | [P18 · Tối ưu độ trễ cho coding agent](P18-agent.md) | 8/8 | 16/16 | — |
 | [P19 · Giảm thời gian chờ khi sửa prompt](P19-agent.md) | 2/6 | 4/12 | [P19-02](P19-agent.md#p19-02), [P19-03](P19-agent.md#p19-03) |
 | [P20 · Sampling DFlash-2](P20-sampling.md) | 5/8 | 21/24 | [P20-05](P20-sampling.md#p20-05), [P20-06](P20-sampling.md#p20-06) |
+| [P21 · Phục vụ ba phiên DFlash](P21-multi-request.md) | 7/8 | 22/24 | [P21-08](P21-multi-request.md#p21-08) |
 | **Target P0–P4** | **58/58** | **178/178** | |
 | **Tùy chọn P5–P7** | **14/15** | **42/45** | |
-| **Tối ưu MI50 P8–P20** | **41/77** | **134/209** | |
+| **Tối ưu MI50 P8–P21** | **48/85** | **158/233** | |
 
 - [P6-02](P6-persistent.md#p6-02) · Dừng theo kết quả P6-01 (chi phí điều phối < 9% / ~2,8 ms; ưu tiên P5 DFlash-2).
 

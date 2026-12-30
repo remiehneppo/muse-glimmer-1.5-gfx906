@@ -32,7 +32,7 @@ flowchart TB
     Server -->|"ATEM Jinja + Tokenizer SHA-256"| Atem["tools/atem.py"]
     Server -->|"Metrics + Telemetry SSE"| Dash["tools/dashboard.py + dashboard.html"]
     Server -->|"GenerationBackend protocol"| Backend["tools/serve_backend.py (MuseServeBackend)"]
-    Backend -->|"JSONL stdin/stdout + SIGUSR1 cancel"| Coord["src/session_coordinator.hpp (SessionCoordinator)"]
+    Backend -->|"JSONL + cancel theo handle (S>1) hoặc SIGUSR1 (S=1)"| Coord["src/session_coordinator.hpp (SessionCoordinator)"]
 
     Coord -->|"ServeEnginePort"| Engine["src/engine.hpp (MuseEngine - 52 layers)"]
     Coord -->|"KvTierPort"| Cache["src/session_cache.hpp (Radix LRU L1/L2)"]
@@ -106,8 +106,9 @@ Sau đợt tái cấu trúc làm sâu module (deep modules), toàn bộ logic l�
 - Do đó, hệ thống giữ định dạng `.mi50` v1 ổn định và tối ưu trực tiếp bộ nạp (`src/weight_upload.hpp`): mở **1 file descriptor POSIX**, dùng **4 luồng đọc `pread()` song song** vào bộ đệm pinned, dùng **OpenSSL `EVP_sha256`** khi có `libcrypto` (`MUSE_OPENSSL=1`), và hỗ trợ `--direct-io` tự căn biên 4096 byte tránh `EINVAL` trên tensor căn 256 byte.
 - Kết quả trên NVMe: `warm_no_sha = 2,72 s`, `warm_sha = 6,76 s` (`12,6×` nhanh hơn `84,96 s` cũ), `cold --direct-io = 9,93 s` (`1,65 GB/s`, đạt `92%` trần ổ NVMe). Định dạng `.mi50` v2 trong `ADR-0003` tiếp tục ở trạng thái đề xuất (tạm hoãn).
 
-### 3.5. Phân tầng KV Session Cache L1/L2 và giới hạn single-worker (`ADR-0002`)
-- Một tiến trình `muse-run --serve` quản lý trọn vẹn 1 GPU MI50 theo mô hình xử lý tuần tự `B=1` (cờ `--batch-slots > 1` hiện chỉ mở cho `--vram-matrix`, phần batched decode `P11-04/05` tạm hoãn cho kịch bản single-agent).
+### 3.5. Phân tầng KV Session Cache L1/L2 và multi-slot (`ADR-0002`, `ADR-0005`)
+- Một tiến trình `muse-run --serve` giữ một bộ trọng số. `tools/serve.sh` mặc định S=3 ở 256K. Các kích thước khác và CLI trực tiếp mặc định S=1. Chế độ [P21](adr/ADR-0005-multi-request.md) hỗ trợ 2–3 phiên với KV và DFlash độc lập. Trước khi cấp L1, planner trừ KV bổ sung, dự phòng graph, bộ đệm verify và logits từng slot.
+- Gateway dùng một reader và một writer, định tuyến qua handle nội bộ. Luồng của từng slot giữ trạng thái qua nhiều lượt sở hữu cùng stream HIP. Scheduler gom các đoạn decode/verify đã sẵn sàng, gộp projection và LM head, tách attention theo vị trí và vùng KV. Phiên chờ ACK lâu nhường lượt cho phiên khác.
 - Tận dụng `~17,5 GiB` HBM2 dư ở cấu hình chuẩn bằng **L1 HBM2 Session Pool** (`--kv-cache-vram-mib`), quản lý chung bằng `SlabAllocator` 256-byte coalescing. Khi L1 đầy, block LRU tự động giáng cấp (demote) xuống **L2 Host RAM** (ưu tiên `PinnedHostPool` tối đa `2 GiB` zero-memcpy DMA, tự dự phòng về pageable `std::vector` + tùy chọn nén `lz4` khi tiết kiệm `>= 5%`).
 - `KvTransfer` gom nhiều block vào `KvBlockBatch` (tối đa 32 block/lô) và chạy kernel `kv_scatter_gather_planes_kernel` có xoay chunk theo `(plane * 7 + block * 13) % nchunks` để tránh hiện tượng HBM2 partition camping — đẩy tốc độ D2D lên `~726,75 GB/s` (khôi phục 8K trên L1 mất `~0,5 ms`, trên L2 RAM mất `~9,86 ms` tại `11,75 GB/s`, nhanh gấp `3,06×` cơ chế cũ).
 
@@ -124,7 +125,7 @@ Sau đợt tái cấu trúc làm sâu module (deep modules), toàn bộ logic l�
 | **Occupancy GEMM prefill (`P12`)** | Tile `64×64` XOR-swizzle ở **`84 VGPR` (`12 waves/CU`)**. | Triệt sạch `LDSBankConflict` (`8,18 → 0,00`), tăng `v_dot4` (`49,1% → 65,4%`) và `VALUBusy` (`77,3% → 85,6%`), giảm tổng GPU 32K xuống `1.270,7 ms` (`1,366×` nhanh hơn `llama.cpp`). | Bác bỏ `<= 64 VGPR` / `16 waves/CU` (`62 VGPR` chậm hơn: `841,15 ms` vs `802,25 ms`), `64×32_2×2` (`16,8 TOPS`) và `64×128`. |
 | **Attention ngữ cảnh dài (`P15`)** | FlashAttention-2 `TileQ=4` (`16 waves/CU`) + **Invariant Octave Segments (`Fa2Inv`)** cho `pos >= 16K`. | Giữ nguyên biên segment giữa decode `M=1` và verify `M<=16` (`105/105` bit-exact, `8/8 greedy_exact` ở 128K/256K), đẩy hybrid 256K từ `30,2 → 39,5 tok/s`, recall `9/9` ở 128K. | Bác bỏ register K/V prefetch (`VGPR 62→93`, chậm `533→616 µs` ở 128K) và `TileQ=8`. Giữ `--qk-int8` (`+3,2%`, KL `0,0124`) và `--sparse-prefill` (`+64–70%`, KL `0,026–0,096`) ở chế độ opt-in. |
 | **Lưu trữ `.mi50` & Khởi động (`ADR-0003`)** | Giữ `.mi50` v1 + 1 FD `pread()` 4 luồng + `O_DIRECT` + OpenSSL `EVP_sha256`. | GPU repack chỉ tốn `82 ms`; tối ưu I/O + SHA giảm nạp ấm từ `84,96 s → 6,76 s` (`12,6×`) và đọc lạnh `--direct-io` còn `9,93 s` (`92%` trần NVMe). | Tạm hoãn `.mi50` v2 để giữ tương thích artifact cho mức lợi chỉ `82 ms`. |
-| **KV Session Cache (`ADR-0002`)** | L1 HBM2 VRAM (`SlabAllocator` 256 B) + L2 Pinned RAM (`2 GiB`) + chế độ `native`, worker tuần tự `B=1`. | Khôi phục 8K trên L1 mất `0,50–0,57 ms` (`726,75 GB/s` D2D nhờ xoay chunk chống HBM2 partition camping), trên L2 mất `9,86 ms` (`11,75 GB/s`, `3,06×` nhanh hơn cũ). | Không bật `lz4` mặc định (hiếm khi nén `>= 5%` trên Q4 KV); tạm hoãn batched decode `P11-04/05`. |
+| **KV Session Cache (`ADR-0002`)** | L1 HBM2 VRAM (`SlabAllocator` 256 B) + L2 Pinned RAM (`2 GiB`) + chế độ `native`, 1–3 slot. | Khôi phục 8K trên L1 mất `0,50–0,57 ms` (`726,75 GB/s` D2D nhờ xoay chunk chống HBM2 partition camping), trên L2 mất `9,86 ms` (`11,75 GB/s`, `3,06×` nhanh hơn cũ). | Không bật `lz4` mặc định (hiếm khi nén `>= 5%` trên Q4 KV); tạm hoãn batched decode `P11-04/05`. |
 | **DFlash-2 Sampling (`ADR-0004`, `P20`)** | Giữ drafter W4A16/BF16 tách biệt target A8/LoRA; CLI/gateway giữ `--spec-draft-sampling off` mặc định, launcher 256K `tools/serve.sh` chọn `probabilistic` block 4. | Ở 256K kèm LoRA `mrfakename 0,75`, `Probabilistic 4` đạt `48,4 tok/s` và `Auto` đạt `39,3 tok/s` (vs target `27,4 tok/s`, `+43–77%`); `Sample-and-Match` khớp `640/640` ID target. | Bác bỏ bật mặc định `--draft-policy cost` (chậm hơn `adaptive` `+4,54%` trên prompt ngắn); giữ `off` trên CLI/gateway trực tiếp cho đến khi hoàn tất kiểm định phân phối holdout. |
 
 ---
@@ -254,7 +255,7 @@ Toàn bộ VRAM được cấp phát một lần trước khi chạy (không `hi
 | `POST /v1/chat/completions` | Có | Tương thích OpenAI SDK, SSE streaming, `stream_options.include_usage`, `tools` & `tool_choice` (`auto`/`none`/`required`/hàm cụ thể/`allowed_tools`), `stop` (tối đa 4 chuỗi), `response_format` (`text`/`json_object`/`json_schema`), `reasoning_effort`. |
 | `POST /v1/responses` | Có | OpenAI Responses API với `previous_response_id`, `store`, SSE (`response.created` → `response.in_progress` → `response.completed`/`incomplete`), `prompt_cache_key` (tự băm SHA-256 sang `pck_<32hex>` nếu dài > 128 hoặc có ký tự đặc biệt). |
 | `GET/DELETE /v1/responses/{id}`, `GET .../input_items`, `POST .../cancel` | Có (cách ly theo `workspace_id`) | Quản lý lịch sử và hủy phản hồi trong phạm vi workspace (LRU công bằng theo workspace, mặc định `1024` mục). |
-| `POST /v1/requests/{request_id}/cancel` | Có | Hủy request đang chạy bằng `SIGUSR1` tới `muse-run --serve`. |
+| `POST /v1/requests/{request_id}/cancel` | Có | Hủy riêng theo workspace và ID, dùng handle ở S>1. |
 | `GET /health`, `GET /metrics` (`?format=json`) | Công khai trên bind host | Trạng thái backend, Prometheus metrics hoặc JSON thống kê. |
 | `GET /`, `GET /dashboard` | Giao diện tĩnh HTML | Dashboard giám sát offline (`tools/dashboard.html`, không cần CDN/Node.js). |
 | `GET /dashboard/api/state`, `GET /dashboard/api/stream` | Có (lọc theo `workspace_id`) | Ảnh chụp JSON (50 request gần nhất, chỉ metadata — không lưu nội dung prompt/output) và luồng SSE cập nhật mỗi `0,5 s` (active) / `1,0 s` (idle), giới hạn tối đa `8` luồng đồng thời. |
@@ -262,7 +263,7 @@ Toàn bộ VRAM được cấp phát một lần trước khi chạy (không `hi
 ### 6.2. Các giới hạn an toàn và đồng bộ IPC
 - Kích thước body HTTP tối đa: **`16 MiB`**; độ sâu hàng đợi tối đa: **`32` request** (vượt ngưỡng trả `429`/`413` theo OpenAI error envelope `{"error": {"message", "type", "param", "code"}}`).
 - Header định danh phiên: `X-Session-Id`, trường `session_id` hoặc `prompt_cache_key` (1–128 ký tự ASCII `[A-Za-z0-9_-]`).
-- `tools/serve_backend.py` giao tiếp với tiến trình con `muse-run --serve` bằng JSONL một dòng/thông điệp qua `stdin`/`stdout`, đồng bộ hóa nghiêm ngặt `request_id` để chống trôi gói tin khi client ngắt kết nối hoặc khớp chuỗi `stop` kích hoạt `SIGUSR1`.
+- `tools/serve_backend.py` giao tiếp với tiến trình con `muse-run --serve` bằng JSONL một dòng/thông điệp qua `stdin`/`stdout`, kiểm tra `request_id` và tách ACK theo handle khi S>1. Chỉ S=1 sử dụng `SIGUSR1`.
 
 ---
 

@@ -465,6 +465,13 @@ class KvTransfer {
         copy_flat_device_host(src, dst, payload_bytes, false, true);
     }
 
+    // Caller serializes access on stream_ and passes the active slot's base.
+    void bind_target(void *device_kv) {
+        if (!device_kv)
+            throw std::invalid_argument("missing target KV");
+        device_kv_ = device_kv;
+    }
+
     void attach_assistant(void *device_kv, size_t kv_bytes) {
         if (!device_kv || kv_bytes != kAssistantTotalBytes)
             throw std::invalid_argument("invalid assistant KV ring buffer");
@@ -629,7 +636,7 @@ class KvTransfer {
     template <bool Restore>
     void launch_scatter_gather(bool local, void *flat_base, const KvBlockBatch &batch,
                                size_t planes, size_t tok_b) {
-        const size_t base_off = local ? 0 : ws_.kv_local_bytes;
+        const size_t base_off = local ? 0 : ws_.slot_local_bytes();
         const size_t dev_stride_b =
             local ? ws_.kv_local_per_layer_kv_bytes : ws_.kv_global_per_layer_kv_bytes;
         uint4 *dev_u4 = reinterpret_cast<uint4 *>(static_cast<uint8_t *>(device_kv_) + base_off);

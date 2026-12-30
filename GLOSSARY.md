@@ -26,3 +26,10 @@ Domain vocabulary and deepened architecture terms for `muse-glimmer-1.5-gfx906`.
 - **HipGraphSlot**: Shared RAII HIP Graph capture/replay/invalidation helper used by `MuseEngine` and `DFlashDrafter`.
 - **GenerationBackend**: Python gateway seam (`tools/serve_backend.py`) with two adapters: `MuseServeBackend` (subprocess adapter in production) and `InMemoryBackend` (fast test adapter).
 - **ExtraVramBudget**: Optional side-allocation budget (DMA staging, DFlash weights/taps, sparse scratch) folded into `WorkspacePlan::check_vram`.
+
+## Multi-request serving (P21)
+
+- **Active slot** holds one in-flight sequence, including target KV, assistant KV, prefix, sampler and rollback state. A parked session is a cached checkpoint.
+- **ServeMux** owns admission and JSONL routing for multiple concurrent HTTP requests. A fresh internal handle distinguishes successive uses of a slot.
+- **ServeTurn** tracks one native continuation and yields access to the shared HIP stream at prefill boundaries, verification dispatch and slow ACKs.
+- **Segment** describes contiguous rows of one sequence within a packed target forward. Positions and attention are local to the sequence.

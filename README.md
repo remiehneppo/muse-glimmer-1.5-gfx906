@@ -169,9 +169,10 @@ cmake --build build-native-hip -j"$(nproc)"
 ```bash
 unset HSA_OVERRIDE_GFX_VERSION
 
-# Recommended 256K preset (auto L1 VRAM up to 10 GiB + L2 RAM + DFlash-2 + Vision + RAS ECC preflight)
+# 256K preset with 3 concurrent slots (auto L1 VRAM up to 10 GiB + L2 RAM + DFlash-2 + Vision + RAS ECC preflight)
 tools/serve.sh --host 127.0.0.1 --context-size 256K
 
+# Use --batch-slots 1 for serial serving. Other context sizes default to one slot.
 # Or launch tools.server directly (no LoRA by default, greedy DFlash-2 adaptive)
 .venv/bin/python -m tools.server --allow-anonymous --host 127.0.0.1 --port 8000 \
   --capacity 32768 --chunk 512 --adaptive-split-k --kv-cache-vram-mib 4096 \

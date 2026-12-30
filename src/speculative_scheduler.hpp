@@ -2,6 +2,7 @@
 #include "plan.hpp"
 #include "spec_sampling.hpp"
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <bit>
 #include <chrono>
@@ -305,6 +306,7 @@ struct SpeculativeSchedulerConfig {
     bool cost_policy = false;
     DraftSampling sampling = DraftSampling::Off;
     DraftCosts *calibration = nullptr;
+    const std::atomic<int> *decoders = nullptr;
 };
 
 enum class SpeculativeStepKind { Standalone, Verify };
@@ -377,6 +379,12 @@ class SpeculativeScheduler {
 
         int max_block =
             !cfg_.adaptive_block || cfg_.cost_policy ? cfg_.draft_block : policy_.current_block();
+        // Keep the packed verify projection within the 16-row small-M
+        // kernels. Fixed blocks and forced replay retain their exact schedule.
+        if (cfg_.adaptive_block && !is_forced && cfg_.decoders) {
+            const int active = cfg_.decoders->load();
+            max_block = std::min(max_block, active >= 3 ? 4 : active == 2 ? 8 : 16);
+        }
         if (!is_forced && !cfg_.lookup && !cfg_.cost_policy) {
             // Preserve the original DFlash tail and capacity guards.
             if (rem_out <= 3)
@@ -448,6 +456,8 @@ class SpeculativeScheduler {
         }
         if (cfg_.adaptive_block && !cfg_.cost_policy &&
             step.choice.source != DraftSource::Lookup) {
+            if (cfg_.decoders && step.choice.block < policy_.block_size)
+                policy_.block_size = step.choice.block;
             policy_.observe(std::max(0, emitted - 1));
         }
         if (cfg_.cost_policy)

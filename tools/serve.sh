@@ -25,6 +25,7 @@ SEED="${MUSE_SEED:-906}"
 CAPACITY="${MUSE_CAPACITY:-262144}"                   # 256K tokens
 CHUNK="${MUSE_CHUNK:-512}"                            # Optimal FA2 TileK=64 + 64x64 GEMM
 MAX_TOKENS="${MUSE_MAX_TOKENS:-2048}"                 # Default per-turn generation cap
+unset BATCH_SLOTS  # CLI override, resolved after context normalization
 MAX_SESSIONS="${MUSE_MAX_SESSIONS:-3}"                # 3 cached subagent KV sessions
 KV_CACHE_VRAM_MIB="${MUSE_KV_CACHE_VRAM_MIB:-auto}"   # Auto up to 10240 MiB L1 HBM2
 KV_CACHE_VRAM_CAP_MIB=10240                           # Maximum snapshot cache budget
@@ -100,7 +101,8 @@ LoRA
   --no-lora                   Disable the adapter
 
 Sessions and KV cache
-  --max-sessions N            Cached sessions (default: 3, generation is serial)
+  --batch-slots N             Concurrent slots (1..3, default 3 at 256K, otherwise 1). Extra slots use L1 budget
+  --max-sessions N            Cached sessions (default: 3)
   --vram-mib N|auto           L1 cache in MiB (default: auto, up to 10240 MiB
                               in 256 MiB increments when sized automatically)
   --ram-mib N                 L2 cache in MiB (default: 24576, reserves 4096 MiB
@@ -134,7 +136,7 @@ Environment-only settings
 Environment defaults for CLI options
   MUSE_CAPACITY, MUSE_HOST, MUSE_PORT, MUSE_API_KEYS_FILE, MUSE_MAX_TOKENS, MUSE_TEMP,
   MUSE_TOP_K, MUSE_TOP_P, MUSE_SEED, MUSE_SPEC_DRAFT_SAMPLING, MUSE_DRAFT_BLOCK,
-  MUSE_ADAPTER, MUSE_ADAPTER_STRENGTH, MUSE_MAX_SESSIONS, MUSE_KV_CACHE_VRAM_MIB,
+  MUSE_ADAPTER, MUSE_ADAPTER_STRENGTH, MUSE_BATCH_SLOTS, MUSE_MAX_SESSIONS, MUSE_KV_CACHE_VRAM_MIB,
   MUSE_KV_CACHE_RAM_MIB, MUSE_KV_CHECKPOINT_TOKENS, MUSE_TRACE (1 enables),
   MUSE_FUSE_GATE_UP, MUSE_INV_SHIFT, MUSE_INV_COMPACT,
   MUSE_TRACE_FLAG, MUSE_LOG_FILE, MUSE_LOG_LEVEL
@@ -164,6 +166,7 @@ while [[ $# -gt 0 ]]; do
             fi
             CAPACITY="$2"; shift 2 ;;
         --max-tokens) require_arg "$@"; MAX_TOKENS="$2"; shift 2 ;;
+        --batch-slots) require_arg "$@"; BATCH_SLOTS="$2"; shift 2 ;;
         --max-sessions) require_arg "$@"; MAX_SESSIONS="$2"; shift 2 ;;
         --vram-mib) require_arg "$@"; KV_CACHE_VRAM_MIB="$2"; shift 2 ;;
         --ram-mib) require_arg "$@"; KV_CACHE_RAM_MIB="$2"; shift 2 ;;
@@ -213,6 +216,17 @@ else
 fi
 if (( CAPACITY < CHUNK || CAPACITY > 1048576 )); then
     echo "ERROR: context size must be between $CHUNK and 1048576 tokens." >&2
+    exit 2
+fi
+
+if (( CAPACITY == 262144 )); then
+    DEFAULT_SLOTS=3
+else
+    DEFAULT_SLOTS=1
+fi
+BATCH_SLOTS="${BATCH_SLOTS-${MUSE_BATCH_SLOTS:-$DEFAULT_SLOTS}}"
+if [[ ! "$BATCH_SLOTS" =~ ^[123]$ ]]; then
+    echo "ERROR: --batch-slots must be 1, 2, or 3." >&2
     exit 2
 fi
 
@@ -364,6 +378,7 @@ CMD=(
     --kv-mode q4
     --capacity "$CAPACITY"
     --chunk "$CHUNK"
+    --batch-slots "$BATCH_SLOTS"
     --spec-draft-sampling "$SPEC_DRAFT_SAMPLING"
     --temp "$TEMP" --top-k "$TOP_K" --top-p "$TOP_P" --seed "$SEED"
     --max-tokens "$MAX_TOKENS"
@@ -418,8 +433,8 @@ cat <<EOF
   Logs:          $LOG_FILE ($LOG_LEVEL), trace=$TRACE or touch $TRACE_FLAG
   Sampling:      temp=$TEMP top_k=$TOP_K top_p=$TOP_P seed=$SEED
   Vision:        $( [[ "$USE_VISION" -eq 1 ]] && echo "enabled" || echo "disabled" )
-  Sessions:      up to ${MAX_SESSIONS} cached sessions (serial generation)
-  VRAM Budget:   base~${BASE_VRAM_MIB} MiB + L1 cache ${KV_CACHE_VRAM_MIB} MiB = ~${TOTAL_NEEDED_VRAM_MIB} MiB
+  Sessions:      up to ${MAX_SESSIONS} cached sessions (${BATCH_SLOTS} active slots)
+  VRAM Budget:   base~${BASE_VRAM_MIB} MiB + extra slots and L1 cache ${KV_CACHE_VRAM_MIB} MiB = ~${TOTAL_NEEDED_VRAM_MIB} MiB
   L2 RAM Cache:  ${KV_CACHE_RAM_MIB} MiB (2 GiB pinned zero-memcpy DMA + pageable overflow)
   Checkpoints:   every ${KV_CACHE_CHECKPOINT_TOKENS} tokens (+ end-of-turn & session-switch snapshot)
   DFlash-2:      $( [[ "$USE_ASSISTANT" -eq 1 ]] && echo "sampling=${SPEC_DRAFT_SAMPLING} (block=${DRAFT_BLOCK})" || echo "disabled" )

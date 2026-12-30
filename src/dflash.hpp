@@ -8,6 +8,7 @@
 #include "weight_upload.hpp"
 #include <algorithm>
 #include <cmath>
+#include <span>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -71,9 +72,12 @@ public:
     DFlashDrafter(const std::string &assistant_path, const uint32_t *target_embed_codes,
                   const Params *target_embed_meta, const uint32_t *target_lm_head_codes,
                   const Params *target_lm_head_meta, hipStream_t stream,
-                  bool verify_tensor_sha = true)
+                  bool verify_tensor_sha = true, int batch_slots = 1)
         : embed_codes_(target_embed_codes), embed_meta_(target_embed_meta),
           lm_head_codes_(target_lm_head_codes), lm_head_meta_(target_lm_head_meta) {
+        if (batch_slots < 1 || batch_slots > 8)
+            throw std::invalid_argument("invalid assistant slot count");
+        slots_.resize(size_t(batch_slots));
         if (!embed_codes_ || !embed_meta_ || !lm_head_codes_ || !lm_head_meta_)
             throw std::invalid_argument("DFlashDrafter requires valid shared target embed/lm_head pointers");
 
@@ -210,17 +214,13 @@ public:
         // Allocate SWA-2048 BF16 KV ring cache (40 MB total).
         size_t ring_elems = size_t(kWindow) * kKvDim;
         kv_bytes_ = size_t(kNumLayers) * 2u * ring_elems * sizeof(uint16_t);
-        d_kv_cache_.allocate(kv_bytes_);
-        auto *kv_base = d_kv_cache_.as<uint16_t>();
-        for (int i = 0; i < kNumLayers; ++i) {
-            layers_[i].k_ring = kv_base + (size_t(i) * 2u + 0u) * ring_elems;
-            layers_[i].v_ring = kv_base + (size_t(i) * 2u + 1u) * ring_elems;
-        }
+        d_kv_cache_.allocate(kv_bytes_ * slots_.size());
+        bind_slot(0);
 
         allocate_scratch();
         hipLaunchKernelGGL(dflash_init_rope_freq, dim3(1), dim3(64), 0, stream, d_rope_freq_,
                            kRopeTheta);
-        h_state_.allocate(2u * sizeof(int32_t));
+        h_state_.allocate(slots_.size() * 2u * sizeof(int32_t));
         HIP(hipStreamSynchronize(stream));
     }
 
@@ -228,22 +228,33 @@ public:
     DFlashDrafter &operator=(const DFlashDrafter &) = delete;
     ~DFlashDrafter() = default;
 
-    void reset() { ctx_len_ = 0; }
-    int ctx_len() const { return ctx_len_; }
+    void reset() { slots_[active_slot_].ctx_len = 0; }
+    int ctx_len() const { return slots_[active_slot_].ctx_len; }
     void set_ctx_len(int n) {
         if (n < 0)
             throw std::invalid_argument("assistant ctx_len must be non-negative");
-        ctx_len_ = n;
+        slots_[active_slot_].ctx_len = n;
     }
-    void *kv_cache_dev() { return d_kv_cache_.ptr; }
-    const void *kv_cache_dev() const { return d_kv_cache_.ptr; }
+    void bind_slot(int id) {
+        if (id < 0 || size_t(id) >= slots_.size())
+            throw std::out_of_range("invalid assistant slot");
+        active_slot_ = size_t(id);
+        auto *base = static_cast<uint16_t *>(kv_cache_dev());
+        constexpr size_t plane = size_t(kWindow) * kKvDim;
+        for (int i = 0; i < kNumLayers; ++i) {
+            layers_[i].k_ring = base + size_t(i) * 2u * plane;
+            layers_[i].v_ring = layers_[i].k_ring + plane;
+        }
+    }
+    void *kv_cache_dev() { return d_kv_cache_.as<char>() + active_slot_ * kv_bytes_; }
+    const void *kv_cache_dev() const { return d_kv_cache_.as<char>() + active_slot_ * kv_bytes_; }
     size_t kv_cache_bytes() const { return kv_bytes_; }
     std::string revision() const { return kAssistantRevision; }
-    size_t vram_bytes() const { return weights_bytes_ + kv_bytes_ + scratch_bytes_; }
-    SpecSamples *samples() { return d_samples_; }
-    const int32_t *draft_out_dev() const { return d_draft_out_; }
-    int graph_captures() const { return graph_captures_; }
-    int graph_replays() const { return graph_replays_; }
+    size_t vram_bytes() const { return weights_bytes_ + kv_bytes_ * slots_.size() + scratch_bytes_; }
+    SpecSamples *samples() { return d_samples_ + active_slot_; }
+    const int32_t *draft_out_dev() const { return draft_result(); }
+    int graph_captures() const { return slots_[active_slot_].graph_captures_; }
+    int graph_replays() const { return slots_[active_slot_].graph_replays_; }
     void set_graph_enabled(bool enabled) {
         if (!enabled)
             destroy_graphs();
@@ -267,7 +278,7 @@ public:
             hipLaunchKernelGGL(dflash_rmsnorm_bf16_kernel, dim3(batch), dim3(256), 0, stream, d_h_,
                                hidden_norm_, unsigned(kHidden), kRmsEps, d_ctx_h_);
             constexpr size_t kGroupsHidden = kHidden / 256;
-            LayerTrace timing(stream, "draft_commit", ctx_len_, batch, kNumLayers);
+            LayerTrace timing(stream, "draft_commit", slots_[active_slot_].ctx_len, batch, kNumLayers);
             for (int i = 0; i < kNumLayers; ++i) {
                 const auto &L = layers_[i];
                 const uint32_t *kv_codes = L.qkv_codes + size_t(kQDim) * kGroupsHidden * 32u;
@@ -277,15 +288,15 @@ public:
                     kHidden, d_qkv_, 2u * kKvDim);
                 hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_head_norm_rope_bf16_kernel<true>),
                                    dim3(kKvHeads, batch), dim3(64), 0, stream, d_qkv_, L.k_norm,
-                                   unsigned(kKvHeads), ctx_len_, kWindow, kRmsEps, kRopeTheta,
+                                   unsigned(kKvHeads), slots_[active_slot_].ctx_len, kWindow, kRmsEps, kRopeTheta,
                                    L.k_ring, unsigned(2 * kKvDim), nullptr, d_rope_freq_);
                 hipLaunchKernelGGL(dflash_commit_v_ring_bf16_kernel, dim3(kKvHeads, batch),
                                    dim3(64), 0, stream, d_qkv_ + kKvDim, unsigned(kKvHeads),
-                                   ctx_len_, kWindow, L.v_ring, unsigned(2 * kKvDim));
+                                   slots_[active_slot_].ctx_len, kWindow, L.v_ring, unsigned(2 * kKvDim));
                 timing.completed(i);
             }
             timing.finish();
-            ctx_len_ += batch;
+            slots_[active_slot_].ctx_len += batch;
         }
 
         if (elapsed_ms) {
@@ -297,17 +308,77 @@ public:
         }
     }
 
+    // Keep attention and convolutions local to each proposal. The normalized
+    // hidden rows survive the ticket rotation in their slot's verify storage.
+    void prepare_head(hipStream_t stream, int anchor, int block, uint16_t *dst) {
+        const int splits = dflash_attn_splits(std::min(ctx_len(), kWindow) + block);
+        auto *hs = h_state_.as<int32_t>() + active_slot_ * 2u;
+        hs[0] = anchor;
+        hs[1] = ctx_len();
+        HIP(hipMemcpyAsync(d_state_, hs, 2 * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        auto body = [&] { enqueue_draft_fwd(stream, block, splits); };
+        auto &slot = slots_[active_slot_];
+        auto &graph = slot.graphs[block_index(block)][split_index(splits)].fwd;
+        if (!graph_enabled_ || graph_failed_ || InferenceTrace::current) {
+            body();
+        } else if ((!graph.valid() && !capture_graph(stream, graph, body)) || !graph.launch(stream)) {
+            graph_failed_ = true;
+            body();
+        } else {
+            ++slot.graph_replays_;
+        }
+        HIP(hipMemcpyAsync(dst, d_h_norm_ + kHidden, size_t(block - 1) * kHidden * sizeof(uint16_t),
+                           hipMemcpyDeviceToDevice, stream));
+    }
+
+    struct Head {
+        int slot, anchor, block;
+        bool probabilistic;
+        const uint16_t *hidden;
+        int32_t *verify_ids;
+        bool packed = false;
+    };
+
+    void project_heads(hipStream_t stream, std::span<Head *> heads) {
+        // The existing head scratch fits 15 real rows. Split bigger groups
+        // on proposal boundaries so no selector shares another slot's logits.
+        while (!heads.empty()) {
+            size_t count = 0;
+            int rows = 0;
+            for (auto *h : heads) {
+                if (rows + h->block > kMaxBlock) break;
+                HIP(hipMemcpyAsync(d_h_norm_ + (rows + 1) * kHidden, h->hidden,
+                                   size_t(h->block - 1) * kHidden * sizeof(uint16_t),
+                                   hipMemcpyDeviceToDevice, stream));
+                rows += h->block - 1;
+                ++count;
+            }
+            if (!count) throw std::invalid_argument("oversized DFlash head");
+            enqueue_draft_head(stream, rows + 1);
+            int first = 0;
+            for (auto *h : heads.first(count)) {
+                enqueue_draft_sel(stream, h->block, h->anchor, nullptr, h->probabilistic, first, h->slot);
+                hipLaunchKernelGGL(dflash_pack_verify_ids_kernel, dim3(1), dim3(64), 0,
+                                   stream, h->anchor, d_draft_out_ + h->slot * (kMaxBlock - 1),
+                                   h->block, h->verify_ids);
+                h->packed = count > 1;
+                first += h->block - 1;
+            }
+            heads = heads.subspan(count);
+        }
+    }
+
     void draft_block_async(hipStream_t stream, int anchor_token, int block_size,
                            DFlashTimingEvents *events = nullptr, bool probabilistic = false) {
         int bidx = block_index(block_size);
-        int ctx_count = std::min(ctx_len_, kWindow);
+        int ctx_count = std::min(slots_[active_slot_].ctx_len, kWindow);
         int splits = dflash_attn_splits(ctx_count + block_size);
         int sidx = split_index(splits);
 
-        auto *hs = h_state_.as<int32_t>();
+        auto *hs = h_state_.as<int32_t>() + active_slot_ * 2u;
         hs[0] = int32_t(anchor_token);
-        hs[1] = int32_t(ctx_len_);
-        HIP(hipMemcpyAsync(d_state_, h_state_.ptr, 2u * sizeof(int32_t), hipMemcpyHostToDevice,
+        hs[1] = int32_t(slots_[active_slot_].ctx_len);
+        HIP(hipMemcpyAsync(d_state_, hs, 2u * sizeof(int32_t), hipMemcpyHostToDevice,
                            stream));
 
         auto enqueue_eager = [&]() {
@@ -325,7 +396,7 @@ public:
         };
 
         if (graph_enabled_ && !graph_failed_ && !InferenceTrace::current) {
-            GraphSlot &slot = graphs_[bidx][sidx + (probabilistic ? 3 : 0)];
+            GraphSlot &slot = slots_[active_slot_].graphs[bidx][sidx + (probabilistic ? 3 : 0)];
             if (!events) {
                 if (!slot.full.valid() && !capture_graph(stream, slot.full, [&]() {
                         enqueue_draft_fwd(stream, block_size, splits);
@@ -341,7 +412,7 @@ public:
                     enqueue_eager();
                     return;
                 }
-                ++graph_replays_;
+                ++slots_[active_slot_].graph_replays_;
                 return;
             }
             if ((!slot.fwd.valid() && !capture_graph(stream, slot.fwd, [&]() {
@@ -368,7 +439,7 @@ public:
                 return;
             }
             HIP(hipEventRecord(events->ev_sel.handle, stream));
-            ++graph_replays_;
+            ++slots_[active_slot_].graph_replays_;
             return;
         }
 
@@ -383,7 +454,7 @@ public:
             DFlashTimingEvents evs;
             draft_block_async(stream, anchor_token, block_size, timing ? &evs : nullptr);
             std::vector<int32_t> h_draft(size_t(slots), 0);
-            HIP(hipMemcpyAsync(h_draft.data(), d_draft_out_, size_t(slots) * sizeof(int32_t),
+            HIP(hipMemcpyAsync(h_draft.data(), draft_result(), size_t(slots) * sizeof(int32_t),
                                hipMemcpyDeviceToHost, stream));
             HIP(hipStreamSynchronize(stream));
             if (timing) {
@@ -412,7 +483,7 @@ public:
         trace->block_size = block_size;
         trace->layers.assign(kNumLayers, {});
         enqueue_draft_body<false>(
-            stream, block_size, ctx_len_, nullptr, 0,
+            stream, block_size, slots_[active_slot_].ctx_len, nullptr, 0,
             [&]() { trace->embed = copy_bf16_as_f32(stream, d_h_, size_t(block_size) * kHidden); },
             [&](int i) {
                 trace->layers[size_t(i)] =
@@ -431,7 +502,7 @@ public:
             HIP(hipEventRecord(ev_sel.handle, stream));
 
         std::vector<int32_t> h_draft(size_t(slots), 0);
-        HIP(hipMemcpyAsync(h_draft.data(), d_draft_out_, size_t(slots) * sizeof(int32_t),
+        HIP(hipMemcpyAsync(h_draft.data(), draft_result(), size_t(slots) * sizeof(int32_t),
                            hipMemcpyDeviceToHost, stream));
         HIP(hipStreamSynchronize(stream));
 
@@ -507,15 +578,19 @@ private:
     Buffer d_kv_cache_;
     Buffer d_scratch_;
     PinnedBuffer h_state_;
-    GraphSlot graphs_[3][6]{};
+    struct Slot {
+        int ctx_len = 0;
+        GraphSlot graphs[3][6]{};
+        int graph_captures_ = 0;
+        int graph_replays_ = 0;
+    };
+    std::vector<Slot> slots_;
+    size_t active_slot_ = 0;
     bool graph_enabled_ = true;
     bool graph_failed_ = false;
-    int graph_captures_ = 0;
-    int graph_replays_ = 0;
     size_t weights_bytes_ = 0;
     size_t kv_bytes_ = 0;
     size_t scratch_bytes_ = 0;
-    int ctx_len_ = 0;
 
     static int block_index(int block_size) {
         if (block_size == 4)
@@ -536,14 +611,13 @@ private:
     }
 
     void destroy_graphs() {
-        for (int b = 0; b < 3; ++b) {
-            for (int s = 0; s < 6; ++s) {
-                auto &g = graphs_[b][s];
-                g.full.reset();
-                g.fwd.reset();
-                g.sel.reset();
-            }
-        }
+        for (auto &slot : slots_)
+            for (auto &row : slot.graphs)
+                for (auto &g : row) {
+                    g.full.reset();
+                    g.fwd.reset();
+                    g.sel.reset();
+                }
     }
 
     template <typename Fn>
@@ -553,7 +627,7 @@ private:
             graph_failed_ = true;
             return false;
         }
-        ++graph_captures_;
+        ++slots_[active_slot_].graph_captures_;
         return true;
     }
 
@@ -572,7 +646,7 @@ private:
             on_embed();
 
         float attn_scale = 1.0f / std::sqrt(float(kHeadDim));
-        LayerTrace timing(stream, "draft", ctx_len_, block_size, kNumLayers);
+        LayerTrace timing(stream, "draft", slots_[active_slot_].ctx_len, block_size, kNumLayers);
         for (int i = 0; i < kNumLayers; ++i) {
             const auto &L = layers_[i];
             hipLaunchKernelGGL(dflash_rmsnorm_bf16_kernel, dim3(block_size), dim3(256), 0, stream,
@@ -661,13 +735,15 @@ private:
     }
 
     void enqueue_draft_sel(hipStream_t stream, int block_size, int32_t anchor_token = 0,
-                           const int32_t *d_anchor = nullptr, bool probabilistic = false) {
+                           const int32_t *d_anchor = nullptr, bool probabilistic = false,
+                           int first = 0, int output_slot = -1) {
+        const size_t slot = output_slot < 0 ? active_slot_ : size_t(output_slot);
         int slots = block_size - 1;
-        const uint16_t *pred_h = d_h_norm_ + kHidden;
+        const uint16_t *pred_h = d_h_norm_ + (first + 1) * kHidden;
         launch_bf16_linear<true>(stream, sel_proj_, pred_h, kHidden, unsigned(slots), kSelectorRank,
                                  kHidden, d_h_sel_, kSelectorRank);
         hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_topk_stage1_kernel<kSelectorTopK>),
-                           dim3(kTopkChunks, slots), dim3(256), 0, stream, d_logits_,
+                           dim3(kTopkChunks, slots), dim3(256), 0, stream, d_logits_ + size_t(first) * kVocab,
                            unsigned(kVocab), d_topk_vals_, d_topk_ids_);
         hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_topk_stage2_merge_kernel<kSelectorTopK>),
                            dim3(slots), dim3(256), 0, stream, d_topk_vals_, d_topk_ids_,
@@ -675,8 +751,8 @@ private:
         hipLaunchKernelGGL(HIP_KERNEL_NAME(dflash_selector_walk_kernel<kSelectorTopK>),
                            dim3(1), dim3(256), 0, stream, d_cand_ids_, d_unary_logits_,
                            unsigned(slots), anchor_token, d_h_sel_, sel_pred_, sel_succ_,
-                           unsigned(kSelectorRank), d_draft_out_, d_anchor,
-                           probabilistic ? d_samples_ : nullptr);
+                           unsigned(kSelectorRank), d_draft_out_ + slot * (kMaxBlock - 1), d_anchor,
+                           probabilistic ? d_samples_ + slot : nullptr);
     }
 
     uint16_t *d_h_ = nullptr;
@@ -705,6 +781,10 @@ private:
     int32_t *d_state_ = nullptr;
     SpecSamples *d_samples_ = nullptr;
     double *d_rope_freq_ = nullptr;
+
+    int32_t *draft_result() const {
+        return d_draft_out_ + active_slot_ * (kMaxBlock - 1);
+    }
 
     void allocate_scratch() {
         size_t off = 0;
@@ -740,8 +820,9 @@ private:
         size_t o_cids = alloc(size_t(kMaxBlock - 1) * kSelectorTopK * sizeof(int32_t));
         size_t o_ul = alloc(size_t(kMaxBlock - 1) * kSelectorTopK * sizeof(float));
         size_t o_ids = alloc(size_t(kMaxBlock) * sizeof(int32_t));
-        size_t o_dout = alloc(size_t(kMaxBlock - 1) * sizeof(int32_t));
-        size_t o_samples = alloc(sizeof(SpecSamples));
+        // Proposals and per-row RNG cursors survive a yield to another slot.
+        size_t o_dout = alloc(slots_.size() * size_t(kMaxBlock - 1) * sizeof(int32_t));
+        size_t o_samples = alloc(slots_.size() * sizeof(SpecSamples));
         size_t o_state = alloc(2u * sizeof(int32_t));
         size_t o_rope = alloc(64u * sizeof(double));
 

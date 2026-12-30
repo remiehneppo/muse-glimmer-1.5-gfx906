@@ -95,7 +95,16 @@ class LauncherTests(unittest.TestCase):
             self.assertNotIn("--allow-anonymous", result.stdout)
             self.assertIn("--kv-cache-ram-mib 2048", result.stdout)
             self.assertIn("--capacity 262144 ", result.stdout)
+            self.assertIn("--batch-slots 3 ", result.stdout)
+            self.assertIn("--batch-slots 1 ", launch("--batch-slots", "1").stdout)
+            self.assertEqual(launch("--batch-slots", "4").returncode, 2)
+            env["MUSE_BATCH_SLOTS"] = "2"
+            self.assertIn("--batch-slots 2 ", launch().stdout)
+            self.assertIn("--batch-slots 1 ", launch("--batch-slots", "1").stdout)
+            del env["MUSE_BATCH_SLOTS"]
             env["MUSE_CAPACITY"] = "32k"
+            self.assertIn("--batch-slots 1 ", launch().stdout)
+            self.assertIn("--batch-slots 3 ", launch("--context-size", "256K").stdout)
             self.assertIn("--capacity 32768 ", launch().stdout)
             for flag, value, tokens in (
                 ("--context-size", "128K", 131072),

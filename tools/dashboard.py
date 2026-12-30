@@ -177,7 +177,14 @@ class DashboardTelemetry:
                     r for r in raw_recent if r.get("workspace_id") == workspace_id
                 ]
             recent = raw_recent[:50]
+        slots = {}
+        if metrics.get("batch_slots", 1) > 1:
+            slots["active_slots"] = [
+                snap for snap in backend.active_snapshots()
+                if workspace_id is None or snap["workspace_id"] == workspace_id
+            ]
         return {
+            **slots,
             "ts": now_epoch,
             "model_name": model_name,
             "health": backend.health(responses_in_ram),

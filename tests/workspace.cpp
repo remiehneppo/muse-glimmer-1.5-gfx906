@@ -203,6 +203,54 @@ int main() {
         assert(w_ext.total_required_bytes() == w_base.total_required_bytes() + extra.total());
     }
 
+    // P21 serves three independent contexts within the original L1 envelope.
+    for (auto mode : {KvMode::GlobalQ4, KvMode::Fp16}) {
+        for (bool assistant : {false, true}) {
+            const Plan plan(262144, 512);
+            const ExtraVramBudget extra{64ULL << 20, assistant ? 1900ULL << 20 : 0};
+            const size_t l1 = 10240ULL << 20;
+            auto serve = [&](int slots, size_t bytes) {
+                return WorkspacePlan::create_serve(plan, weights, mode, 256ULL << 20, slots, bytes, extra);
+            };
+            const auto one = serve(1, l1);
+            assert(one.kv_cache_vram_bytes == l1);
+            assert(serve(1, 0).kv_cache_vram_bytes == 0);
+            if (mode == KvMode::GlobalQ4)
+                assert(one.kv_total_bytes == (2275ULL << 19));
+            for (int n : {2, 3}) {
+                const auto multi = serve(n, l1);
+                assert(multi.total_required_bytes() == one.total_required_bytes());
+                assert(multi.off_slot_logits >= one.scratch_bytes);
+                assert(multi.off_slot_logits + size_t(n) * vocab * sizeof(float) <= multi.scratch_bytes);
+                assert(multi.off_rng_state + size_t(n) * sizeof(uint64_t) <= multi.off_decode_pos);
+                assert(multi.off_decode_pos + size_t(n) * sizeof(int32_t) <= multi.off_decode_tok);
+                assert(multi.off_decode_tok + size_t(n) * sizeof(int32_t) <= multi.off_rope_freq);
+                assert(multi.slot_local_bytes() == one.kv_local_bytes);
+                for (int slot = 0; slot < n; ++slot) {
+                    assert(multi.slot_offset(slot) == size_t(slot) * one.kv_total_bytes);
+                    assert(multi.slot_offset(slot) + multi.slot_local_bytes() + one.kv_global_bytes
+                           <= multi.kv_total_bytes);
+                }
+                for (int invalid : {-1, n}) {
+                    bool bad = false;
+                    try { (void)multi.slot_offset(invalid); }
+                    catch (const std::out_of_range &) { bad = true; }
+                    assert(bad);
+                }
+                const auto debit = l1 - multi.kv_cache_vram_bytes;
+                assert(debit >= size_t(n - 1) *
+                       (one.kv_total_bytes + (assistant ? 40ULL << 20 : 0)));
+                assert(serve(n, debit).kv_cache_vram_bytes == 0);
+                for (size_t insufficient : {size_t(0), debit - WorkspacePlan::kAlign}) {
+                    bool refused = false;
+                    try { (void)serve(n, insufficient); }
+                    catch (const std::invalid_argument &) { refused = true; }
+                    assert(refused);
+                }
+            }
+        }
+    }
+
     // Overflow arithmetic rejection
     bool overflow_caught = false;
     try {

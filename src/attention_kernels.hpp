@@ -110,13 +110,13 @@ __global__ void qkv_norm_rope_kv_write(const float *qkvg, float *q_out, __half *
                                       local, rope_freq);
 }
 
-// Device-position M=1 decode variant for HIP Graph capture across steps.
+// Device-position decode/verify variant for HIP Graph capture across steps.
 __global__ void qkv_norm_rope_kv_write_devpos(const float *qkvg, float *q_out, __half *k_cache,
                                               __half *v_cache, const int32_t *d_pos,
                                               const double *rope_freq, int slots, bool local) {
-    if (blockIdx.y != 0 || threadIdx.x >= 64)
+    if (threadIdx.x >= 64)
         return;
-    qkv_norm_rope_kv_write_impl<true>(qkvg, q_out, k_cache, v_cache, *d_pos, 0, slots, local,
+    qkv_norm_rope_kv_write_impl<true>(qkvg, q_out, k_cache, v_cache, *d_pos + int(blockIdx.y), int(blockIdx.y), slots, local,
                                       rope_freq);
 }
 

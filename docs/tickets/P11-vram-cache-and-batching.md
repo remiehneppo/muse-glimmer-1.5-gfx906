@@ -58,6 +58,8 @@ Phụ thuộc: P11-01
 
 Phụ thuộc: P11-03, P11-04
 
-- [ ] Nâng cấp vòng điều phối `--serve` trong `src/muse_run.hip.cpp` thành bộ lập lịch liên tục nhiều slot, xen kẽ chunk prefill mới giữa các bước decode batch.
-- [ ] Cập nhật `tools/server.py` đẩy đồng thời tối đa `S` request không khóa tuần tự một `asyncio.Lock` cho toàn GPU, bảo đảm khóa `PrefixKey::workspace` và hủy đơn lẻ qua `request_id`.
+- [x] Nâng cấp vòng điều phối `--serve` trong `src/muse_run.hip.cpp` thành bộ lập lịch liên tục nhiều slot, xen kẽ chunk prefill mới giữa các bước decode batch.
+- [x] Cập nhật `tools/server.py` đẩy đồng thời tối đa `S` request không khóa tuần tự một `asyncio.Lock` cho toàn GPU, bảo đảm khóa `PrefixKey::workspace` và hủy đơn lẻ qua `request_id`.
 - [ ] Chạy `tests/test_server.py`, kiểm tra cách ly multi-workspace và đo `tools/bench_agent.py` với `4–32` phiên xác nhận giảm `> 70%` độ trễ hàng đợi `p50`.
+
+Bằng chứng: [P21](P21-multi-request.md) đã kiểm tra S=2..3 qua gateway với attention tách đoạn. Cổng B=4..8 và chỉ tiêu queue của P11 còn mở.

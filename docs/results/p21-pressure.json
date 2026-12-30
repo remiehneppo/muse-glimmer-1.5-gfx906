@@ -1,0 +1,162 @@
+{
+  "3": {
+    "serial": {
+      "runs": 1,
+      "requests": 3,
+      "queue_ms": 893.66,
+      "queued_to_first_token_ms": 1294.49,
+      "wall_ms": 1736.626,
+      "cached_tokens": 0,
+      "prompt_tokens": 170,
+      "completion_tokens": 32,
+      "decode_tok_s": 62.89,
+      "total_tok_s": 36.46,
+      "peak_vram_mib": 31090
+    },
+    "multi": {
+      "runs": 1,
+      "requests": 3,
+      "queue_ms": 0.23,
+      "queued_to_first_token_ms": 1079.655,
+      "wall_ms": 2186.79,
+      "cached_tokens": 0,
+      "prompt_tokens": 170,
+      "completion_tokens": 32,
+      "decode_tok_s": 29.48,
+      "total_tok_s": 41.682,
+      "peak_vram_mib": 30844
+    },
+    "throughput_ratio": 1.1432,
+    "queue_reduction_pct": 99.974,
+    "queue_gate": null,
+    "throughput_gate": null
+  },
+  "4": {
+    "serial": {
+      "runs": 1,
+      "requests": 4,
+      "queue_ms": 1308.255,
+      "queued_to_first_token_ms": 1709.132,
+      "wall_ms": 2061.861,
+      "cached_tokens": 0.0,
+      "prompt_tokens": 170.0,
+      "completion_tokens": 32.0,
+      "decode_tok_s": 68.065,
+      "total_tok_s": 39.088,
+      "peak_vram_mib": 31090
+    },
+    "multi": {
+      "runs": 1,
+      "requests": 4,
+      "queue_ms": 0.215,
+      "queued_to_first_token_ms": 1165.398,
+      "wall_ms": 2624.0925,
+      "cached_tokens": 0.0,
+      "prompt_tokens": 170.0,
+      "completion_tokens": 32.0,
+      "decode_tok_s": 21.62,
+      "total_tok_s": 42.266,
+      "peak_vram_mib": 30844
+    },
+    "throughput_ratio": 1.0813,
+    "queue_reduction_pct": 99.984,
+    "queue_gate": true,
+    "throughput_gate": null
+  },
+  "8": {
+    "serial": {
+      "runs": 1,
+      "requests": 8,
+      "queue_ms": 2482.135,
+      "queued_to_first_token_ms": 2884.37,
+      "wall_ms": 3229.406,
+      "cached_tokens": 0.0,
+      "prompt_tokens": 170.0,
+      "completion_tokens": 32.0,
+      "decode_tok_s": 110.175,
+      "total_tok_s": 42.892,
+      "peak_vram_mib": 31090
+    },
+    "multi": {
+      "runs": 1,
+      "requests": 8,
+      "queue_ms": 2149.895,
+      "queued_to_first_token_ms": 2800.1405,
+      "wall_ms": 4143.0785,
+      "cached_tokens": 0.0,
+      "prompt_tokens": 170.0,
+      "completion_tokens": 32.0,
+      "decode_tok_s": 25.965,
+      "total_tok_s": 44.129,
+      "peak_vram_mib": 30844
+    },
+    "throughput_ratio": 1.0288,
+    "queue_reduction_pct": 13.385,
+    "queue_gate": false,
+    "throughput_gate": null
+  },
+  "16": {
+    "serial": {
+      "runs": 1,
+      "requests": 16,
+      "queue_ms": 5111.835,
+      "queued_to_first_token_ms": 5513.2545,
+      "wall_ms": 5954.286,
+      "cached_tokens": 0.0,
+      "prompt_tokens": 170.0,
+      "completion_tokens": 32.0,
+      "decode_tok_s": 134.425,
+      "total_tok_s": 45.279,
+      "peak_vram_mib": 31090
+    },
+    "multi": {
+      "runs": 1,
+      "requests": 16,
+      "queue_ms": 4369.27,
+      "queued_to_first_token_ms": 5375.452,
+      "wall_ms": 6932.0465,
+      "cached_tokens": 0.0,
+      "prompt_tokens": 170.0,
+      "completion_tokens": 32.0,
+      "decode_tok_s": 22.235,
+      "total_tok_s": 45.533,
+      "peak_vram_mib": 30846
+    },
+    "throughput_ratio": 1.0056,
+    "queue_reduction_pct": 14.526,
+    "queue_gate": false,
+    "throughput_gate": null
+  },
+  "32": {
+    "serial": {
+      "runs": 1,
+      "requests": 32,
+      "queue_ms": 10576.38,
+      "queued_to_first_token_ms": 10981.27,
+      "wall_ms": 11334.9345,
+      "cached_tokens": 0.0,
+      "prompt_tokens": 170.0,
+      "completion_tokens": 32.0,
+      "decode_tok_s": 134.175,
+      "total_tok_s": 47.378,
+      "peak_vram_mib": 31090
+    },
+    "multi": {
+      "runs": 1,
+      "requests": 32,
+      "queue_ms": 10296.365,
+      "queued_to_first_token_ms": 10795.8355,
+      "wall_ms": 12485.521,
+      "cached_tokens": 0.0,
+      "prompt_tokens": 170.0,
+      "completion_tokens": 32.0,
+      "decode_tok_s": 20.385,
+      "total_tok_s": 46.492,
+      "peak_vram_mib": 30846
+    },
+    "throughput_ratio": 0.9813,
+    "queue_reduction_pct": 2.648,
+    "queue_gate": false,
+    "throughput_gate": null
+  }
+}

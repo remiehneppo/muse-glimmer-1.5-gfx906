@@ -413,7 +413,74 @@ Các trường tuỳ chọn trong yêu cầu JSONL:
 - `trace_layers`: bật/tắt ghi nhận thời gian GPU từng layer cho request hiện tại.
 - `rgb_frames`: chuỗi hex dữ liệu khung ảnh RGB đóng khung gửi kèm prompt khi bật `--vision`.
 
-Khi `stream: true`, `stdout` phát từng dòng `{"token": <id>, "request_id": "..."}` và kết thúc bằng 1 bản ghi JSON tổng kết chứa `out_ids`, `ttft_ms`, `prefill_tokens_run`, `cached_tokens`, `decode_tok_s`, `vram_hits`, `ram_hits`, `dflash_*` (nếu bật `--assistant`). Gửi tín hiệu `SIGUSR1` tới PID `muse-run` để hủy lượt đang chạy một cách an toàn mà không làm lệch luồng JSONL.
+Khi `stream: true`, `stdout` phát từng dòng `{"token": <id>, "request_id": "..."}` và kết thúc bằng 1 bản ghi JSON tổng kết chứa `out_ids`, `ttft_ms`, `prefill_tokens_run`, `cached_tokens`, `decode_tok_s`, `vram_hits`, `ram_hits`, `dflash_*` (nếu bật `--assistant`). Riêng S=1, gửi tín hiệu `SIGUSR1` tới PID `muse-run` để hủy lượt đang chạy một cách an toàn mà không làm lệch luồng JSONL.
+
+### Chế độ đa phiên P21 trên một MI50
+
+Chọn một trong hai lệnh ở thời điểm khởi động. Chờ `active_slots` và `queued_requests` về 0 trước khi dừng tiến trình để đổi cấu hình. Khởi động lại sẽ xóa checkpoint trong RAM và VRAM.
+
+```bash
+./tools/serve.sh --batch-slots 3 --max-sessions 3 --vram-mib 10240
+./tools/serve.sh --batch-slots 1
+```
+
+Launcher mặc định 3 slot ở 256K và 1 slot ở các kích thước khác. `--batch-slots` ưu tiên hơn `MUSE_BATCH_SLOTS`. Cấu hình 3 slot vẫn đang thử nghiệm vì chưa đạt mục tiêu giảm thời gian chờ ở 8–32 client. S=2..3 cần ngân sách L1 dương, chunk ít nhất 16×S, dense attention và tắt prompt lookup. `--max-sessions` giới hạn session trong cache. Tham số `--vram-mib` bao gồm phần trích cho slot bổ sung. Xem `muse_effective_l1_bytes` sau khi nhận request. Không chạy nhiều worker trên cùng MI50.
+
+Client HTTP giữ nguyên API. Dùng `session_id` riêng cho các agent muốn chạy song song. Các request cùng workspace và session giữ FIFO từ trước bước token hóa. Có thể hủy cả request đang chuẩn bị. Nếu hủy quá hạn, gateway đợi các lượt khỏe kết thúc trước khi thu hồi worker bị treo và chạy tiếp hàng đợi. Request ảnh đợi độc quyền. Hủy qua `POST /v1/requests/{request_id}/cancel` với đúng workspace. Dashboard hiển thị từng slot.
+
+Khi dùng trực tiếp JSONL ở S>1, thêm `"op":"submit"` và `"handle":"h1"` vào request. Mỗi lần submit dùng handle mới. Đợi bản ghi `accepted` có slot, sau đó đọc token và kết quả theo handle. Với `token_ack=true`, gửi `{"op":"ack","handle":"h1","ack":"next"}` hoặc đổi `next` thành `stop` cho từng token. Gửi `{"op":"cancel","handle":"h1"}` để hủy. Chờ bản ghi kết thúc trước khi dùng lại chỗ trống.
+
+Đo gateway đang rảnh với URL thật và log cùng tiến trình. Chỉ thêm `--pi` nếu provider muse của Pi trỏ tới đúng endpoint. Công cụ ghi thời gian và số liệu phần cứng, không ghi nội dung hội thoại.
+
+```bash
+.venv/bin/python -m tools.bench_multi --url "$MUSE_URL" --clients 1,2,3,4,8,16,32 \
+  --log .local/logs/inference.jsonl --require-overlap 3 --require-dflash \
+  --max-tokens 128 --output .local/multi.json
+```
+
+Với gateway 3 slot rảnh, chạy `.venv/bin/python -m tools.verify_multi_queue --url "$MUSE_URL"` để kiểm tra hai phiên độc lập có thể chạy khi một phiên đang bận và có request tiếp theo trong hàng đợi. Thêm `--require-batch-width 3` vào `tools.bench_multi` với `--clients 3 --log .local/logs/inference.jsonl` để yêu cầu bằng chứng gộp target. Mỗi request ghi số lần tham gia theo độ rộng vào `target_passes_b1`, `target_passes_b2`, `target_passes_b3`. Trong lượt chạy riêng biệt thu thập đủ các request, tổng bộ đếm ở độ rộng B chia B là số lượt forward tương ứng. Chỉ tiêu này gồm cả decode đơn token đi qua cùng đường xử lý.
+
+Để kiểm tra hủy một phiên trong ba phiên DFlash khi gateway rảnh, chạy `.venv/bin/python -m tools.verify_multi_cancel --url "$MUSE_URL"`. Để đo hai cấu hình, giữ nguyên tham số và input của `tools.bench_multi`, bỏ `--require-overlap` cho S=1. Dùng `--warmup 1 --repeat 10 --context-file prompt.txt` để đo cache nóng và `--cold` cho lượt có tiền tố khác. So sánh bằng `.venv/bin/python -m tools.compare_multi serial.json candidate.json`. Với một client, đo sau warmup và kiểm tra throughput đạt ít nhất 95% baseline. Exit 1 khi chỉ tiêu throughput hoặc queue có đủ dữ liệu để so sánh nhưng chưa đạt. Xem cả [giới hạn của phép đo](results/mi50-p21.md). Exit 0 không tự động cho phép chuyển mặc định. Với bài tải một giờ dùng `--duration 3600 --clients 3`, chỉ trên GPU dành riêng cho benchmark.
+
+Trong log, `target_graph_replays` và `packed_draft_heads` đếm số lần từng request tham gia graph target và phép chiếu LM head assistant gộp. `graph_replays` khi bật DFlash chỉ tính graph assistant của chính slot. Trong `--vram-matrix`, dùng `fits` để kiểm tra cả VRAM còn trống lẫn điều kiện phục vụ. `theoretical_fits` chỉ xét dự toán bộ nhớ.
+
+Đối chiếu token trên GPU rảnh sau khi dừng gateway. Hai tiến trình tham chiếu và ứng viên chạy lần lượt. Không bật adaptive split-K hoặc fuse-gate-up khi kiểm tra lịch fixed.
+
+```bash
+.venv/bin/python -m tools.verify_multi --lengths 71,2631,157 --tokens 96 --holdout-seeds 12 \
+  --require-packed-heads --require-target-graph -- \
+  build-native-hip/muse-run --serve --model "$M/glimmer-target.mi50" \
+  --assistant "$M/glimmer-assistant.mi50" --draft-block 4 --spec-draft-sampling probabilistic \
+  --adapters-dir "$M/adapters" --adapter mrfakename --adapter-strength 0.75 \
+  --capacity 262144 --chunk 512 --kv-mode q4 --kv-cache-vram-mib 10240
+```
+
+
+### Kiểm tra dung lượng và tải hỗn hợp P21
+
+Trên MI50 rảnh với server ba slot, tạo dữ liệu tổng hợp cục bộ. Mỗi client có session và phần mở đầu riêng. Bài đầu kiểm tra độ dài prompt mà gateway thực sự nhận, tránh kết luận từ dung lượng đã cấp phát. Bài thứ hai chạy ba độ dài xen kẽ và thêm request thứ tư để gây thay phiên trong cache. Dự trù vài giờ cho cả hai, tùy thời gian prefill.
+
+```bash
+mkdir -p .local/p21
+.venv/bin/python - <<'PY'
+from pathlib import Path
+from tools.audit_p20 import encode
+for n in (512, 32768, 261600):
+    text = " data" * n
+    assert len(encode(text)) == n
+    Path(f".local/p21/input-{n}.txt").write_text(text)
+PY
+.venv/bin/python -m tools.bench_multi --url "$MUSE_URL" --clients 3 \
+  --context-file .local/p21/input-261600.txt --min-prompt-tokens 261600 \
+  --max-tokens 64 --timeout 14400 --require-dflash --require-overlap 3 \
+  --log .local/logs/inference.jsonl --output .local/p21/near.json
+.venv/bin/python -m tools.bench_multi --url "$MUSE_URL" --clients 3,4 --duration 3600 \
+  --context-file .local/p21/input-512.txt --context-file .local/p21/input-32768.txt \
+  --context-file .local/p21/input-261600.txt --timeout 14400 --max-tokens 128 \
+  --log .local/logs/inference.jsonl --require-dflash --output .local/p21/mixed.json
+```
+
+Kiểm tra các mẫu RAM còn trống, swap, VRAM, bộ đếm hit và demotion của cache cùng lỗi ECC. Nếu lượt prefill đầu chiếm gần hết thời lượng, cần chạy thêm để đo tải ổn định. Kiểm tra các phiên đồng thời bằng `muse_dflash_active_slots` và các lượt forward bằng `target_passes_b3`.
 
 ---
 

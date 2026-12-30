@@ -444,6 +444,13 @@ int main(int argc, char **argv) {
             throw std::invalid_argument("--draft-block must be adaptive, 4, 8, or 16");
         if (draft_block_set && !draft_adaptive && chunk > 0 && draft_block > chunk)
             throw std::invalid_argument("--draft-block must be <= --chunk");
+        // Shared slot validation for native --serve and --vram-matrix.
+        // S==1 is always allowed; S>1 requires serve mode, dense attention,
+        // no prompt lookup, a positive L1 budget, and chunk >= 16 * slots.
+        auto slots_serving_ok = [&](int slots, int eff_chunk, bool is_serve, int l1_mib) {
+            return slots >= 1 && slots <= 3 && (slots == 1 ||
+                (is_serve && l1_mib > 0 && !sparse_prefill && !prompt_lookup && eff_chunk >= 16 * slots));
+        };
         if (vram_matrix) {
             if (vram_mib < 0 || batch_slots < 1 || batch_slots > 8)
                 throw std::invalid_argument("invalid --kv-cache-vram-mib or --batch-slots");
@@ -453,13 +460,26 @@ int main(int argc, char **argv) {
                       << ",\"batch_slots\":" << batch_slots
                       << ",\"kv_cache_vram_mib\":" << vram_mib << ",\"entries\":[";
             bool first = true;
-            for (int cap : {8192, 16384, 32768, 131072, 524288, 1048576}) {
+            for (int cap : {8192, 16384, 32768, 131072, 262144, 524288, 1048576}) {
                 for (KvMode kvm : {KvMode::Fp16, KvMode::GlobalQ4}) {
-                    auto wp = WorkspacePlan::create(Plan(cap, std::min(chunk, cap)),
+                    auto create = (batch_slots <= 3 && vram_mib > 0)
+                                      ? WorkspacePlan::create_serve : WorkspacePlan::create;
+                    WorkspacePlan wp;
+                    bool budget_ok = true;
+                    try {
+                        wp = create(Plan(cap, std::min(chunk, cap)),
                                                     approx_weights, kvm, 256ULL << 20, batch_slots,
                                                     size_t(vram_mib) << 20,
                                                     ExtraVramBudget{64ULL << 20, !assistant_path.empty() ? 1900ULL << 20 : 0, sparse_prefill > 0 ? align_up(SparseScratch::estimated_bytes(WorkspacePlan::kGlobalLayers), 256) : 0, !vision_path.empty() ? (2048ULL << 20) : 0, !adapter_name.empty() ? (64ULL << 20) : 0});
-                    bool fits = wp.total_required_bytes() <= free_vram;
+                    } catch (const std::invalid_argument &) {
+                        budget_ok = false;
+                        wp = WorkspacePlan::create(Plan(cap, std::min(chunk, cap)), approx_weights,
+                                                   kvm, 256ULL << 20, batch_slots, 0);
+                    }
+                    bool theoretical_fits = budget_ok && wp.total_required_bytes() <= free_vram;
+                    bool serving_supported = budget_ok &&
+                        slots_serving_ok(batch_slots, std::min(chunk, cap), true, vram_mib);
+                    bool fits = theoretical_fits && serving_supported;
                     if (!first)
                         std::cout << ",";
                     first = false;
@@ -473,6 +493,8 @@ int main(int argc, char **argv) {
                               << ",\"extra_vram_mib\":" << (wp.extra_vram_bytes >> 20)
                               << ",\"headroom_mib\":" << (wp.headroom_bytes >> 20)
                               << ",\"total_required_mib\":" << (wp.total_required_bytes() >> 20)
+                              << ",\"theoretical_fits\":" << (theoretical_fits ? "true" : "false")
+                              << ",\"serving_supported\":" << (serving_supported ? "true" : "false")
                               << ",\"fits\":" << (fits ? "true" : "false") << "}";
                 }
             }
@@ -505,8 +527,9 @@ int main(int argc, char **argv) {
         if (ram_mib < 0 || vram_mib < 0 || max_sessions < 1 || block_tokens < 1 ||
             block_tokens > window || checkpoint_tokens < 1 || min_tokens < 1)
             throw std::invalid_argument("invalid KV cache settings");
-        if (batch_slots != 1)
-            throw std::invalid_argument("--batch-slots > 1 is only supported with --vram-matrix (P11-04 deferred)");
+        if (!slots_serving_ok(batch_slots, std::min(capacity, chunk), serve, vram_mib))
+            throw std::invalid_argument("multi-slot requires --serve, 2..3 slots, dense attention, "
+                                        "chunk >= 16 * slots and no prompt lookup");
         if (model_path.empty())
             throw std::invalid_argument("--model is required");
         if (ids_str.empty() && !serve && probe_pos < 0 && eval_decode_logits_dir.empty())
@@ -596,7 +619,7 @@ int main(int argc, char **argv) {
                                           !assistant_path.empty() ? 1900ULL << 20 : 0,
                                           sparse_prefill > 0 ? align_up(SparseScratch::estimated_bytes(WorkspacePlan::kGlobalLayers), 256) : 0,
                                           !vision_path.empty() ? (2048ULL << 20) : 0,
-                                          !adapter_name.empty() ? (64ULL << 20) : 0});
+                                          !adapter_name.empty() ? (64ULL << 20) : 0}, batch_slots);
         engine.set_attention_inv_shift(inv_shift, inv_compact);
         if (sparse_prefill > 0)
             engine.set_sparse_prefill(sparse_prefill, sparse_rows, sparse_adaptive, sparse_dense_mask);
@@ -1358,7 +1381,7 @@ int main(int argc, char **argv) {
                 drafter = std::make_unique<DFlashDrafter>(
                     assistant_path, engine.embed_codes(), engine.embed_meta(),
                     engine.lm_head_codes(), engine.lm_head_meta(), engine.stream_handle(),
-                    verify_sha);
+                    verify_sha, batch_slots);
                 drafter->set_graph_enabled(!no_graph);
                 transfer.attach_assistant(drafter->kv_cache_dev(), drafter->kv_cache_bytes());
             }
@@ -1431,6 +1454,20 @@ int main(int argc, char **argv) {
             cfg.profile_draft = profile_draft;
             cfg.startup_breakdown = startup_breakdown;
             cfg.speculation = speculation;
+            if (batch_slots > 1) {
+                SessionCache cache(size_t(ram_mib) << 20, max_sessions, block_tokens, min_tokens,
+                                   lz4, engine.effective_l1_bytes());
+                using Coordinator = SessionCoordinator<MuseServeEngineAdapter, KvTransfer>;
+                std::vector<std::unique_ptr<Coordinator>> sessions;
+                for (int i = 0; i < batch_slots; ++i)
+                    sessions.push_back(std::make_unique<Coordinator>(adapter, transfer, std::ref(cache), cfg));
+                engine.prepare_batch();
+                multi_serve(sessions, [&](int slot) {
+                    engine.bind_slot(slot, transfer, drafter.get());
+                }, engine.effective_l1_bytes(), engine.slot_bytes() +
+                   (drafter ? drafter->kv_cache_bytes() : 0), std::cin, std::cout);
+                return 0;
+            }
             SessionCoordinator coordinator(
                 adapter, transfer,
                 SessionCache(size_t(ram_mib) << 20, max_sessions, block_tokens, min_tokens, lz4,
