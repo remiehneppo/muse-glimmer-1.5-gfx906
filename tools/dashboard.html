@@ -645,78 +645,62 @@
       gap: 20px;
     }
 
-    /* Live Active Inference Band */
-    .active-band {
-      background: var(--bg-surface);
-      border: 1px solid var(--border-hairline);
-      border-radius: var(--radius-md);
-      padding: 14px 16px;
+    /* One shared board for Overview and Inference. */
+    #liveBoard { container-type: inline-size; }
+    .live-head, .live-summary, .slot-head, .slot-actions, .queue-row {
       display: flex;
       align-items: center;
-      justify-content: space-between;
-      gap: 16px;
       flex-wrap: wrap;
-      transition: border-color 180ms var(--ease-out), background 180ms var(--ease-out);
+      gap: 8px 14px;
     }
-
-    .active-band.is-busy {
-      border-color: color-mix(in srgb, var(--accent) 55%, transparent);
-      background: color-mix(in srgb, var(--accent) 6%, var(--bg-surface));
-    }
-
-    .active-left {
-      display: flex;
-      align-items: center;
-      gap: 12px;
+    .live-head, .slot-head, .slot-actions, .queue-row { justify-content: space-between; }
+    .live-head { margin-bottom: 12px; }
+    .live-head h2 { font-size: 15px; margin: 0; }
+    .live-summary, .slot-card, .queue-row { font-size: 12px; color: var(--text-secondary); }
+    .live-summary b { color: var(--text-ink); font-variant-numeric: tabular-nums; }
+    .slot-grid { display: grid; grid-template-columns: repeat(var(--slots), minmax(0, 1fr)); gap: 12px; }
+    .slot-card {
       min-width: 0;
-      flex: 1 1 260px;
+      padding: 14px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-md);
+      background: var(--bg-surface);
+      display: grid;
+      gap: 12px;
+      align-content: start;
     }
-
-    .active-copy { min-width: 0; }
-
-    .active-title {
-      font-size: 13.5px;
-      font-weight: 600;
-      color: var(--text-ink);
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
+    .slot-card.idle { background: transparent; border-style: dashed; color: var(--text-muted); }
+    .slot-name { color: var(--text-ink); font-size: 13px; }
+    .slot-name::before {
+      content: "";
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--slot-color, var(--border-strong));
+      margin-right: 7px;
     }
-
-    .active-sub {
-      font-size: 12px;
-      color: var(--text-muted);
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px 12px;
-      margin-top: 2px;
+    .slot-rate { font: 600 22px var(--font-mono); color: var(--text-ink); }
+    .slot-rate small { font: 12px var(--font-mono); color: var(--text-muted); }
+    .slot-metrics { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 8px 14px; margin: 0; }
+    .slot-metrics div { display: flex; flex-wrap: wrap; gap: 3px 6px; justify-content: space-between; }
+    .slot-metrics dd { margin: 0; font-family: var(--font-mono); color: var(--text-ink); }
+    .slot-actions { padding-top: 10px; border-top: 1px solid var(--border-hairline); }
+    .slot-id { font-family: var(--font-mono); color: var(--accent); }
+    .slot-detail { overflow-wrap: anywhere; line-height: 1.7; }
+    .slot-detail summary, #queueDetails summary { cursor: pointer; color: var(--accent); }
+    #queueDetails { margin-top: 12px; color: var(--text-secondary); font-size: 13px; }
+    .queue-row { padding: 8px 0; border-bottom: 1px solid var(--border-hairline); overflow-wrap: anywhere; }
+    @container (max-width: 905px) {
+      .slot-grid { grid-template-columns: 1fr; gap: 8px; }
+      .slot-card { gap: 8px; padding: 11px; }
+      .slot-metrics { grid-template-columns: repeat(4, minmax(0,1fr)); }
     }
-
-    .active-stats {
-      display: flex;
-      align-items: center;
-      gap: 16px;
-      flex-wrap: wrap;
-    }
-
-    .active-metric {
-      display: flex;
-      flex-direction: column;
-      align-items: flex-end;
-      min-width: 64px;
-    }
-
-    .active-metric span {
-      font-size: 11px;
-      color: var(--text-muted);
-    }
-
-    .active-metric strong {
-      font-family: var(--font-mono);
-      font-variant-numeric: tabular-nums;
-      font-size: 13.5px;
-      font-weight: 600;
-      color: var(--text-ink);
+    @container (max-width: 560px) {
+      .slot-metrics { grid-template-columns: repeat(2, minmax(0,1fr)); }
+      .slot-actions { gap: 6px; padding-top: 6px; }
+      .slot-rate { font-size: 18px; }
+      .slot-actions .ctrl-btn.sm, .slot-detail summary { min-height: 38px; line-height: 36px; }
     }
 
     /* Stratified KPI Hairline Grid */
@@ -1616,8 +1600,6 @@
 
     @media (max-width: 520px) {
       .ctrl-btn { padding: 0 10px; }
-      .active-stats { gap: 12px; width: 100%; justify-content: space-between; }
-      .active-metric { align-items: flex-start; }
     }
 
     @media (max-width: 480px) {
@@ -1814,32 +1796,60 @@
           </div>
         </section>
 
-        <!-- VIEW 1: OVERVIEW -->
-        <section id="view-overview" class="view" aria-label="Tổng quan hệ thống" hidden>
-          <div id="activeBand" class="active-band">
-            <div class="active-left">
-              <span id="activeBadge" class="badge ok">Nhàn rỗi</span>
-              <div class="active-copy">
-                <div id="activeTitle" class="active-title">Gateway sẵn sàng phục vụ coding agent</div>
-                <div id="activeSub" class="active-sub">Không có request nào đang chạy trên GPU</div>
-              </div>
-            </div>
-            <div class="active-stats">
-              <div class="active-metric"><span>Hàng đợi</span><strong id="actQueue">0</strong></div>
-              <div class="active-metric"><span>Live TTFT</span><strong id="actTtft">—</strong></div>
-              <div class="active-metric"><span>Tokens đã sinh</span><strong id="actGen">—</strong></div>
-              <div class="active-metric"><span>Tốc độ trực tiếp</span><strong id="actTokS">—</strong></div>
-              <div class="active-metric"><span>Đã chạy</span><strong id="actElapsed">—</strong></div>
-              <button type="button" id="cancelActiveBtn" class="ctrl-btn danger" hidden>Hủy request</button>
+        <section id="liveBoard" aria-label="Theo dõi request" hidden>
+          <div class="live-head">
+            <h2 id="slotCount">Phiên đang chạy</h2>
+            <div class="live-summary">
+              <span>Prefill <b id="prefillCount">—</b></span>
+              <span>Decode <b id="decodeCount">—</b></span>
+              <span title="Số phiên trong lần xử lý gần nhất">Batch gần nhất <b id="batchCount">—</b></span>
+              <span>Hàng đợi <b id="actQueue">—</b></span>
+              <span>KV hoạt động <b id="activeKv">—</b></span>
+              <span title="Tổng tốc độ trung bình từ token đầu tiên của từng phiên">Tổng <b id="liveTotal">—</b></span>
             </div>
           </div>
+          <div id="slotGrid" class="slot-grid"></div>
+          <details id="queueDetails" hidden>
+            <summary>Request đang chờ</summary>
+            <div id="queueRows"></div>
+          </details>
+        </section>
+        <template id="slotTemplate">
+          <article class="slot-card">
+            <div class="slot-head">
+              <strong class="slot-name"></strong>
+              <span class="slot-mode"></span>
+              <span class="badge"></span>
+            </div>
+            <div class="slot-head">
+              <div class="slot-rate"><span></span> <small>tok/s</small></div>
+              <span class="slot-id"></span>
+            </div>
+            <dl class="slot-metrics">
+              <div><dt>Prompt</dt><dd data-field="prompt_tokens"></dd></div>
+              <div><dt>Đã sinh</dt><dd data-field="generated_tokens"></dd></div>
+              <div><dt>TTFT</dt><dd data-field="live_ttft_ms"></dd></div>
+              <div><dt>Đã chạy</dt><dd data-field="elapsed_ms"></dd></div>
+            </dl>
+            <div class="slot-actions">
+              <details class="slot-detail">
+                <summary>Chi tiết</summary>
+                <div class="slot-request mono"></div>
+                <div class="slot-session mono"></div>
+                <div class="slot-endpoint"></div>
+              </details>
+              <button type="button" class="ctrl-btn sm copy-id">Sao chép ID</button>
+              <button type="button" class="ctrl-btn sm danger">Hủy</button>
+            </div>
+          </article>
+        </template>
 
-          <div id="otherSlots"></div>
-
+        <!-- VIEW 1: OVERVIEW -->
+        <section id="view-overview" class="view" aria-label="Tổng quan hệ thống" hidden>
           <div class="kpi-grid" aria-label="Chỉ số hiệu năng chính">
             <div class="kpi-cell">
               <div class="kpi-top">
-                <span class="kpi-label">Decode tốc độ</span>
+                <span class="kpi-label">Tổng decode</span>
                 <span id="kpiDecodeTag" class="kpi-tag info" hidden></span>
               </div>
               <div id="kpiDecode" class="kpi-value">—<small>tok/s</small></div>
@@ -1848,7 +1858,7 @@
 
             <div class="kpi-cell">
               <div class="kpi-top">
-                <span class="kpi-label">Prefill / TTFT</span>
+                <span class="kpi-label">TTFT gần nhất</span>
               </div>
               <div id="kpiTtft" class="kpi-value">—<small>ms</small></div>
               <span id="kpiPrefillMeta" class="kpi-meta">Prefill — tok/s</span>
@@ -2123,7 +2133,8 @@
               <div class="panel-body">
                 <div class="stat-list">
                   <div class="stat-row"><span>Dung lượng đang giữ</span><strong id="l1Used">—</strong></div>
-                  <div class="stat-row"><span>Ngân sách L1</span><strong id="l1Budget">—</strong></div>
+                  <div class="stat-row"><span>Cấu hình L1</span><strong id="l1Configured">—</strong></div>
+                  <div class="stat-row"><span>L1 hữu dụng</span><strong id="l1Budget">—</strong></div>
                   <div class="stat-row"><span>Lượt L1 Hit</span><strong id="l1Hits">—</strong></div>
                   <div class="stat-row"><span>Giáng cấp (L1→L2)</span><strong id="l1Demotions">—</strong></div>
                   <div class="stat-row"><span>Kích thước block</span><strong id="cacheBlockTok">—</strong></div>
@@ -2557,6 +2568,7 @@
           else btn.removeAttribute("aria-current");
         });
         if (state.hasLoaded) {
+          $("liveBoard").hidden = view !== "overview" && view !== "inference";
           Object.keys(VIEW_TITLES).forEach((v) => {
             $(`view-${v}`).hidden = v !== view;
           });
@@ -2911,13 +2923,19 @@
 
         if (state.view === "overview") {
           if (state.chartMode === "throughput") {
-            renderLineChart("chartThroughput", "tipThroughput", "legendThroughput", series, {
+            const count = data.metrics?.batch_slots ?? data.health?.engine?.batch_slots ?? 1;
+            const perSlot = count > 1 ? slotColors.slice(0, count).map((colorVar, i) => ({
+              id: "slot" + i, label: `Slot ${i + 1}`, short: `S${i + 1}`, colorVar,
+              unit: " tok/s", get: p => p.slot_tok_s?.[i],
+            })) : [];
+            renderLineChart("chartThroughput", "tipThroughput", "legendThroughput", data.throughput, {
               dualAxis: true,
               leftMinMax: 40,
               rightMinMax: 500,
               lines: [
-                { id: "decode", axis: "left", label: "Decode tok/s", short: "Decode", colorVar: "--chart-1", area: true, unit: " tok/s", get: (p) => p.decode_tok_s },
-                { id: "prefill", axis: "right", label: "Prefill tok/s", short: "Prefill", colorVar: "--chart-2", area: false, unit: " tok/s", digits: 0, get: (p) => p.prefill_tok_s },
+                { id: "decode", axis: "left", label: "Tổng decode", short: "Tổng", colorVar: "--chart-1", area: true, unit: " tok/s", get: (p) => p.total_decode_tok_s },
+                ...perSlot,
+                { id: "prefill", axis: "right", label: "Prefill gần nhất", short: "Prefill", colorVar: "--chart-5", area: false, unit: " tok/s", digits: 0, get: (p) => p.prefill_tok_s },
               ],
             });
           } else {
@@ -3307,43 +3325,148 @@
         bar.style.background = cssVar(colorVar);
       }
 
+      const slotColors = ["--chart-2", "--chart-3", "--chart-4"];
+
+      function createSlotCard(s) {
+        const card = $("slotTemplate").content.firstElementChild.cloneNode(true);
+        const id = s.request_id;
+        const shortId = id.length > 18 ? id.slice(0, 8) + "…" + id.slice(-7) : id;
+        card.querySelector(".slot-id").textContent = shortId;
+        card.querySelector(".slot-id").title = id;
+        card.querySelector(".slot-request").textContent = id;
+        card.querySelector(".slot-session").textContent = "Session · " + s.session_id;
+        card.querySelector(".slot-endpoint").textContent = s.endpoint;
+        const cancel = card.querySelector(".danger");
+        cancel.dataset.reqId = id;
+        cancel.setAttribute("aria-label", "Hủy request " + id);
+        cancel.addEventListener("click", () => cancelRequest(cancel));
+        card.querySelector(".copy-id").setAttribute("aria-label", "Sao chép ID " + id);
+        card.querySelector(".copy-id").addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(id);
+            showToast("Đã sao chép ID.");
+          } catch {
+            // Clipboard API is unavailable over plain HTTP on a LAN.
+            card.querySelector("details").open = true;
+            const range = document.createRange();
+            range.selectNodeContents(card.querySelector(".slot-request"));
+            const selection = window.getSelection();
+            selection.removeAllRanges();
+            selection.addRange(range);
+            let copied = false;
+            try { copied = document.execCommand("copy"); } catch {}
+            showToast(copied ? "Đã sao chép ID." : "Hãy sao chép ID đã chọn.");
+          }
+        });
+        return card;
+      }
+
+      function updateSlotCard(card, s) {
+        const prefill = s.phase === "prefilling";
+        card.querySelector(".slot-name").textContent = s.slot == null ? "Đang xếp slot" : `Slot ${s.slot + 1}`;
+        card.querySelector(".slot-mode").textContent = s.dflash_active == null ? "" : s.dflash_active ? "DFlash" : "Target";
+        const badge = card.querySelector(".badge");
+        badge.className = prefill ? "badge info" : "badge ok";
+        badge.textContent = prefill ? "PREFILL" : "DECODE";
+        card.querySelector(".slot-rate span").textContent = prefill ? "—" : fmtNum(s.live_tok_s);
+        for (const field of card.querySelectorAll("[data-field]")) {
+          const key = field.dataset.field;
+          const value = s[key];
+          field.textContent = value == null ? "—" : key.endsWith("_ms")
+            ? (value >= 1000 ? fmtNum(value / 1000, 2) + " s" : fmtInt(value) + " ms")
+            : fmtInt(value);
+        }
+      }
+
+      // Keep each request's controls and focus even if a peer finishes first.
+      function reconcileSlots(container, slots, count, scoped) {
+        const previous = new Map(Array.from(container.children, card => [card.dataset.key, card]));
+        const assigned = new Set(slots.map(s => s.slot));
+        const free = Array.from({ length: count }, (_, i) => i).filter(i => !assigned.has(i));
+        function place(key, index, create) {
+          let card = previous.get(key);
+          if (!card) {
+            card = create();
+            card.dataset.key = key;
+            container.append(card);
+          }
+          previous.delete(key);
+          card.style.order = index;
+          card.style.setProperty("--slot-color", `var(${slotColors[index]})`);
+          return card;
+        }
+        for (const s of slots) {
+          const index = s.slot ?? free.shift();
+          const key = `${s.workspace_id}:${s.request_id}`;
+          updateSlotCard(place(key, index, () => createSlotCard(s)), s);
+        }
+        for (const index of free) {
+          place("idle-" + index, index, () => el("article", { class: "slot-card idle" }, [
+            el("strong", { class: "slot-name", text: `Slot ${index + 1}` }),
+            el("span", { text: scoped ? "Không có request trong workspace" : "Nhàn rỗi" }),
+          ]));
+        }
+        for (const card of previous.values()) card.remove();
+        container.style.setProperty("--slots", count);
+      }
+
+      function renderLiveBoard(data) {
+        const m = data.metrics || {};
+        const eng = data.health?.engine || {};
+        const count = m.batch_slots ?? eng.batch_slots ?? 1;
+        const slots = data.active_slots ?? (data.active_request ? [{ ...data.active_request, slot: 0 }] : []);
+        const scoped = m.queued_requests == null;
+        const prefill = slots.filter(s => s.phase === "prefilling").length;
+        const rate = slots.reduce((sum, s) => sum + (s.phase === "decoding" ? s.live_tok_s : 0), 0);
+        $("slotCount").textContent = `${scoped ? "Workspace" : "Đang chạy"} · ${slots.length}/${count} slot`;
+        $("prefillCount").textContent = prefill;
+        $("decodeCount").textContent = slots.length - prefill;
+        $("batchCount").textContent = slots.length ? (m.batch_size ?? (count === 1 ? 1 : "—")) : "—";
+        $("actQueue").textContent = fmtInt(m.queued_requests ?? data.waiting_requests?.length);
+        $("activeKv").textContent = m.active_kv_bytes == null ? "—" : fmtBytes(m.active_kv_bytes);
+        $("liveTotal").textContent = fmtNum(rate) + " tok/s";
+        reconcileSlots($("slotGrid"), slots, count, scoped);
+        const waiting = data.waiting_requests || [];
+        $("queueDetails").hidden = !waiting.length;
+        $("queueRows").replaceChildren(...waiting.map(q => el("div", { class: "queue-row" }, [
+          el("span", { class: "mono", text: q.request_id }),
+          el("span", { text: `${q.endpoint} · ${fmtInt(q.prompt_tokens)} tok · ${fmtNum(q.wait_ms / 1000)} s` }),
+        ])));
+        return { slots, prefill, rate };
+      }
+
+      // An already running gateway may still emit only the last completed
+      // request in timeseries. Sample live rates locally until its next restart.
+      const localRates = [];
+      function throughputSeries(data, slots, rate) {
+        const series = data.timeseries || [];
+        if (series.at(-1)?.slot_tok_s || !series.length) return series;
+        const count = data.metrics?.batch_slots ?? data.health?.engine?.batch_slots ?? 1;
+        const values = Array(count).fill(0);
+        for (const s of slots) {
+          if (s.slot != null) values[s.slot] = s.live_tok_s || 0;
+        }
+        if (data.ts !== localRates.at(-1)?.ts) {
+          localRates.push({ ts: data.ts, total_decode_tok_s: rate, slot_tok_s: values,
+            prefill_tok_s: data.metrics?.prefill_tok_s });
+          if (localRates.length > 180) localRates.shift();
+        }
+        return localRates;
+      }
+
       function renderDashboard(data) {
+        const h = data.health || {};
+        const eng = h.engine || {};
+        const m = data.metrics || {};
+        const g = data.gpu || {};
+        const { slots, prefill, rate } = renderLiveBoard(data);
+        data.throughput = throughputSeries(data, slots, rate);
         state.data = data;
         if (!state.hasLoaded) {
           state.hasLoaded = true;
           $("loadingState").hidden = true;
           switchView(state.view, { updateHash: false });
         }
-
-        const h = data.health || {};
-        const eng = h.engine || {};
-        const m = data.metrics || {};
-        const g = data.gpu || {};
-        const act = data.active_request;
-        const slots = data.active_slots || [];
-        const others = $("otherSlots");
-        // Keep the same button while a request is live across dashboard refreshes.
-        while (others.children.length > Math.max(0, slots.length - 1)) others.lastChild.remove();
-        slots.slice(1).forEach((s, i) => {
-          if (!others.children[i]) {
-            const btn = el("button", { type: "button", class: "ctrl-btn danger", text: "Hủy request" });
-            btn.addEventListener("click", () => cancelRequest(btn));
-            others.append(el("div", { class: "active-band is-busy" }, [
-              el("div", { class: "active-left" }, [
-                el("span", { class: "badge info" }),
-                el("div", { class: "active-copy" }, [
-                  el("div", { class: "active-title" }), el("div", { class: "active-sub" }),
-                ]),
-              ]), btn,
-            ]));
-          }
-          const row = others.children[i];
-          row.querySelector(".badge").textContent = s.phase === "prefilling" ? "PREFILL" : "DECODE";
-          row.querySelector(".active-title").textContent = slotTitle(s);
-          row.querySelector(".active-sub").textContent =
-            `Session: ${s.session_id} · ${fmtInt(s.generated_tokens)} tok · ${fmtNum(s.live_tok_s, 1)} tok/s · ${fmtNum(s.elapsed_ms, 0)} ms`;
-          row.querySelector("button").dataset.reqId = s.request_id;
-        });
 
         // Rail info
         $("railModel").textContent = data.model_name || "muse-glimmer-1.5-30b";
@@ -3369,9 +3492,10 @@
         if (!state.connected) {
           pill.classList.add("danger");
           $("statusText").textContent = "Mất kết nối";
-        } else if (act) {
+        } else if (slots.length) {
           pill.classList.add("busy");
-          $("statusText").textContent = act.phase === "prefilling" ? "Đang Prefill" : "Đang Decode";
+          $("statusText").textContent = prefill === slots.length ? `Prefill · ${prefill}`
+            : prefill ? `${prefill} prefill · ${slots.length - prefill} decode` : `Decode · ${slots.length}`;
         } else if (eng.alive) {
           pill.classList.add("ok");
           $("statusText").textContent = "Sẵn sàng";
@@ -3389,7 +3513,7 @@
         const junc = g.temps_c ? g.temps_c.junction : null;
         const juncState = thermalLevel(junc, 85, 100);
 
-        $("chipTokS").textContent = m.decode_tok_s > 0 ? `${fmtNum(m.decode_tok_s, 1)} tok/s` : "—";
+        $("chipTokS").textContent = fmtNum(rate) + " tok/s";
         $("chipVram").textContent = m.peak_vram_mib > 0 ? `${fmtNum(vramPeakGiB, 1)}/${fmtNum(vramTotalGiB, 0)}G` : "—";
         $("chipPower").textContent = g.available && g.power_w != null ? `${Math.round(g.power_w)} W` : "—";
         $("chipTemp").textContent = g.available && junc != null ? `${Math.round(junc)} °C` : "—";
@@ -3398,37 +3522,10 @@
         $("chipPowerWrap").className = `tel-chip hide-md${powerPct >= 95 ? " danger" : powerPct >= 85 ? " warn" : ""}`;
         $("chipTempWrap").className = `tel-chip${juncState.tone === "danger" ? " danger" : juncState.tone === "warn" ? " warn" : ""}`;
 
-        // Active band
-        const band = $("activeBand");
-        band.classList.toggle("is-busy", Boolean(act));
-        $("actQueue").textContent = String(m.queued_requests || 0);
-        if (act) {
-          $("activeBadge").className = "badge info";
-          $("activeBadge").textContent = act.phase === "prefilling" ? "PREFILL" : "DECODE";
-          $("activeTitle").textContent = slotTitle(act);
-          $("activeSub").textContent = `Session: ${act.session_id} · Prompt: ${fmtInt(act.prompt_tokens)} tok`;
-          $("actTtft").textContent = act.live_ttft_ms != null ? `${fmtNum(act.live_ttft_ms, 0)} ms` : "…";
-          $("actGen").textContent = `${fmtInt(act.generated_tokens)} tok`;
-          $("actTokS").textContent = act.live_tok_s > 0 ? `${fmtNum(act.live_tok_s, 1)} tok/s` : "—";
-          $("actElapsed").textContent = `${fmtNum(act.elapsed_ms, 0)} ms`;
-          $("cancelActiveBtn").hidden = false;
-          $("cancelActiveBtn").dataset.reqId = act.request_id;
-        } else {
-          $("activeBadge").className = "badge ok";
-          $("activeBadge").textContent = "Nhàn rỗi";
-          $("activeTitle").textContent = "Gateway sẵn sàng phục vụ coding agent";
-          $("activeSub").textContent = `Tổng ${fmtInt(m.requests_succeeded)} thành công · ${fmtInt(m.requests_cancelled)} hủy · ${fmtInt(m.requests_failed)} lỗi`;
-          $("actTtft").textContent = "—";
-          $("actGen").textContent = "—";
-          $("actTokS").textContent = "—";
-          $("actElapsed").textContent = "—";
-          $("cancelActiveBtn").hidden = true;
-        }
-
-        // KPIs
-        $("kpiDecode").firstChild.textContent = m.decode_tok_s > 0 ? fmtNum(m.decode_tok_s, 1) : "—";
-        $("kpiDecodeMeta").textContent = `p50 ${fmtNum(m.decode_p50_ms, 1)} · p95 ${fmtNum(m.decode_p95_ms, 1)} ms`;
-        setKpiTag("kpiDecodeTag", act ? "Live" : "", "info");
+        // Throughput is live. The latency and prefill measurements are historical.
+        $("kpiDecode").firstChild.textContent = fmtNum(rate);
+        $("kpiDecodeMeta").textContent = `${slots.length - prefill} phiên decode · ${prefill} prefill`;
+        setKpiTag("kpiDecodeTag", slots.length ? "Live" : "", "info");
 
         $("kpiTtft").firstChild.textContent = m.ttft_ms > 0 ? fmtNum(m.ttft_ms, 1) : "—";
         $("kpiPrefillMeta").textContent = `Prefill ${fmtNum(m.prefill_tok_s, 0)} tok/s`;
@@ -3446,7 +3543,7 @@
             ? `${fmtNum(m.tokens_per_cycle ?? m.dflash_mean_tokens_per_cycle, 2)} tok/cyc · ${m.dflash_cycles} cyc`
             : (m.spec_fallback_reason ? `Target · ${m.spec_fallback_reason}` : "Sẵn sàng");
           setMicroBar("kpiDflashBar", accPct, accPct >= 50 ? "--signal-ok" : "--accent");
-          setKpiTag("kpiDflashTag", m.dflash_active ? "Verify" : "Bật", m.dflash_active ? "ok" : "info");
+          setKpiTag("kpiDflashTag", m.dflash_active ? "Gần nhất" : "Bật", m.dflash_active ? "ok" : "info");
         } else {
           $("kpiDflash").firstChild.textContent = "—";
           $("kpiDflashMeta").textContent = "Chưa bật --assistant";
@@ -3475,7 +3572,10 @@
         // Cache summary & HBM2 map
         const totalMib = m.total_vram_mib || 32768;
         const l1UsedMib = (m.vram_cache_bytes || 0) / (1024 * 1024);
-        const l1BudgetMib = m.kv_cache_vram_mib || 0;
+        const l1Known = m.effective_l1_bytes != null ||
+          ((eng.batch_slots ?? 1) === 1 && m.kv_cache_vram_mib != null);
+        const l1BudgetMib = m.effective_l1_bytes != null
+          ? m.effective_l1_bytes / (1024 * 1024) : l1Known ? m.kv_cache_vram_mib : 0;
         const peakMib = m.peak_vram_mib || 0;
         const baseMib = peakMib >= l1BudgetMib ? Math.max(0, peakMib - Math.max(l1BudgetMib, l1UsedMib)) : Math.max(0, peakMib - l1UsedMib);
         const l1FreeMib = Math.max(0, l1BudgetMib - l1UsedMib);
@@ -3498,11 +3598,12 @@
         $("memBarPoolFree").style.width = `${Math.min(100, (l1FreeMib / totalMib) * 100)}%`;
         $("memBaseLbl").textContent = `${fmtNum(baseMib / 1024, 2)} GiB`;
         $("memL1Lbl").textContent = `${fmtNum(l1UsedMib, 1)} MiB`;
-        $("memL1FreeLbl").textContent = `${fmtNum(l1FreeMib, 1)} MiB`;
+        $("memL1FreeLbl").textContent = l1Known ? `${fmtNum(l1FreeMib, 1)} MiB` : "—";
         $("memFreeLbl").textContent = `${fmtNum(freeMib / 1024, 2)} GiB`;
-        $("l1CapBadge").textContent = l1BudgetMib > 0 ? `Pool ${l1BudgetMib} MiB` : "Đang tắt (0 MiB)";
+        $("l1CapBadge").textContent = !l1Known ? "Chưa có dữ liệu" : l1BudgetMib > 0 ? `Pool ${fmtNum(l1BudgetMib)} MiB` : "Đang tắt (0 MiB)";
         $("l1Used").textContent = fmtBytes(m.vram_cache_bytes);
-        $("l1Budget").textContent = `${fmtInt(l1BudgetMib)} MiB`;
+        $("l1Configured").textContent = `${fmtInt(m.kv_cache_vram_mib)} MiB`;
+        $("l1Budget").textContent = l1Known ? `${fmtNum(l1BudgetMib)} MiB` : "—";
         $("l1Hits").textContent = fmtInt(m.vram_hits);
         $("l1Demotions").textContent = fmtInt(m.vram_demotions);
         $("cacheBlockTok").textContent = eng.kv_cache_block_tokens ? `${eng.kv_cache_block_tokens} tok` : "—";
@@ -3721,6 +3822,7 @@
         state.es?.abort();
         state.es = null;
         activeKey = "";
+        localRates.length = 0;
         try { sessionStorage.removeItem(keySlot); } catch {}
         setConnected(false, message);
         setAuthFeedback(message, true);
@@ -3746,6 +3848,7 @@
           if (res.status === 401) return requestKey("API key không hợp lệ. Hãy nhập lại.");
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const data = await res.json();
+          if (key !== activeKey) localRates.length = 0;
           activeKey = key;
           try {
             if (key) sessionStorage.setItem(keySlot, key);
@@ -3962,6 +4065,7 @@
 
       $("clearKeyBtn").addEventListener("click", () => {
         activeKey = "";
+        localRates.length = 0;
         $("apiKeyInput").value = "";
         try { sessionStorage.removeItem(keySlot); } catch {}
         updateAuthBadge();
@@ -3983,17 +4087,12 @@
         }
       });
 
-      function slotTitle(s) {
-        const label = s.slot == null ? "" : `Slot ${s.slot + 1}${s.dflash_active ? " · DFlash" : ""} · `;
-        return `${label}${s.endpoint} · ${s.request_id}`;
-      }
-
-      $("cancelActiveBtn").addEventListener("click", () => cancelRequest($("cancelActiveBtn")));
       async function cancelRequest(btn) {
         const reqId = btn.dataset.reqId;
         if (!reqId || btn.getAttribute("aria-busy") === "true") return;
         btn.setAttribute("aria-busy", "true");
-        btn.textContent = "Đang hủy...";
+        btn.disabled = true;
+        btn.textContent = "Đang hủy…";
         try {
           const res = await fetch(`/v1/requests/${encodeURIComponent(reqId)}/cancel`, {
             method: "POST",
@@ -4006,7 +4105,8 @@
           showToast(`Hủy request thất bại: ${err.message}`, "danger");
         } finally {
           btn.removeAttribute("aria-busy");
-          btn.textContent = "Hủy request";
+          btn.disabled = false;
+          btn.textContent = "Hủy";
         }
       }
 

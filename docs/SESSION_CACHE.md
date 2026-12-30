@@ -40,7 +40,7 @@ Có thể thay biến môi trường bằng `--api-keys-file keys.json` chứa �
 - Hỗ trợ `tool_choice` (`auto`, `none`, `required`, hàm cụ thể hoặc `allowed_tools`), `stop` (chuỗi hoặc tối đa 4 chuỗi không rỗng, hủy sinh qua `SIGUSR1` ngay khi khớp), `response_format` / `text.format` (`text`, `json_object`, `json_schema`), `reasoning_effort` (`none`/`minimal` ánh xạ về `low`, `low`/`medium`/`high`/`xhigh`), `prompt_cache_key` tùy ý (tự băm SHA-256 sang `pck_<32hex>` nếu chứa ký tự đặc biệt hoặc dài > 128 ký tự), và chế độ `--allow-anonymous` chấp nhận cả Bearer token giữ chỗ (ví dụ `Bearer dummy`).
 - Mọi lỗi HTTP (400/401/404/502, gồm cả lỗi validate Pydantic) trả về đúng OpenAI error envelope `{"error": {"message", "type", "param", "code"}}` không bọc `{"detail": ...}`. Các phản hồi kèm `X-Request-Id` và `openai-processing-ms`; SSE Responses phát đủ `response.created` → `response.in_progress` → `response.completed`/`response.incomplete` kèm `logprobs: []`; SSE Chat Completions phát `tool_calls` chuẩn hai delta (`id+name` rồi `arguments`) và hỗ trợ `stream_options.include_usage`.
 - `previous_response_id` tra lịch sử trong RAM, mặc định 1.024 phản hồi theo LRU. `store: false` bỏ qua lưu lịch sử Responses (vẫn giữ đúng `phase: "commentary"` → `to=commentary` khi client tự replay). `GET`, `GET .../input_items`, `POST .../cancel` và `DELETE /v1/responses/{id}` chỉ tác động lịch sử/request trong workspace. ID hết hạn hoặc thuộc workspace khác trả 404. Lịch sử API và KV có vòng đời độc lập.
-- Ngắt kết nối hoặc gọi `POST /v1/requests/{request_id}/cancel` để dừng request đang chạy. Dùng `X-Request-Id` để đặt ID. Một tiến trình Uvicorn phục vụ một worker GPU tuần tự. Không tăng số worker cho cùng GPU.
+- Ngắt kết nối hoặc gọi `POST /v1/requests/{request_id}/cancel` để dừng request đang chạy. Dùng `X-Request-Id` để đặt ID. Một tiến trình Uvicorn điều phối một worker GPU với 1–3 slot. Các lượt có cùng workspace và session chạy theo FIFO. Dùng session riêng để chạy song song trên cùng worker.
 - `GET /metrics?format=json` trả thời gian gần nhất và bộ đếm. `usage.prompt_tokens_details.cached_tokens` hoặc `usage.input_tokens_details.cached_tokens` báo hit cho từng request. TTFT của engine gồm lưu và khôi phục, không gồm hàng đợi HTTP và tokenizer. `suffix_ms` bao gồm sample đầu tiên.
 
 ### Kết nối nhanh local coding agent (Codex CLI / OpenCode / Cline / OpenAI SDK)
@@ -61,6 +61,8 @@ Gateway phục vụ sẵn giao diện dashboard offline (`tools/dashboard.html`,
 - `GET /` và `GET /dashboard`: 4 màn hình — **Tổng quan** (trạng thái request trực tiếp, 6 KPI, biểu đồ SVG thông lượng & điện/nhiệt MI50), **Luồng Inference** (phân rã độ trễ, DFlash-2, bảng lọc + drawer chi tiết), **KV Cache & VRAM** (bản đồ HBM2 L1/L2) và **Phần cứng MI50** (xung nhịp DPM, công suất/178 W, nhiệt độ, bộ đếm RAS ECC).
 - `GET /dashboard/api/state`: ảnh chụp JSON trạng thái hiện tại, tối đa 50 request gần nhất (chỉ siêu dữ liệu, không lưu nội dung prompt/completion) và chuỗi thời gian cuộn `180` điểm.
 - `GET /dashboard/api/stream`: luồng SSE `event: snapshot` cập nhật mỗi `0,5 s` khi đang suy luận (`1,0 s` khi nhàn rỗi).
+
+**Tổng quan** và **Luồng Inference** dùng chung bảng slot. Mở **Chi tiết** để xem ID đầy đủ, session và endpoint. Nút **Hủy** gắn với request đang hiển thị. Khi slot được cấp lại, request mới có nút riêng. Với nhiều slot, mở **Request đang chờ** để xem thời gian chờ của từng lượt thuộc workspace hiện tại. Xem [cách đọc tốc độ và ngân sách L1](INFERENCE_LOGGING.md#dashboard-đa-phiên).
 
 ## JSONL và quản trị
 

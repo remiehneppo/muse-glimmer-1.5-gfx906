@@ -30,10 +30,10 @@ Mở tên giai đoạn để xem checklist hoặc chọn mã ở cột cuối đ
 | [P18 · Tối ưu độ trễ cho coding agent](P18-agent.md) | 8/8 | 16/16 | — |
 | [P19 · Giảm thời gian chờ khi sửa prompt](P19-agent.md) | 2/6 | 4/12 | [P19-02](P19-agent.md#p19-02), [P19-03](P19-agent.md#p19-03) |
 | [P20 · Sampling DFlash-2](P20-sampling.md) | 5/8 | 21/24 | [P20-05](P20-sampling.md#p20-05), [P20-06](P20-sampling.md#p20-06) |
-| [P21 · Phục vụ ba phiên DFlash](P21-multi-request.md) | 7/8 | 22/24 | [P21-08](P21-multi-request.md#p21-08) |
+| [P21 · Phục vụ ba phiên DFlash](P21-multi-request.md) | 7/8 | 23/25 | [P21-08](P21-multi-request.md#p21-08) |
 | **Target P0–P4** | **58/58** | **178/178** | |
 | **Tùy chọn P5–P7** | **14/15** | **42/45** | |
-| **Tối ưu MI50 P8–P21** | **48/85** | **158/233** | |
+| **Tối ưu MI50 P8–P21** | **48/85** | **159/234** | |
 
 - [P6-02](P6-persistent.md#p6-02) · Dừng theo kết quả P6-01 (chi phí điều phối < 9% / ~2,8 ms; ưu tiên P5 DFlash-2).
 

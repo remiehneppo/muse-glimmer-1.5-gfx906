@@ -929,6 +929,21 @@ class MuseServeBackend:
         with self._state_lock:
             record_final_stats(self.metrics, stats, prompt_fallback)
 
+    def waiting_snapshots(self, workspace_id: str | None) -> list[dict[str, Any]]:
+        if not self._mux:
+            return []
+        now = time.perf_counter()
+        return [
+            {
+                "request_id": turn.key[1],
+                "endpoint": turn.meta["endpoint"],
+                "prompt_tokens": turn.meta["prompt_tokens"],
+                "wait_ms": round(max(0, now - turn.queued_at) * 1000, 2),
+            }
+            for turn in self._mux.waiting.copy().values()
+            if workspace_id is None or turn.key[0] == workspace_id
+        ]
+
     def active_snapshots(self) -> list[dict[str, Any]]:
         if self._mux:
             return [self._snapshot(t.meta.copy()) for t in self._mux.active.copy().values()]

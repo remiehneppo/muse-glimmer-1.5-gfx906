@@ -80,6 +80,7 @@ Phụ thuộc: P21-03
 - [x] Xác nhận phiên bận không chặn phiên độc lập trong cùng workspace, vẫn giữ FIFO theo session.
 - [x] Giữ FIFO trước token hóa, hủy khi chuẩn bị và thu hồi worker quá hạn sau khi các phiên khỏe kết thúc.
 - [x] Kiểm tra hủy riêng, stop, lỗi worker, backpressure và vision độc quyền.
+- [x] Hiển thị từng slot, tổng tốc độ, hàng đợi theo workspace và L1 hữu dụng. [Kiểm thử Chromium](../../tests/dashboard_ui.py) kiểm tra cả khi đổi slot trong lúc chờ hủy.
 
 Bằng chứng: [Kiểm thử gateway](../../tests/test_serve_mux.py), [Pi](../results/p21-candidate.json).
 

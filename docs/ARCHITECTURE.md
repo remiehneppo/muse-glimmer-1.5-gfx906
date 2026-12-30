@@ -260,6 +260,8 @@ Toàn bộ VRAM được cấp phát một lần trước khi chạy (không `hi
 | `GET /`, `GET /dashboard` | Giao diện tĩnh HTML | Dashboard giám sát offline (`tools/dashboard.html`, không cần CDN/Node.js). |
 | `GET /dashboard/api/state`, `GET /dashboard/api/stream` | Có (lọc theo `workspace_id`) | Ảnh chụp JSON (50 request gần nhất, chỉ metadata — không lưu nội dung prompt/output) và luồng SSE cập nhật mỗi `0,5 s` (active) / `1,0 s` (idle), giới hạn tối đa `8` luồng đồng thời. |
 
+Khi chạy nhiều slot, `tools/dashboard.py` lọc `active_slots` theo workspace rồi lấy phần tử đầu tiên làm `active_request` để tương thích với client cũ. `waiting_requests` liệt kê các lượt chờ trong `ServeMux` của workspace. Mỗi điểm biểu đồ chứa `slot_tok_s` theo chỉ số slot vật lý từ 0 và `total_decode_tok_s` bằng tổng tốc độ các slot. Trường `decode_tok_s` vẫn phản ánh lượt hoàn tất gần nhất. Khi nhiều workspace dùng chung gateway, `tools/server.py` ẩn chuỗi thời gian chung và giao diện tính tổng từ các thẻ mà người dùng được xem.
+
 ### 6.2. Các giới hạn an toàn và đồng bộ IPC
 - Kích thước body HTTP tối đa: **`16 MiB`**; độ sâu hàng đợi tối đa: **`32` request** (vượt ngưỡng trả `429`/`413` theo OpenAI error envelope `{"error": {"message", "type", "param", "code"}}`).
 - Header định danh phiên: `X-Session-Id`, trường `session_id` hoặc `prompt_cache_key` (1–128 ký tự ASCII `[A-Za-z0-9_-]`).

@@ -138,6 +138,32 @@ class DashboardTelemetry:
         metrics["cache_hit_ratio"] = (
             round(hit_total / prompt_total, 4) if prompt_total > 0 else 0.0
         )
+        batch_slots = metrics.get("batch_slots", 1)
+        slots = {}
+        if batch_slots > 1:
+            active = [
+                snap for snap in backend.active_snapshots()
+                if workspace_id is None or snap["workspace_id"] == workspace_id
+            ]
+            slots["active_slots"] = active
+            slots["waiting_requests"] = backend.waiting_snapshots(workspace_id)
+            metrics["queued_requests"] = len(slots["waiting_requests"])
+        else:
+            current = backend.active_request_snapshot()
+            active = [current] if current and (
+                workspace_id is None or current["workspace_id"] == workspace_id
+            ) else []
+
+        # Derive cards, counts and chart points from the same set of requests.
+        slot_tok_s = [0.0] * batch_slots
+        for snap in active:
+            index = snap.get("slot", 0 if batch_slots == 1 else None)
+            if index is not None and 0 <= index < batch_slots:
+                slot_tok_s[index] = snap["live_tok_s"]
+        total_decode_tok_s = round(sum(slot_tok_s), 2)
+        metrics.update(active_requests=len(active), total_decode_tok_s=total_decode_tok_s)
+        if batch_slots > 1:
+            metrics["active_slots"] = len(active)
         now_mono = time.monotonic()
         now_epoch = time.time()
         with self._lock:
@@ -147,6 +173,8 @@ class DashboardTelemetry:
                     {
                         "ts": now_epoch,
                         "decode_tok_s": float(metrics.get("decode_tok_s", 0.0)),
+                        "total_decode_tok_s": total_decode_tok_s,
+                        "slot_tok_s": slot_tok_s,
                         "prefill_tok_s": float(metrics.get("prefill_tok_s", 0.0)),
                         "ttft_ms": float(metrics.get("ttft_ms", 0.0)),
                         "gpu_busy_pct": gpu.get("gpu_busy_pct"),
@@ -177,19 +205,13 @@ class DashboardTelemetry:
                     r for r in raw_recent if r.get("workspace_id") == workspace_id
                 ]
             recent = raw_recent[:50]
-        slots = {}
-        if metrics.get("batch_slots", 1) > 1:
-            slots["active_slots"] = [
-                snap for snap in backend.active_snapshots()
-                if workspace_id is None or snap["workspace_id"] == workspace_id
-            ]
         return {
             **slots,
             "ts": now_epoch,
             "model_name": model_name,
             "health": backend.health(responses_in_ram),
             "metrics": metrics,
-            "active_request": backend.active_request_snapshot(),
+            "active_request": active[0] if active else None,
             "recent_requests": recent,
             "gpu": gpu,
             "timeseries": series,

@@ -181,12 +181,14 @@ tools/serve.sh --host 127.0.0.1 --context-size 256K
 
 Connect any OpenAI-compatible client (`base_url="http://127.0.0.1:8000/v1"`, `model="muse-glimmer-1.5-30b"`, `X-Session-Id` for KV prefix reuse) and open `http://127.0.0.1:8000/dashboard` for live telemetry.
 
+Use distinct session IDs for concurrent agents. The Overview and Inference views show each slot’s phase, token counts, TTFT, decode rate and cancel control. Total decode sums the live per-request rates. The last batch size can differ from the number of busy slots. See the [multi-session dashboard guide](docs/INFERENCE_LOGGING.md#dashboard-đa-phiên) for queue visibility, cache budgets and the optional Chromium test.
+
 ---
 
 ## Verification Gates
 
 ```bash
-# 1. Host + HIP CTest suite (18 C++ host suites + Python unittest)
+# 1. Host + HIP CTest suite (19 C++ host suites + Python unittest)
 cmake --build build-native-hip -j"$(nproc)"
 ctest --test-dir build-native-hip --output-on-failure
 
@@ -222,7 +224,7 @@ ctest --test-dir build-native-hip --output-on-failure
 ├── tools/                   # FastAPI gateway (server.py, serve_backend.py, atem.py),
 │                            #   offline dashboard, launcher (serve.sh), converters,
 │                            #   CPU reference, ISA/ECC gates, layer tracing & benchmarks
-├── tests/                   # 18 C++ host suites + Python unittest suites (19 CTest targets)
+├── tests/                   # 19 C++ host suites + Python unittest suites (20 CTest targets)
 ├── docs/
 │   ├── ARCHITECTURE.md      # Detailed architecture, math, parameters & module map (VI)
 │   ├── BUILD.md             # Build, artifact prep, presets, JSONL protocol & troubleshooting (VI)

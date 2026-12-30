@@ -382,6 +382,8 @@ print(resp.choices[0].message.content)
 
 Truy cập **Dashboard giám sát trực tiếp**: mở `http://127.0.0.1:8000/dashboard` trên trình duyệt. Khi chạy có API key (không bật `--allow-anonymous`), nhập Bearer token trên thanh tiêu đề dashboard để xác thực với `/dashboard/api/state` và `/dashboard/api/stream` (giới hạn tối đa 8 luồng SSE đồng thời).
 
+Khi cập nhật [dashboard đa phiên](INFERENCE_LOGGING.md#dashboard-đa-phiên), tải lại trang để nhận HTML mới. Khi gateway còn chạy mã Python cũ, trình duyệt tự thu thập tốc độ từng slot từ lúc mở trang. Để nhận danh sách chi tiết hàng đợi và lịch sử tốc độ do máy chủ lưu, chờ các request và hàng đợi kết thúc rồi khởi động lại gateway với cấu hình hiện tại. Bước này xóa cache trong RAM và VRAM.
+
 ### 5.4. Chạy trực tiếp giao thức JSONL (`muse-run --serve`)
 
 Dành cho tích hợp tiến trình con tin cậy không qua HTTP:

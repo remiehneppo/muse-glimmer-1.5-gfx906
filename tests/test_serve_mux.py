@@ -88,6 +88,42 @@ class MultiServeTests(unittest.IsolatedAsyncioTestCase):
 
         await asyncio.wait_for(ready(), 2)
 
+    async def test_dashboard_telemetry_snapshot_no_workspace_three_streams(self):
+        from tools.dashboard import DashboardTelemetry
+
+        streams = [
+            self.stream("a", 10, "alpha"),
+            self.stream("b", 20, "beta"),
+            self.stream("c", 30, "gamma"),
+        ]
+        for stream in streams:
+            self.addAsyncCleanup(stream.aclose)
+        await asyncio.wait_for(asyncio.gather(*(anext(s) for s in streams)), 4)
+        await asyncio.wait_for(asyncio.gather(*(anext(s) for s in streams)), 4)
+        queued = self.stream("pending", 40, "beta")
+        self.addAsyncCleanup(queued.aclose)
+        pending = asyncio.create_task(anext(queued))
+        await self.wait_queued(1)
+        telemetry = DashboardTelemetry(sample_interval_s=0)
+        snapshot = telemetry.snapshot(self.backend, 0, "muse")
+        active = snapshot["active_slots"]
+        self.assertEqual(len(active), 3)
+        self.assertEqual(snapshot["active_request"], active[0])
+        self.assertEqual({s["request_id"] for s in active}, {"a", "b", "c"})
+        point = snapshot["timeseries"][-1]
+        rates = [s["live_tok_s"] for s in sorted(active, key=lambda s: s["slot"])]
+        self.assertEqual(point["slot_tok_s"], rates)
+        self.assertGreater(sum(rates), 0)
+        self.assertAlmostEqual(point["total_decode_tok_s"], sum(rates))
+        self.assertEqual(snapshot["waiting_requests"][0]["request_id"], "pending")
+        scoped = telemetry.snapshot(self.backend, 0, "muse", workspace_id="alpha")
+        self.assertEqual(scoped["waiting_requests"], [])
+        self.assertEqual(scoped["active_request"]["request_id"], "a")
+        self.assertEqual(scoped["metrics"]["active_requests"], 1)
+        self.assertTrue(self.backend.cancel_request("pending", "beta"))
+        self.assertEqual((await pending)[0], "final")
+        await asyncio.gather(*(self.drain(s) for s in streams))
+
     async def test_three_streams_independent_ack_cancel_stop(self):
         a = self.stream("same", 10, "alpha")
         b = self.stream("same", 20, "beta")
@@ -345,6 +381,10 @@ class MultiServeTests(unittest.IsolatedAsyncioTestCase):
             self.stream("b", workspace="beta"),
         ]
         await asyncio.gather(*(anext(s) for s in streams))
+        blocked = self.stream("private-wait", workspace="alpha", session="a")
+        self.addAsyncCleanup(blocked.aclose)
+        queued = asyncio.create_task(anext(blocked))
+        await self.wait_queued(1)
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://test",
@@ -354,6 +394,10 @@ class MultiServeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([s["request_id"] for s in state["active_slots"]], ["b"])
             self.assertEqual(state["active_request"]["request_id"], "b")
             self.assertNotIn("active_slots", state["health"]["engine"])
+            self.assertEqual(state["waiting_requests"], [])
+            self.assertEqual(state["timeseries"], [])
+            self.assertTrue(self.backend.cancel_request("private-wait", "alpha"))
+            self.assertEqual((await queued)[0], "final")
             self.assertEqual(
                 (await client.post("/v1/requests/a/cancel")).status_code, 404
             )

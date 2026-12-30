@@ -2,6 +2,14 @@
 
 Preset `tools/serve.sh` ghi JSONL mức `info` vào `.local/logs/inference.jsonl`. Mỗi tệp tối đa khoảng 32 MiB, giữ ba bản cũ `.1` đến `.3`. Khi chạy `tools.server` trực tiếp, log đi vào stderr trừ khi có `--log-file PATH`. Các mức `--log-level` gồm `debug`, `info`, `warning` và `error`. Log truy cập của Uvicorn vẫn riêng.
 
+## Dashboard đa phiên
+
+Tổng quan và Luồng Inference hiển thị cùng các slot. Tốc độ mỗi slot là trung bình từ token đầu tiên. Tổng decode cộng các tốc độ này cho các lượt đang chạy. Batch gần nhất cho biết số phiên trong lần xử lý gần nhất mà worker báo về. Số slot bận có thể cao hơn batch khi có phiên đang prefill hoặc chờ ACK. Hàng đợi liệt kê request chờ trong bộ điều phối native phía gateway, không bao gồm thời gian chuẩn bị prompt. Chỉ request của workspace đã xác thực được hiển thị. Khi dùng nhiều workspace, máy chủ ẩn chuỗi thời gian chung.
+
+Mục KV Cache & VRAM tách cấu hình L1 khỏi dung lượng còn dành cho cache sau khi cấp chỗ cho các slot. Trước phản hồi cấp slot đầu tiên, giao diện chỉ biết ngân sách cấu hình.
+
+Kiểm tra giao diện bằng `python tests/dashboard_ui.py` trong môi trường có Playwright và Chromium. Đặt `CHROMIUM_PATH` nếu dùng binary cục bộ. Bài kiểm tra dùng snapshot mô phỏng và không cần GPU.
+
 ## Bật trace cho một khoảng thời gian
 
 Với preset đã chạy phiên bản mới, thực hiện từ gốc repo. Mặc định trace tắt.
