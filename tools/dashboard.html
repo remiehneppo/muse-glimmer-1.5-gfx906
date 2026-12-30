@@ -3,78 +3,84 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2317191e'/%3E%3Cpath d='M7 24V8l9 10 9-10v16' fill='none' stroke='%2371e6bb' stroke-width='3'/%3E%3C/svg%3E" />
+  <meta name="color-scheme" content="dark light" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2311151b'/%3E%3Cpath d='M7 24V8l9 10 9-10v16' fill='none' stroke='%234fb3e8' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   <title>Muse MI50 · Giám sát suy luận</title>
   <style>
     :root {
       color-scheme: dark;
-      --bg-canvas: #0f1113;
-      --bg-rail: #131518;
-      --bg-surface: #171a1e;
-      --bg-elevated: #1e2228;
-      --bg-inset: #111316;
-      --border-hairline: #272c33;
-      --border-strong: #38404a;
-      --text-ink: #eef1f4;
-      --text-secondary: #b6bec8;
-      --text-muted: #8f98a4;
-      --accent: #4aa8d8;
-      --accent-hover: #5cb5e2;
-      --accent-ink: #0b141a;
-      --accent-soft: color-mix(in srgb, #4aa8d8 14%, transparent);
-      --signal-ok: #3cbf8c;
-      --signal-ok-soft: color-mix(in srgb, #3cbf8c 14%, transparent);
-      --signal-warn: #e0a64b;
-      --signal-warn-soft: color-mix(in srgb, #e0a64b 15%, transparent);
-      --signal-danger: #e56b6f;
-      --signal-danger-soft: color-mix(in srgb, #e56b6f 15%, transparent);
-      --chart-1: #4aa8d8;
-      --chart-2: #3cbf8c;
-      --chart-3: #e0a64b;
-      --chart-4: #8d9de0;
-      --chart-5: #e56b6f;
-      --chart-grid: #22272e;
+      --bg-canvas: #0d1014;
+      --bg-rail: #11151b;
+      --bg-surface: #161b22;
+      --bg-elevated: #1d242d;
+      --bg-inset: #0f1318;
+      --border-hairline: #262e39;
+      --border-strong: #394454;
+      --text-ink: #edf1f7;
+      --text-secondary: #b9c3d0;
+      --text-muted: #8b97a8;
+      --accent: #4fb3e8;
+      --accent-hover: #67c1ef;
+      --accent-ink: #07131a;
+      --accent-soft: color-mix(in srgb, #4fb3e8 14%, transparent);
+      --signal-ok: #3ec995;
+      --signal-ok-soft: color-mix(in srgb, #3ec995 14%, transparent);
+      --signal-warn: #e8b04f;
+      --signal-warn-soft: color-mix(in srgb, #e8b04f 15%, transparent);
+      --signal-danger: #f07579;
+      --signal-danger-soft: color-mix(in srgb, #f07579 16%, transparent);
+      --chart-1: #4fb3e8;
+      --chart-2: #3ec995;
+      --chart-3: #e8b04f;
+      --chart-4: #95a4e8;
+      --chart-5: #f07579;
+      --chart-grid: #222a34;
       --font-sans: "Inter", "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
       --font-mono: "JetBrains Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       --radius-sm: 4px;
       --radius-md: 6px;
-      --rail-width: 228px;
-      --topbar-height: 52px;
+      --rail-width: 240px;
+      --topbar-height: 56px;
+      --control-h: 36px;
       --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
     }
 
     [data-theme="light"] {
       color-scheme: light;
-      --bg-canvas: #f2f1ed;
-      --bg-rail: #eae8e1;
-      --bg-surface: #faf9f6;
+      --bg-canvas: #f2f1ec;
+      --bg-rail: #eae8e0;
+      --bg-surface: #fbfaf7;
       --bg-elevated: #ffffff;
-      --bg-inset: #e6e3dc;
-      --border-hairline: #d4d0c6;
-      --border-strong: #b6b1a5;
-      --text-ink: #1b1d20;
-      --text-secondary: #43484f;
-      --text-muted: #5d636c;
-      --accent: #1d6f9a;
-      --accent-hover: #185e83;
+      --bg-inset: #e7e4dc;
+      --border-hairline: #d5d0c5;
+      --border-strong: #b1aba0;
+      --text-ink: #171a1f;
+      --text-secondary: #3e4550;
+      --text-muted: #525965;
+      --accent: #136896;
+      --accent-hover: #0e557b;
       --accent-ink: #ffffff;
-      --accent-soft: color-mix(in srgb, #1d6f9a 11%, transparent);
-      --signal-ok: #1b7d59;
-      --signal-ok-soft: color-mix(in srgb, #1b7d59 12%, transparent);
-      --signal-warn: #95600a;
-      --signal-warn-soft: color-mix(in srgb, #95600a 12%, transparent);
-      --signal-danger: #b8373e;
-      --signal-danger-soft: color-mix(in srgb, #b8373e 12%, transparent);
-      --chart-1: #1d6f9a;
-      --chart-2: #1b7d59;
-      --chart-3: #b07310;
-      --chart-4: #4c5ea8;
-      --chart-5: #b8373e;
-      --chart-grid: #e0ddd5;
+      --accent-soft: color-mix(in srgb, #136896 11%, transparent);
+      --signal-ok: #146f4e;
+      --signal-ok-soft: color-mix(in srgb, #146f4e 12%, transparent);
+      --signal-warn: #8c5605;
+      --signal-warn-soft: color-mix(in srgb, #8c5605 12%, transparent);
+      --signal-danger: #b52b34;
+      --signal-danger-soft: color-mix(in srgb, #b52b34 12%, transparent);
+      --chart-1: #136896;
+      --chart-2: #146f4e;
+      --chart-3: #9e6208;
+      --chart-4: #475aa3;
+      --chart-5: #b52b34;
+      --chart-grid: #ddd9cf;
     }
 
     *, *::before, *::after { box-sizing: border-box; }
     [hidden] { display: none !important; }
+
+    html {
+      scroll-padding-top: calc(var(--topbar-height) + 16px);
+    }
 
     html, body {
       margin: 0;
@@ -86,6 +92,7 @@
       line-height: 1.45;
       -webkit-font-smoothing: antialiased;
       scrollbar-gutter: stable;
+      overflow-x: clip;
     }
 
     ::selection {
@@ -106,6 +113,26 @@
       outline-offset: 2px;
     }
 
+    .skip-link {
+      position: fixed;
+      top: 8px;
+      left: 8px;
+      z-index: 100;
+      padding: 8px 14px;
+      border-radius: var(--radius-sm);
+      background: var(--accent);
+      color: var(--accent-ink);
+      font-weight: 600;
+      font-size: 13px;
+      text-decoration: none;
+      transform: translateY(-160%);
+      transition: transform 140ms var(--ease-out);
+    }
+
+    .skip-link:focus {
+      transform: translateY(0);
+    }
+
     .num, .mono {
       font-family: var(--font-mono);
       font-variant-numeric: tabular-nums;
@@ -124,6 +151,11 @@
       border: none;
     }
 
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
     .sr-only {
       position: absolute;
       width: 1px;
@@ -133,7 +165,18 @@
       white-space: nowrap;
     }
 
-    /* App Shell (Strata rail + sticky telemetry bar) */
+    kbd {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      line-height: 1;
+      padding: 2px 5px;
+      border-radius: 3px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-inset);
+      color: var(--text-muted);
+    }
+
+    /* App Shell */
     .shell {
       display: grid;
       grid-template-columns: var(--rail-width) minmax(0, 1fr);
@@ -148,22 +191,23 @@
       border-right: 1px solid var(--border-hairline);
       display: flex;
       flex-direction: column;
-      padding: 14px 10px;
+      padding: 12px;
       z-index: 30;
+      overflow-y: auto;
     }
 
     .brand {
       display: flex;
       align-items: center;
       gap: 10px;
-      padding: 6px 10px 14px;
+      padding: 6px 8px 14px;
       border-bottom: 1px solid var(--border-hairline);
       margin-bottom: 12px;
     }
 
     .brand-mark {
-      width: 28px;
-      height: 28px;
+      width: 32px;
+      height: 32px;
       border-radius: var(--radius-sm);
       border: 1px solid var(--border-strong);
       background: var(--bg-surface);
@@ -173,28 +217,51 @@
       color: var(--accent);
     }
 
+    .brand-meta { min-width: 0; flex: 1; }
+
     .brand-name {
       font-weight: 600;
-      font-size: 13.5px;
-      letter-spacing: -0.01em;
+      font-size: 14px;
+      letter-spacing: -0.015em;
       color: var(--text-ink);
       line-height: 1.2;
     }
 
     .brand-sub {
-      font-size: 11px;
+      font-size: 11.5px;
       color: var(--text-muted);
       line-height: 1.25;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      max-width: 150px;
+    }
+
+    .mobile-close-rail {
+      display: none;
+      width: 36px;
+      height: 36px;
+      align-items: center;
+      justify-content: center;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      flex-shrink: 0;
+    }
+
+    .nav-group-label {
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      padding: 4px 10px 6px;
     }
 
     .nav-list {
       display: flex;
       flex-direction: column;
-      gap: 2px;
+      gap: 4px;
       flex: 1;
     }
 
@@ -205,12 +272,13 @@
       width: 100%;
       padding: 8px 10px;
       border-radius: var(--radius-sm);
+      border: 1px solid transparent;
       font-size: 13px;
       font-weight: 500;
       color: var(--text-secondary);
       text-align: left;
-      transition: background 160ms var(--ease-out), color 160ms var(--ease-out);
-      min-height: 36px;
+      transition: background 150ms var(--ease-out), color 150ms var(--ease-out), border-color 150ms var(--ease-out);
+      min-height: var(--control-h);
     }
 
     .nav-btn:hover {
@@ -220,36 +288,48 @@
 
     .nav-btn[aria-current="page"] {
       background: var(--accent-soft);
+      border-color: color-mix(in srgb, var(--accent) 32%, transparent);
       color: var(--text-ink);
+      font-weight: 600;
     }
 
     .nav-btn[aria-current="page"] svg { color: var(--accent); }
 
-    .nav-badge {
+    .nav-tail {
       margin-left: auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .nav-badge {
       font-family: var(--font-mono);
       font-variant-numeric: tabular-nums;
       font-size: 11px;
-      padding: 1px 6px;
+      padding: 2px 6px;
       border-radius: var(--radius-sm);
       border: 1px solid var(--border-hairline);
       background: var(--bg-surface);
       color: var(--text-secondary);
     }
 
+    .nav-kbd { opacity: 0.7; }
+
     .rail-foot {
       border-top: 1px solid var(--border-hairline);
-      padding: 12px 10px 2px;
+      padding: 12px 8px 4px;
+      margin-top: 12px;
       display: flex;
       flex-direction: column;
       gap: 6px;
-      font-size: 11.5px;
+      font-size: 12px;
       color: var(--text-muted);
     }
 
     .rail-kv {
       display: flex;
       justify-content: space-between;
+      align-items: baseline;
       gap: 8px;
     }
 
@@ -258,6 +338,40 @@
       font-weight: 500;
       font-family: var(--font-mono);
       font-variant-numeric: tabular-nums;
+      text-align: right;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 126px;
+    }
+
+    .rail-flags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 4px;
+    }
+
+    .flag-chip {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      padding: 2px 6px;
+      border-radius: 3px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+    }
+
+    .flag-chip.accent {
+      border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .flag-chip.warn {
+      border-color: color-mix(in srgb, var(--signal-warn) 45%, transparent);
+      background: var(--signal-warn-soft);
+      color: var(--signal-warn);
     }
 
     .main-col {
@@ -270,34 +384,35 @@
     .topbar {
       position: sticky;
       top: 0;
-      height: var(--topbar-height);
+      min-height: var(--topbar-height);
       background: var(--bg-rail);
       border-bottom: 1px solid var(--border-hairline);
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 0 20px;
+      padding: 8px 20px;
       z-index: 20;
     }
 
     .topbar-left {
       display: flex;
       align-items: center;
-      gap: 12px;
+      gap: 10px;
       min-width: 0;
     }
 
     .mobile-menu-btn {
       display: none;
-      width: 36px;
-      height: 36px;
+      width: var(--control-h);
+      height: var(--control-h);
       border: 1px solid var(--border-hairline);
       border-radius: var(--radius-sm);
       background: var(--bg-surface);
       align-items: center;
       justify-content: center;
       color: var(--text-ink);
+      flex-shrink: 0;
     }
 
     .page-title {
@@ -306,42 +421,65 @@
       font-weight: 600;
       letter-spacing: -0.015em;
       white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     .status-pill {
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      padding: 3px 9px;
+      padding: 4px 10px;
       border-radius: var(--radius-sm);
       border: 1px solid var(--border-hairline);
       background: var(--bg-surface);
-      font-size: 11.5px;
+      font-size: 12px;
       font-weight: 600;
-      letter-spacing: 0.02em;
+      letter-spacing: 0.01em;
       color: var(--text-secondary);
       white-space: nowrap;
+      flex-shrink: 0;
     }
 
-    .status-pill.ok { border-color: color-mix(in srgb, var(--signal-ok) 45%, transparent); background: var(--signal-ok-soft); color: var(--signal-ok); }
-    .status-pill.busy { border-color: color-mix(in srgb, var(--accent) 50%, transparent); background: var(--accent-soft); color: var(--accent); }
-    .status-pill.warn { border-color: color-mix(in srgb, var(--signal-warn) 50%, transparent); background: var(--signal-warn-soft); color: var(--signal-warn); }
-    .status-pill.danger { border-color: color-mix(in srgb, var(--signal-danger) 50%, transparent); background: var(--signal-danger-soft); color: var(--signal-danger); }
+    .status-pill.ok {
+      border-color: color-mix(in srgb, var(--signal-ok) 45%, transparent);
+      background: var(--signal-ok-soft);
+      color: var(--signal-ok);
+    }
+
+    .status-pill.busy {
+      border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .status-pill.warn {
+      border-color: color-mix(in srgb, var(--signal-warn) 50%, transparent);
+      background: var(--signal-warn-soft);
+      color: var(--signal-warn);
+    }
+
+    .status-pill.danger {
+      border-color: color-mix(in srgb, var(--signal-danger) 50%, transparent);
+      background: var(--signal-danger-soft);
+      color: var(--signal-danger);
+    }
 
     .pulse-dot {
       width: 7px;
       height: 7px;
       border-radius: 50%;
       background: currentColor;
+      flex-shrink: 0;
     }
 
     @media (prefers-reduced-motion: no-preference) {
       .status-pill.busy .pulse-dot {
-        animation: pulse-op 1.4s ease-in-out infinite;
+        animation: pulse-op 1.3s ease-in-out infinite;
       }
       @keyframes pulse-op {
-        0%, 100% { opacity: 1; scale: 1; }
-        50% { opacity: 0.35; scale: 0.85; }
+        0%, 100% { opacity: 1; transform: scale(1); }
+        50% { opacity: 0.35; transform: scale(0.82); }
       }
     }
 
@@ -350,6 +488,7 @@
       align-items: center;
       gap: 8px;
       min-width: 0;
+      flex-shrink: 0;
     }
 
     .chip-strip {
@@ -362,7 +501,8 @@
       display: inline-flex;
       align-items: center;
       gap: 5px;
-      padding: 4px 8px;
+      height: 30px;
+      padding: 0 8px;
       border: 1px solid var(--border-hairline);
       border-radius: var(--radius-sm);
       background: var(--bg-surface);
@@ -375,38 +515,59 @@
       font-family: var(--font-mono);
       font-variant-numeric: tabular-nums;
       color: var(--text-ink);
-      font-weight: 500;
+      font-weight: 600;
     }
+
+    .tel-chip.warn {
+      border-color: color-mix(in srgb, var(--signal-warn) 45%, transparent);
+      background: var(--signal-warn-soft);
+    }
+    .tel-chip.warn strong { color: var(--signal-warn); }
+
+    .tel-chip.danger {
+      border-color: color-mix(in srgb, var(--signal-danger) 48%, transparent);
+      background: var(--signal-danger-soft);
+    }
+    .tel-chip.danger strong { color: var(--signal-danger); }
 
     .ctrl-btn {
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 6px;
-      height: 32px;
-      padding: 0 10px;
+      min-height: var(--control-h);
+      padding: 0 12px;
       border: 1px solid var(--border-hairline);
       border-radius: var(--radius-sm);
       background: var(--bg-surface);
       color: var(--text-secondary);
-      font-size: 12px;
+      font-size: 12.5px;
       font-weight: 500;
       transition: background 150ms var(--ease-out), border-color 150ms var(--ease-out), color 150ms var(--ease-out);
       white-space: nowrap;
+      flex-shrink: 0;
     }
 
-    .ctrl-btn:hover {
+    .ctrl-btn:hover:not(:disabled) {
       background: var(--bg-elevated);
       border-color: var(--border-strong);
       color: var(--text-ink);
+    }
+
+    .ctrl-btn[aria-pressed="false"].stream-btn {
+      border-color: color-mix(in srgb, var(--signal-warn) 48%, transparent);
+      background: var(--signal-warn-soft);
+      color: var(--signal-warn);
     }
 
     .ctrl-btn.primary {
       background: var(--accent);
       border-color: var(--accent);
       color: var(--accent-ink);
+      font-weight: 600;
     }
 
-    .ctrl-btn.primary:hover {
+    .ctrl-btn.primary:hover:not(:disabled) {
       background: var(--accent-hover);
       border-color: var(--accent-hover);
       color: var(--accent-ink);
@@ -418,20 +579,36 @@
       background: var(--signal-danger-soft);
     }
 
-    .ctrl-btn.danger:hover {
+    .ctrl-btn.danger:hover:not(:disabled) {
       background: color-mix(in srgb, var(--signal-danger) 24%, transparent);
     }
 
     .ctrl-btn.icon-only {
-      width: 32px;
+      width: var(--control-h);
       padding: 0;
-      justify-content: center;
+    }
+
+    .ctrl-btn.sm {
+      min-height: 30px;
+      padding: 0 10px;
+      font-size: 12px;
+    }
+
+    .stream-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--signal-ok);
+    }
+
+    .ctrl-btn[aria-pressed="false"] .stream-dot {
+      background: var(--signal-warn);
     }
 
     /* Main Content Strata */
     .content {
-      padding: 20px 24px 36px;
-      max-width: 1480px;
+      padding: 20px 24px 40px;
+      max-width: 1520px;
       width: 100%;
       margin: 0 auto;
       display: flex;
@@ -444,7 +621,8 @@
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 10px 14px;
+      flex-wrap: wrap;
+      padding: 12px 16px;
       border-radius: var(--radius-md);
       border: 1px solid color-mix(in srgb, var(--signal-danger) 48%, transparent);
       background: var(--signal-danger-soft);
@@ -457,13 +635,14 @@
       align-items: center;
       gap: 8px;
       color: var(--signal-danger);
+      font-weight: 500;
     }
 
     .view[hidden] { display: none !important; }
     .view {
       display: flex;
       flex-direction: column;
-      gap: 18px;
+      gap: 20px;
     }
 
     /* Live Active Inference Band */
@@ -471,12 +650,13 @@
       background: var(--bg-surface);
       border: 1px solid var(--border-hairline);
       border-radius: var(--radius-md);
-      padding: 12px 16px;
+      padding: 14px 16px;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 16px;
       flex-wrap: wrap;
+      transition: border-color 180ms var(--ease-out), background 180ms var(--ease-out);
     }
 
     .active-band.is-busy {
@@ -489,13 +669,18 @@
       align-items: center;
       gap: 12px;
       min-width: 0;
-      flex: 1;
+      flex: 1 1 260px;
     }
 
+    .active-copy { min-width: 0; }
+
     .active-title {
-      font-size: 13px;
+      font-size: 13.5px;
       font-weight: 600;
       color: var(--text-ink);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
     .active-sub {
@@ -503,14 +688,14 @@
       color: var(--text-muted);
       display: flex;
       flex-wrap: wrap;
-      gap: 12px;
+      gap: 6px 12px;
       margin-top: 2px;
     }
 
     .active-stats {
       display: flex;
       align-items: center;
-      gap: 18px;
+      gap: 16px;
       flex-wrap: wrap;
     }
 
@@ -518,6 +703,7 @@
       display: flex;
       flex-direction: column;
       align-items: flex-end;
+      min-width: 64px;
     }
 
     .active-metric span {
@@ -529,10 +715,11 @@
       font-family: var(--font-mono);
       font-variant-numeric: tabular-nums;
       font-size: 13.5px;
+      font-weight: 600;
       color: var(--text-ink);
     }
 
-    /* Stratified KPI Hairline Grid (no nested cards) */
+    /* Stratified KPI Hairline Grid */
     .kpi-grid {
       display: grid;
       grid-template-columns: repeat(6, minmax(0, 1fr));
@@ -547,11 +734,18 @@
       border-right: 1px solid var(--border-hairline);
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 6px;
       min-width: 0;
     }
 
     .kpi-cell:last-child { border-right: none; }
+
+    .kpi-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
 
     .kpi-label {
       font-size: 11.5px;
@@ -562,14 +756,28 @@
       text-overflow: ellipsis;
     }
 
+    .kpi-tag {
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 3px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .kpi-tag.ok { background: var(--signal-ok-soft); color: var(--signal-ok); }
+    .kpi-tag.warn { background: var(--signal-warn-soft); color: var(--signal-warn); }
+    .kpi-tag.danger { background: var(--signal-danger-soft); color: var(--signal-danger); }
+    .kpi-tag.info { background: var(--accent-soft); color: var(--accent); }
+
     .kpi-value {
       font-family: var(--font-mono);
       font-variant-numeric: tabular-nums;
-      font-size: 21px;
+      font-size: 22px;
       font-weight: 600;
-      letter-spacing: -0.02em;
+      letter-spacing: -0.025em;
       color: var(--text-ink);
-      line-height: 1.2;
+      line-height: 1.15;
     }
 
     .kpi-value small {
@@ -577,6 +785,20 @@
       font-weight: 400;
       color: var(--text-muted);
       margin-left: 3px;
+    }
+
+    .kpi-micro-bar {
+      height: 4px;
+      background: var(--bg-inset);
+      border-radius: 2px;
+      overflow: hidden;
+    }
+
+    .kpi-micro-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      transition: width 220ms var(--ease-out), background 180ms var(--ease-out);
     }
 
     .kpi-meta {
@@ -587,7 +809,7 @@
       text-overflow: ellipsis;
     }
 
-    /* Two-column Strata Panels */
+    /* Multi-column Strata Layouts */
     .grid-2 {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -619,6 +841,21 @@
       flex-wrap: wrap;
     }
 
+    .panel-head-left {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+
+    .panel-head-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
     .panel-title {
       margin: 0;
       font-size: 13.5px;
@@ -630,13 +867,18 @@
     .panel-sub {
       font-size: 12px;
       color: var(--text-muted);
-      margin-left: 6px;
       font-weight: 400;
     }
 
     .panel-body {
-      padding: 14px 16px;
+      padding: 16px;
       min-width: 0;
+    }
+
+    .panel-body.stack {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
     }
 
     .panel-body.flush { padding: 0; }
@@ -652,24 +894,36 @@
     }
 
     .seg button {
-      padding: 3px 9px;
+      min-height: 28px;
+      padding: 0 10px;
       font-size: 11.5px;
       font-weight: 500;
       color: var(--text-muted);
       border-radius: 3px;
       transition: background 140ms var(--ease-out), color 140ms var(--ease-out);
+      white-space: nowrap;
+    }
+
+    .seg button:hover {
+      color: var(--text-ink);
     }
 
     .seg button[aria-pressed="true"] {
       background: var(--bg-elevated);
       color: var(--text-ink);
+      font-weight: 600;
     }
 
-    /* SVG Charts */
+    /* Interactive SVG Charts */
     .chart-wrap {
       position: relative;
       width: 100%;
-      height: 210px;
+      height: 224px;
+      border-radius: var(--radius-sm);
+    }
+
+    .chart-wrap.compact {
+      height: 184px;
     }
 
     .chart-svg {
@@ -677,29 +931,69 @@
       height: 100%;
       display: block;
       overflow: visible;
+      cursor: crosshair;
     }
 
     .chart-legend {
       display: flex;
       align-items: center;
-      gap: 14px;
-      font-size: 11.5px;
+      gap: 8px;
+      font-size: 12px;
       color: var(--text-secondary);
-      margin-top: 8px;
+      margin-top: 10px;
       flex-wrap: wrap;
+    }
+
+    .legend-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-height: 28px;
+      padding: 2px 8px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-inset);
+      color: var(--text-secondary);
+      font-size: 11.5px;
+      transition: opacity 140ms var(--ease-out), border-color 140ms var(--ease-out);
+    }
+
+    .legend-btn:hover {
+      border-color: var(--border-strong);
+      color: var(--text-ink);
+    }
+
+    .legend-btn[aria-pressed="false"] {
+      opacity: 0.45;
+      text-decoration: line-through;
+    }
+
+    .legend-btn strong {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--text-ink);
+      font-weight: 600;
     }
 
     .legend-item {
       display: inline-flex;
       align-items: center;
       gap: 6px;
+      font-size: 12px;
     }
 
     .legend-swatch {
       width: 10px;
-      height: 2px;
+      height: 3px;
       border-radius: 1px;
       display: inline-block;
+      flex-shrink: 0;
+    }
+
+    .legend-swatch.box {
+      width: 10px;
+      height: 10px;
+      border-radius: 2px;
     }
 
     .chart-tip {
@@ -709,12 +1003,20 @@
       background: var(--bg-elevated);
       border: 1px solid var(--border-strong);
       border-radius: var(--radius-sm);
-      padding: 6px 9px;
+      padding: 8px 10px;
       font-size: 11.5px;
       color: var(--text-ink);
       white-space: nowrap;
-      z-index: 5;
+      z-index: 6;
       display: none;
+    }
+
+    .chart-tip-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-top: 2px;
     }
 
     /* Bars & Meters */
@@ -728,6 +1030,7 @@
     }
 
     .bar-track.lg { height: 18px; }
+    .bar-track.xl { height: 26px; }
 
     .bar-seg {
       height: 100%;
@@ -737,17 +1040,22 @@
     .stat-list {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 10px 16px;
+      gap: 10px 20px;
+    }
+
+    .stat-list.single {
+      grid-template-columns: 1fr;
     }
 
     .stat-row {
       display: flex;
       align-items: baseline;
       justify-content: space-between;
-      gap: 8px;
-      padding-bottom: 7px;
+      gap: 12px;
+      padding-bottom: 8px;
       border-bottom: 1px solid var(--border-hairline);
       font-size: 12.5px;
+      min-width: 0;
     }
 
     .stat-row span { color: var(--text-muted); }
@@ -756,6 +1064,13 @@
       font-family: var(--font-mono);
       font-variant-numeric: tabular-nums;
       font-weight: 500;
+      text-align: right;
+      word-break: break-word;
+    }
+
+    .stat-row.plain {
+      border-bottom: none;
+      padding-bottom: 0;
     }
 
     /* Tables */
@@ -772,7 +1087,7 @@
 
     th {
       text-align: left;
-      padding: 9px 12px;
+      padding: 10px 12px;
       font-size: 11px;
       font-weight: 600;
       color: var(--text-muted);
@@ -781,8 +1096,22 @@
       white-space: nowrap;
     }
 
+    .sort-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      color: inherit;
+      font-weight: 600;
+      font-size: 11px;
+      padding: 2px 0;
+    }
+
+    .sort-btn:hover { color: var(--text-ink); }
+    th[aria-sort="ascending"] .sort-btn,
+    th[aria-sort="descending"] .sort-btn { color: var(--accent); }
+
     td {
-      padding: 9px 12px;
+      padding: 10px 12px;
       border-bottom: 1px solid var(--border-hairline);
       color: var(--text-secondary);
       white-space: nowrap;
@@ -790,6 +1119,7 @@
     }
 
     th.num-col, td.num-col { text-align: right; }
+    th.num-col .sort-btn { justify-content: flex-end; }
 
     tbody tr:last-child td { border-bottom: none; }
 
@@ -798,25 +1128,66 @@
       transition: background 120ms var(--ease-out);
     }
 
-    tbody tr.clickable:hover { background: var(--bg-elevated); }
+    tbody tr.clickable:hover,
+    tbody tr.clickable:focus-within {
+      background: var(--bg-elevated);
+    }
+
+    .row-trigger {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--text-ink);
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      text-align: left;
+      padding: 2px 4px;
+      margin: -2px -4px;
+      border-radius: 3px;
+    }
+
+    .row-trigger:hover {
+      color: var(--accent);
+      text-decoration: underline;
+    }
 
     .badge {
       display: inline-flex;
       align-items: center;
-      gap: 4px;
-      padding: 2px 7px;
+      gap: 5px;
+      padding: 3px 8px;
       border-radius: var(--radius-sm);
       border: 1px solid var(--border-hairline);
-      font-size: 11px;
-      font-weight: 500;
+      font-size: 11.5px;
+      font-weight: 600;
       background: var(--bg-inset);
       color: var(--text-secondary);
+      white-space: nowrap;
     }
 
-    .badge.ok { color: var(--signal-ok); border-color: color-mix(in srgb, var(--signal-ok) 40%, transparent); background: var(--signal-ok-soft); }
-    .badge.warn { color: var(--signal-warn); border-color: color-mix(in srgb, var(--signal-warn) 40%, transparent); background: var(--signal-warn-soft); }
-    .badge.danger { color: var(--signal-danger); border-color: color-mix(in srgb, var(--signal-danger) 40%, transparent); background: var(--signal-danger-soft); }
-    .badge.info { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); background: var(--accent-soft); }
+    .badge.ok {
+      color: var(--signal-ok);
+      border-color: color-mix(in srgb, var(--signal-ok) 42%, transparent);
+      background: var(--signal-ok-soft);
+    }
+
+    .badge.warn {
+      color: var(--signal-warn);
+      border-color: color-mix(in srgb, var(--signal-warn) 42%, transparent);
+      background: var(--signal-warn-soft);
+    }
+
+    .badge.danger {
+      color: var(--signal-danger);
+      border-color: color-mix(in srgb, var(--signal-danger) 44%, transparent);
+      background: var(--signal-danger-soft);
+    }
+
+    .badge.info {
+      color: var(--accent);
+      border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+      background: var(--accent-soft);
+    }
 
     /* Filters bar */
     .filter-bar {
@@ -824,45 +1195,63 @@
       align-items: center;
       gap: 8px;
       flex-wrap: wrap;
+      width: 100%;
     }
 
-    .input {
-      height: 32px;
+    .filter-summary {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-left: auto;
+      white-space: nowrap;
+    }
+
+    .input, .select {
+      min-height: var(--control-h);
       padding: 0 10px;
       border: 1px solid var(--border-hairline);
       border-radius: var(--radius-sm);
       background: var(--bg-inset);
       color: var(--text-ink);
       font-size: 12.5px;
-      min-width: 220px;
+    }
+
+    .input {
+      min-width: 0;
+      flex: 1 1 200px;
+      max-width: 300px;
     }
 
     .input::placeholder { color: var(--text-muted); }
 
-    .select {
-      height: 32px;
-      padding: 0 8px;
-      border: 1px solid var(--border-hairline);
-      border-radius: var(--radius-sm);
-      background: var(--bg-inset);
-      color: var(--text-ink);
-      font-size: 12.5px;
+    .input[aria-invalid="true"] {
+      border-color: var(--signal-danger);
+    }
+
+    .input-group {
+      display: flex;
+      gap: 6px;
+      align-items: stretch;
+    }
+
+    .input-group .input {
+      max-width: none;
+      flex: 1 1 auto;
     }
 
     /* Empty & Skeleton States */
     .empty-state {
-      padding: 28px 18px;
+      padding: 28px 20px;
       display: flex;
       flex-direction: column;
       align-items: center;
       text-align: center;
-      gap: 8px;
+      gap: 10px;
       color: var(--text-muted);
     }
 
     .empty-state h3 {
-      margin: 4px 0 0;
-      font-size: 13.5px;
+      margin: 0;
+      font-size: 14px;
       font-weight: 600;
       color: var(--text-ink);
     }
@@ -870,17 +1259,26 @@
     .empty-state p {
       margin: 0;
       font-size: 12.5px;
-      max-width: 52ch;
+      max-width: 56ch;
+      color: var(--text-secondary);
+    }
+
+    .code-wrap {
+      width: 100%;
+      max-width: 700px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 4px;
     }
 
     .code-box {
-      margin-top: 8px;
+      margin: 0;
       width: 100%;
-      max-width: 680px;
       background: var(--bg-inset);
       border: 1px solid var(--border-hairline);
       border-radius: var(--radius-sm);
-      padding: 10px 12px;
+      padding: 12px;
       text-align: left;
       font-family: var(--font-mono);
       font-size: 11.5px;
@@ -908,27 +1306,27 @@
       }
     }
 
-    /* Native Dialogs (Inspector & Quick Test) */
+    /* Native Dialogs (Inspector & Auth / Ping) */
     dialog {
       background: var(--bg-surface);
       color: var(--text-ink);
       border: 1px solid var(--border-strong);
       border-radius: var(--radius-md);
       padding: 0;
-      max-width: 520px;
+      max-width: 560px;
       width: calc(100vw - 24px);
     }
 
     dialog::backdrop {
-      background: rgba(0, 0, 0, 0.56);
+      background: rgba(6, 9, 13, 0.62);
     }
 
     dialog.drawer {
       margin: 0 0 0 auto;
       height: 100vh;
       max-height: 100vh;
-      max-width: 440px;
-      width: calc(100vw - 24px);
+      max-width: 480px;
+      width: calc(100vw - 16px);
       border-radius: 0;
       border-right: none;
       border-top: none;
@@ -941,28 +1339,59 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
+      gap: 10px;
+      background: var(--bg-rail);
     }
 
     .dialog-head h2 {
       margin: 0;
-      font-size: 14px;
+      font-size: 14.5px;
       font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
     .dialog-body {
       padding: 16px;
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 16px;
       overflow-y: auto;
-      max-height: calc(100vh - 60px);
+      max-height: calc(100vh - 65px);
+    }
+
+    .dialog-section {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .dialog-section:last-child {
+      border-bottom: none;
+      padding-bottom: 0;
+    }
+
+    .dialog-section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .dialog-section h3 {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-ink);
     }
 
     .field {
       display: flex;
       flex-direction: column;
-      gap: 5px;
+      gap: 6px;
     }
 
     .field label {
@@ -971,26 +1400,63 @@
       color: var(--text-secondary);
     }
 
+    .field-hint {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      margin: 0;
+    }
+
+    .field-error {
+      font-size: 12px;
+      color: var(--signal-danger);
+      min-height: 16px;
+    }
+
+    .field-error.ok {
+      color: var(--signal-ok);
+    }
+
     .field textarea {
-      padding: 8px 10px;
+      padding: 10px;
       border: 1px solid var(--border-hairline);
       border-radius: var(--radius-sm);
       background: var(--bg-inset);
       color: var(--text-ink);
       font-size: 12.5px;
       resize: vertical;
-      min-height: 70px;
+      min-height: 76px;
+      line-height: 1.45;
+    }
+
+    .btn-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+
+    .btn-row.end {
+      justify-content: flex-end;
     }
 
     .ping-result {
-      padding: 10px 12px;
+      padding: 12px;
       border: 1px solid var(--border-hairline);
       border-radius: var(--radius-sm);
       background: var(--bg-inset);
+      font-family: var(--font-mono);
       font-size: 12px;
       color: var(--text-secondary);
       white-space: pre-wrap;
       word-break: break-word;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+
+    .ping-result.error {
+      border-color: color-mix(in srgb, var(--signal-danger) 55%, transparent);
+      color: var(--signal-danger);
+      background: var(--signal-danger-soft);
     }
 
     .gauge-card {
@@ -1000,12 +1466,14 @@
       border-radius: var(--radius-sm);
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 8px;
     }
 
     .gauge-head {
       display: flex;
       justify-content: space-between;
+      align-items: center;
+      gap: 8px;
       font-size: 12px;
       color: var(--text-muted);
     }
@@ -1014,24 +1482,33 @@
       font-family: var(--font-mono);
       font-variant-numeric: tabular-nums;
       color: var(--text-ink);
+      font-weight: 600;
+    }
+
+    .gauge-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
     }
 
     .dpm-pills {
       display: flex;
       flex-wrap: wrap;
       gap: 4px;
-      margin-top: 4px;
+      margin-top: 6px;
     }
 
     .dpm-pill {
       font-family: var(--font-mono);
       font-variant-numeric: tabular-nums;
-      font-size: 10.5px;
-      padding: 2px 5px;
+      font-size: 11px;
+      padding: 2px 6px;
       border-radius: 3px;
       border: 1px solid var(--border-hairline);
       color: var(--text-muted);
-      background: var(--bg-surface);
+      background: var(--bg-inset);
     }
 
     .dpm-pill.active {
@@ -1045,11 +1522,50 @@
       display: none;
       position: fixed;
       inset: 0;
-      background: rgba(0, 0, 0, 0.5);
+      background: rgba(6, 9, 13, 0.56);
       z-index: 25;
     }
 
-    /* Responsive Breakpoints */
+    /* Polite Toast Notifications */
+    .toast-region {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 90;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-width: min(360px, calc(100vw - 24px));
+      pointer-events: none;
+    }
+
+    .toast {
+      pointer-events: auto;
+      padding: 10px 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elevated);
+      color: var(--text-ink);
+      font-size: 12.5px;
+      font-weight: 500;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .toast.ok { border-color: color-mix(in srgb, var(--signal-ok) 50%, transparent); }
+    .toast.danger { border-color: color-mix(in srgb, var(--signal-danger) 55%, transparent); color: var(--signal-danger); }
+
+    /* Latency breakdown legend */
+    .lat-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+
+    /* Responsive Breakpoints (1440 -> 1024 -> 768 -> 320) */
     @media (max-width: 1280px) {
       .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
       .kpi-cell:nth-child(3) { border-right: none; }
@@ -1057,10 +1573,15 @@
       .chip-strip .tel-chip.hide-md { display: none; }
     }
 
-    @media (max-width: 960px) {
+    @media (max-width: 1024px) {
       .grid-2, .grid-3 { grid-template-columns: 1fr; }
-      .stat-list { grid-template-columns: 1fr; }
       .chip-strip { display: none; }
+    }
+
+    @media (max-width: 820px), (pointer: coarse) {
+      :root {
+        --control-h: 40px;
+      }
     }
 
     @media (max-width: 820px) {
@@ -1069,91 +1590,164 @@
         position: fixed;
         left: 0;
         top: 0;
+        width: min(280px, 86vw);
         transform: translateX(-100%);
         transition: transform 200ms var(--ease-out);
       }
       .rail.open { transform: translateX(0); }
       .mobile-backdrop.open { display: block; }
       .mobile-menu-btn { display: inline-flex; }
-      .topbar { padding: 0 12px; }
-      .content { padding: 14px 12px 28px; }
+      .mobile-close-rail { display: inline-flex; }
+      .nav-kbd { display: none; }
+      .topbar { padding: 8px 12px; gap: 8px; }
+      .content { padding: 14px 12px 32px; gap: 14px; }
+      .stat-list { grid-template-columns: 1fr; }
       .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .kpi-cell { border-right: 1px solid var(--border-hairline); border-bottom: 1px solid var(--border-hairline); }
+      .kpi-cell {
+        border-right: 1px solid var(--border-hairline);
+        border-bottom: 1px solid var(--border-hairline);
+      }
       .kpi-cell:nth-child(2n) { border-right: none; }
       .kpi-cell:nth-last-child(-n+2) { border-bottom: none; }
+      .filter-summary { margin-left: 0; width: 100%; }
+      .input { max-width: none; width: 100%; }
+      .toast-region { right: 12px; bottom: 12px; }
+    }
+
+    @media (max-width: 520px) {
+      .ctrl-btn { padding: 0 10px; }
+      .active-stats { gap: 12px; width: 100%; justify-content: space-between; }
+      .active-metric { align-items: flex-start; }
+    }
+
+    @media (max-width: 480px) {
+      .topbar {
+        flex-wrap: wrap;
+        row-gap: 8px;
+        padding: 8px 12px;
+      }
+      .topbar-left {
+        width: 100%;
+        justify-content: flex-start;
+      }
+      .topbar-left .page-title {
+        flex: 1 1 auto;
+      }
+      .topbar-right {
+        width: 100%;
+        justify-content: flex-end;
+      }
+      .topbar-right .hide-xs {
+        display: inline;
+      }
+    }
+
+    @media (max-width: 380px) {
+      .kpi-grid { grid-template-columns: 1fr; }
+      .kpi-cell { border-right: none; border-bottom: 1px solid var(--border-hairline); }
+      .kpi-cell:last-child { border-bottom: none; }
+      .status-pill { padding: 4px 8px; font-size: 11px; }
+      .page-title { font-size: 14.5px; }
     }
   </style>
 </head>
 <body>
+  <a href="#mainContent" class="skip-link">Bỏ qua đến nội dung chính</a>
+
   <div class="shell">
     <div id="mobileBackdrop" class="mobile-backdrop" aria-hidden="true"></div>
+
     <aside id="sidebar" class="rail" aria-label="Điều hướng chính">
       <div class="brand">
         <div class="brand-mark" aria-hidden="true">
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round">
+          <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round">
             <path d="M2 5.5 8 2l6 3.5L8 9 2 5.5Z"/>
             <path d="M2 8.5 8 12l6-3.5"/>
             <path d="M2 11.5 8 15l6-3.5"/>
           </svg>
         </div>
-        <div style="min-width:0">
+        <div class="brand-meta">
           <div class="brand-name">Muse MI50</div>
-          <div id="railModel" class="brand-sub">đang tải model...</div>
+          <div id="railModel" class="brand-sub">Đang tải model...</div>
         </div>
+        <button type="button" id="closeRailBtn" class="mobile-close-rail" aria-label="Đóng menu điều hướng">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+            <path d="M3 3l10 10M13 3 3 13"/>
+          </svg>
+        </button>
       </div>
 
-      <nav class="nav-list">
+      <div class="nav-group-label" id="navGroupLabel">Giám sát hệ thống</div>
+      <nav class="nav-list" aria-labelledby="navGroupLabel">
         <button type="button" class="nav-btn" data-view="overview" aria-current="page">
-          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
             <rect x="2" y="2" width="5" height="5" rx="1"/>
             <rect x="9" y="2" width="5" height="5" rx="1"/>
             <rect x="2" y="9" width="5" height="5" rx="1"/>
             <rect x="9" y="9" width="5" height="5" rx="1"/>
           </svg>
           <span>Tổng quan</span>
+          <span class="nav-tail"><kbd class="nav-kbd">1</kbd></span>
         </button>
+
         <button type="button" class="nav-btn" data-view="inference">
-          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M1.5 8h3l2-5 3 10 2-5h3"/>
           </svg>
           <span>Luồng Inference</span>
-          <span id="navReqBadge" class="nav-badge">0</span>
+          <span class="nav-tail">
+            <span id="navReqBadge" class="nav-badge" aria-label="Tổng số request">0</span>
+            <kbd class="nav-kbd">2</kbd>
+          </span>
         </button>
+
         <button type="button" class="nav-btn" data-view="cache">
-          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
             <ellipse cx="8" cy="3.5" rx="5.5" ry="2"/>
             <path d="M2.5 3.5v4.5c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2V3.5"/>
             <path d="M2.5 8v4.5c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2V8"/>
           </svg>
           <span>KV Cache &amp; VRAM</span>
+          <span class="nav-tail"><kbd class="nav-kbd">3</kbd></span>
         </button>
+
         <button type="button" class="nav-btn" data-view="hardware">
-          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
             <rect x="4" y="4" width="8" height="8" rx="1"/>
             <path d="M6 1.5V4M10 1.5V4M6 12v2.5M10 12v2.5M1.5 6H4M1.5 10H4M12 6h2.5M12 10h2.5"/>
           </svg>
           <span>Phần cứng MI50</span>
+          <span class="nav-tail"><kbd class="nav-kbd">4</kbd></span>
         </button>
       </nav>
 
-      <div class="rail-foot">
+      <div class="rail-foot" aria-label="Cấu hình engine">
         <div class="rail-kv"><span>Context</span><strong id="railCap">—</strong></div>
         <div class="rail-kv"><span>KV Mode</span><strong id="railKvMode">—</strong></div>
         <div class="rail-kv"><span>DFlash-2</span><strong id="railDflash">—</strong></div>
+        <div class="rail-kv"><span>LoRA</span><strong id="railAdapter">—</strong></div>
         <div class="rail-kv"><span>Uptime</span><strong id="railUptime">—</strong></div>
+        <div id="railFlags" class="rail-flags" aria-label="Cờ tính năng đang bật"></div>
       </div>
     </aside>
 
     <div class="main-col">
       <header class="topbar">
         <div class="topbar-left">
-          <button type="button" id="mobileMenuBtn" class="mobile-menu-btn" aria-label="Mở menu điều hướng">
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+          <button
+            type="button"
+            id="mobileMenuBtn"
+            class="mobile-menu-btn"
+            aria-label="Mở menu điều hướng"
+            aria-controls="sidebar"
+            aria-expanded="false"
+          >
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
               <path d="M2.5 4h11M2.5 8h11M2.5 12h11"/>
             </svg>
           </button>
-          <h1 id="pageTitle" class="page-title">Tổng quan</h1>
-          <span id="statusPill" class="status-pill warn">
+          <h1 id="pageTitle" class="page-title" tabindex="-1">Tổng quan</h1>
+          <span id="statusPill" class="status-pill warn" role="status" aria-live="polite">
             <span class="pulse-dot" aria-hidden="true"></span>
             <span id="statusText">Đang kết nối</span>
           </span>
@@ -1161,28 +1755,41 @@
 
         <div class="topbar-right">
           <div class="chip-strip" aria-label="Thông số nhanh">
-            <span class="tel-chip">Decode <strong id="chipTokS">—</strong></span>
-            <span class="tel-chip hide-md">VRAM <strong id="chipVram">—</strong></span>
-            <span class="tel-chip hide-md">Power <strong id="chipPower">—</strong></span>
-            <span class="tel-chip">Junction <strong id="chipTemp">—</strong></span>
+            <span id="chipTokWrap" class="tel-chip">Decode <strong id="chipTokS">—</strong></span>
+            <span id="chipVramWrap" class="tel-chip hide-md">VRAM <strong id="chipVram">—</strong></span>
+            <span id="chipPowerWrap" class="tel-chip hide-md">Power <strong id="chipPower">—</strong></span>
+            <span id="chipTempWrap" class="tel-chip">Junction <strong id="chipTemp">—</strong></span>
           </div>
-          <button type="button" id="streamToggle" class="ctrl-btn" aria-pressed="true" title="Bật/tắt cập nhật SSE trực tiếp">
-            <span id="streamLabel">Trực tiếp</span>
+
+          <button type="button" id="streamToggle" class="ctrl-btn stream-btn" aria-pressed="true" title="Bật/tắt luồng SSE trực tiếp (Phím P)">
+            <span class="stream-dot" aria-hidden="true"></span>
+            <span id="streamLabel" class="hide-xs">Trực tiếp</span>
           </button>
-          <button type="button" id="themeToggle" class="ctrl-btn icon-only" aria-label="Chuyển giao diện Sáng / Tối" title="Đổi theme Basalt / Limestone">
-            <svg id="themeIcon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+
+          <button type="button" id="themeToggle" class="ctrl-btn icon-only" aria-label="Chuyển sang giao diện Sáng" title="Đổi giao diện Sáng / Tối (Phím T)">
+            <svg id="themeIconSun" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
               <circle cx="8" cy="8" r="3.2"/>
               <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1"/>
             </svg>
+            <svg id="themeIconMoon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+              <path d="M13.2 9.9A5.5 5.5 0 0 1 6.1 2.8a5.6 5.6 0 1 0 7.1 7.1Z"/>
+            </svg>
           </button>
-          <button type="button" id="openPingBtn" class="ctrl-btn primary">API key / Kiểm tra</button>
+
+          <button type="button" id="openPingBtn" class="ctrl-btn primary" title="Xác thực API key & gửi thử nghiệm (Phím K)">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="5.5" cy="8" r="3"/>
+              <path d="M8.5 8H14.5M12.5 8v2.2M10.5 8v1.5"/>
+            </svg>
+            <span class="hide-xs">API / Thử</span>
+          </button>
         </div>
       </header>
 
-      <main class="content">
+      <main id="mainContent" class="content" tabindex="-1">
         <div id="errorBanner" class="alert-banner" role="alert" hidden>
           <div class="msg">
-            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
               <path d="M8 2 14.5 13.5h-13L8 2Z"/>
               <path d="M8 6.5v3.2M8 11.4v.2"/>
             </svg>
@@ -1202,23 +1809,24 @@
             <div class="kpi-cell"><div class="skeleton" style="width:60%;height:12px"></div><div class="skeleton" style="height:26px;margin-top:6px"></div></div>
           </div>
           <div class="grid-2">
-            <div class="panel"><div class="panel-body"><div class="skeleton" style="height:210px"></div></div></div>
-            <div class="panel"><div class="panel-body"><div class="skeleton" style="height:210px"></div></div></div>
+            <div class="panel"><div class="panel-body"><div class="skeleton" style="height:224px"></div></div></div>
+            <div class="panel"><div class="panel-body"><div class="skeleton" style="height:224px"></div></div></div>
           </div>
         </section>
 
         <!-- VIEW 1: OVERVIEW -->
-        <section id="view-overview" class="view" hidden>
+        <section id="view-overview" class="view" aria-label="Tổng quan hệ thống" hidden>
           <div id="activeBand" class="active-band">
             <div class="active-left">
               <span id="activeBadge" class="badge ok">Nhàn rỗi</span>
-              <div style="min-width:0">
+              <div class="active-copy">
                 <div id="activeTitle" class="active-title">Gateway sẵn sàng phục vụ coding agent</div>
                 <div id="activeSub" class="active-sub">Không có request nào đang chạy trên GPU</div>
               </div>
             </div>
             <div class="active-stats">
               <div class="active-metric"><span>Hàng đợi</span><strong id="actQueue">0</strong></div>
+              <div class="active-metric"><span>Live TTFT</span><strong id="actTtft">—</strong></div>
               <div class="active-metric"><span>Tokens đã sinh</span><strong id="actGen">—</strong></div>
               <div class="active-metric"><span>Tốc độ trực tiếp</span><strong id="actTokS">—</strong></div>
               <div class="active-metric"><span>Đã chạy</span><strong id="actElapsed">—</strong></div>
@@ -1228,33 +1836,59 @@
 
           <div class="kpi-grid" aria-label="Chỉ số hiệu năng chính">
             <div class="kpi-cell">
-              <span class="kpi-label">Decode tốc độ</span>
+              <div class="kpi-top">
+                <span class="kpi-label">Decode tốc độ</span>
+                <span id="kpiDecodeTag" class="kpi-tag info" hidden></span>
+              </div>
               <div id="kpiDecode" class="kpi-value">—<small>tok/s</small></div>
               <span id="kpiDecodeMeta" class="kpi-meta">p50 — · p95 —</span>
             </div>
+
             <div class="kpi-cell">
-              <span class="kpi-label">Prefill / TTFT</span>
+              <div class="kpi-top">
+                <span class="kpi-label">Prefill / TTFT</span>
+              </div>
               <div id="kpiTtft" class="kpi-value">—<small>ms</small></div>
               <span id="kpiPrefillMeta" class="kpi-meta">Prefill — tok/s</span>
             </div>
+
             <div class="kpi-cell">
-              <span class="kpi-label">KV Cache Hit Ratio</span>
+              <div class="kpi-top">
+                <span class="kpi-label">KV Cache Hit</span>
+                <span id="kpiHitTag" class="kpi-tag ok" hidden></span>
+              </div>
               <div id="kpiHit" class="kpi-value">—<small>%</small></div>
-              <span id="kpiHitMeta" class="kpi-meta">0 / 0 tokens</span>
+              <div class="kpi-micro-bar" aria-hidden="true"><div id="kpiHitBar" class="kpi-micro-fill"></div></div>
+              <span id="kpiHitMeta" class="kpi-meta">0 / 0 tok</span>
             </div>
+
             <div class="kpi-cell">
-              <span class="kpi-label">DFlash-2 Speculative</span>
+              <div class="kpi-top">
+                <span class="kpi-label">DFlash-2 Draft</span>
+                <span id="kpiDflashTag" class="kpi-tag info" hidden></span>
+              </div>
               <div id="kpiDflash" class="kpi-value">—<small>%</small></div>
-              <span id="kpiDflashMeta" class="kpi-meta">Tắt / chưa chạy</span>
+              <div class="kpi-micro-bar" aria-hidden="true"><div id="kpiDflashBar" class="kpi-micro-fill"></div></div>
+              <span id="kpiDflashMeta" class="kpi-meta">Chưa chạy</span>
             </div>
+
             <div class="kpi-cell">
-              <span class="kpi-label">HBM2 VRAM</span>
+              <div class="kpi-top">
+                <span class="kpi-label">HBM2 VRAM</span>
+                <span id="kpiVramTag" class="kpi-tag ok" hidden></span>
+              </div>
               <div id="kpiVram" class="kpi-value">—<small>GiB</small></div>
+              <div class="kpi-micro-bar" aria-hidden="true"><div id="kpiVramBar" class="kpi-micro-fill"></div></div>
               <span id="kpiVramMeta" class="kpi-meta">Trên tổng 32 GiB</span>
             </div>
+
             <div class="kpi-cell">
-              <span class="kpi-label">MI50 Điện &amp; Nhiệt</span>
+              <div class="kpi-top">
+                <span class="kpi-label">MI50 Điện &amp; Nhiệt</span>
+                <span id="kpiPowerTag" class="kpi-tag ok" hidden></span>
+              </div>
               <div id="kpiPower" class="kpi-value">—<small>W</small></div>
+              <div class="kpi-micro-bar" aria-hidden="true"><div id="kpiPowerBar" class="kpi-micro-fill"></div></div>
               <span id="kpiPowerMeta" class="kpi-meta">Cap 178 W · — °C</span>
             </div>
           </div>
@@ -1262,39 +1896,50 @@
           <div class="grid-2">
             <article class="panel">
               <div class="panel-head">
-                <div>
-                  <h2 class="panel-title">Thông lượng Inference<span class="panel-sub">theo thời gian</span></h2>
+                <div class="panel-head-left">
+                  <h2 class="panel-title">Thông lượng Inference</h2>
+                  <span class="panel-sub">2 trục Y</span>
                 </div>
-                <div class="seg" role="group" aria-label="Chế độ biểu đồ thông lượng">
-                  <button type="button" data-chart-mode="throughput" aria-pressed="true">tok/s</button>
-                  <button type="button" data-chart-mode="ttft" aria-pressed="false">TTFT ms</button>
+                <div class="panel-head-controls">
+                  <div class="seg" role="group" aria-label="Cửa sổ thời gian biểu đồ">
+                    <button type="button" data-window="60" aria-pressed="false">1p</button>
+                    <button type="button" data-window="180" aria-pressed="false">3p</button>
+                    <button type="button" data-window="0" aria-pressed="true">Tất cả</button>
+                  </div>
+                  <div class="seg" role="group" aria-label="Chế độ biểu đồ thông lượng">
+                    <button type="button" data-chart-mode="throughput" aria-pressed="true">tok/s</button>
+                    <button type="button" data-chart-mode="ttft" aria-pressed="false">TTFT ms</button>
+                  </div>
                 </div>
               </div>
               <div class="panel-body">
                 <div class="chart-wrap">
-                  <svg id="chartThroughput" class="chart-svg" aria-label="Biểu đồ thông lượng suy luận"></svg>
-                  <div id="tipThroughput" class="chart-tip"></div>
+                  <svg id="chartThroughput" class="chart-svg" role="img" tabindex="0" aria-label="Biểu đồ thông lượng suy luận. Dùng phím mũi tên trái phải để xem từng mẫu."></svg>
+                  <div id="tipThroughput" class="chart-tip" role="status" aria-live="polite"></div>
                 </div>
-                <div id="legendThroughput" class="chart-legend"></div>
+                <div id="legendThroughput" class="chart-legend" role="group" aria-label="Bật tắt chuỗi dữ liệu thông lượng"></div>
               </div>
             </article>
 
             <article class="panel">
               <div class="panel-head">
-                <div>
-                  <h2 class="panel-title">MI50 Power &amp; Nhiệt<span class="panel-sub">giới hạn VBIOS 178 W</span></h2>
+                <div class="panel-head-left">
+                  <h2 class="panel-title">MI50 Power &amp; Nhiệt</h2>
+                  <span class="panel-sub">ngưỡng VBIOS 178 W</span>
                 </div>
-                <div class="seg" role="group" aria-label="Chế độ biểu đồ GPU">
-                  <button type="button" data-gpu-mode="power" aria-pressed="true">Power / °C</button>
-                  <button type="button" data-gpu-mode="busy" aria-pressed="false">Busy %</button>
+                <div class="panel-head-controls">
+                  <div class="seg" role="group" aria-label="Chế độ biểu đồ GPU">
+                    <button type="button" data-gpu-mode="power" aria-pressed="true">Power / °C</button>
+                    <button type="button" data-gpu-mode="busy" aria-pressed="false">Busy %</button>
+                  </div>
                 </div>
               </div>
               <div class="panel-body">
                 <div class="chart-wrap">
-                  <svg id="chartGpu" class="chart-svg" aria-label="Biểu đồ điện năng và nhiệt độ MI50"></svg>
-                  <div id="tipGpu" class="chart-tip"></div>
+                  <svg id="chartGpu" class="chart-svg" role="img" tabindex="0" aria-label="Biểu đồ điện năng và nhiệt độ MI50. Dùng phím mũi tên trái phải để xem từng mẫu."></svg>
+                  <div id="tipGpu" class="chart-tip" role="status" aria-live="polite"></div>
                 </div>
-                <div id="legendGpu" class="chart-legend"></div>
+                <div id="legendGpu" class="chart-legend" role="group" aria-label="Bật tắt chuỗi dữ liệu GPU"></div>
               </div>
             </article>
           </div>
@@ -1302,12 +1947,18 @@
           <div class="grid-2">
             <article class="panel">
               <div class="panel-head">
-                <h2 class="panel-title">Phân tầng KV Cache<span class="panel-sub">L1 HBM2 → L2 Host RAM</span></h2>
-                <button type="button" class="ctrl-btn" data-jump="cache">Chi tiết</button>
+                <div class="panel-head-left">
+                  <h2 class="panel-title">Phân tầng KV Cache</h2>
+                  <span class="panel-sub">L1 HBM2 → L2 Host RAM</span>
+                </div>
+                <button type="button" class="ctrl-btn sm" data-jump="cache">Chi tiết</button>
               </div>
-              <div class="panel-body" style="display:flex;flex-direction:column;gap:14px">
+              <div class="panel-body stack">
                 <div>
-                  <div class="gauge-head"><span>HBM2 tổng thể (Peak + L1 Pool)</span><strong id="ovVramLabel">—</strong></div>
+                  <div class="gauge-head">
+                    <span>HBM2 tổng thể (Peak + L1 Pool)</span>
+                    <strong id="ovVramLabel">—</strong>
+                  </div>
                   <div class="bar-track lg" style="margin-top:6px">
                     <div id="ovBarModel" class="bar-seg" style="background:var(--chart-4);width:0%"></div>
                     <div id="ovBarL1" class="bar-seg" style="background:var(--chart-1);width:0%"></div>
@@ -1326,8 +1977,11 @@
 
             <article class="panel">
               <div class="panel-head">
-                <h2 class="panel-title">Request gần nhất<span class="panel-sub">không lưu nội dung prompt</span></h2>
-                <button type="button" class="ctrl-btn" data-jump="inference">Xem tất cả</button>
+                <div class="panel-head-left">
+                  <h2 class="panel-title">Request gần nhất</h2>
+                  <span class="panel-sub">không lưu nội dung prompt</span>
+                </div>
+                <button type="button" class="ctrl-btn sm" data-jump="inference">Xem tất cả</button>
               </div>
               <div id="ovReqContainer" class="panel-body flush"></div>
             </article>
@@ -1335,15 +1989,18 @@
         </section>
 
         <!-- VIEW 2: INFERENCE & DFLASH -->
-        <section id="view-inference" class="view" hidden>
+        <section id="view-inference" class="view" aria-label="Luồng Inference và DFlash" hidden>
           <div class="grid-2">
             <article class="panel">
               <div class="panel-head">
-                <h2 class="panel-title">Phân rã độ trễ request gần nhất</h2>
+                <div class="panel-head-left">
+                  <h2 class="panel-title">Phân rã độ trễ request gần nhất</h2>
+                </div>
                 <span id="latTotal" class="badge">—</span>
               </div>
-              <div class="panel-body" style="display:flex;flex-direction:column;gap:14px">
+              <div class="panel-body stack">
                 <div class="bar-track lg" id="latBar" aria-label="Thanh phân rã độ trễ"></div>
+                <div id="latLegend" class="lat-legend"></div>
                 <div class="stat-list">
                   <div class="stat-row"><span>Tokenizer</span><strong id="latTok">—</strong></div>
                   <div class="stat-row"><span>Queue wait</span><strong id="latQueue">—</strong></div>
@@ -1357,10 +2014,12 @@
 
             <article class="panel">
               <div class="panel-head">
-                <h2 class="panel-title">DFlash-2 Speculative Drafter</h2>
+                <div class="panel-head-left">
+                  <h2 class="panel-title">DFlash-2 Speculative Drafter</h2>
+                </div>
                 <span id="dfStatusBadge" class="badge">Chưa kích hoạt</span>
               </div>
-              <div class="panel-body" style="display:flex;flex-direction:column;gap:12px">
+              <div class="panel-body stack">
                 <div class="stat-list">
                   <div class="stat-row"><span>Chính sách block</span><strong id="dfPolicy">—</strong></div>
                   <div class="stat-row"><span>Tỷ lệ chấp nhận</span><strong id="dfAccept">—</strong></div>
@@ -1368,6 +2027,8 @@
                   <div class="stat-row"><span>Số chu kỳ</span><strong id="dfCycles">—</strong></div>
                   <div class="stat-row"><span>Chuyển block (adaptive)</span><strong id="dfTrans">—</strong></div>
                   <div class="stat-row"><span>Bước bypass</span><strong id="dfBypass">—</strong></div>
+                  <div class="stat-row"><span>Tăng tốc ước tính</span><strong id="dfSpeedup">—</strong></div>
+                  <div class="stat-row"><span>Prompt lookup hits</span><strong id="dfLookup">—</strong></div>
                 </div>
               </div>
             </article>
@@ -1375,10 +2036,13 @@
 
           <article class="panel">
             <div class="panel-head">
-              <h2 class="panel-title">Nhật ký request suy luận</h2>
+              <div class="panel-head-left">
+                <h2 class="panel-title">Nhật ký request suy luận</h2>
+                <span id="reqCountSummary" class="panel-sub">0 request</span>
+              </div>
               <div class="filter-bar">
-                <label class="sr-only" for="reqSearch">Tìm theo request ID hoặc session</label>
-                <input id="reqSearch" class="input" type="search" placeholder="Tìm ID, session, workspace..." />
+                <label class="sr-only" for="reqSearch">Tìm theo request ID, session hoặc workspace</label>
+                <input id="reqSearch" class="input" type="search" placeholder="Tìm ID, session, workspace... (Phím /)" />
                 <label class="sr-only" for="reqStatusFilter">Lọc trạng thái</label>
                 <select id="reqStatusFilter" class="select">
                   <option value="">Tất cả trạng thái</option>
@@ -1392,6 +2056,7 @@
                   <option value="/v1/chat/completions">/v1/chat/completions</option>
                   <option value="/v1/responses">/v1/responses</option>
                 </select>
+                <button type="button" id="clearFiltersBtn" class="ctrl-btn sm" hidden>Xóa bộ lọc</button>
               </div>
             </div>
             <div id="infReqContainer" class="panel-body flush"></div>
@@ -1399,31 +2064,58 @@
         </section>
 
         <!-- VIEW 3: KV CACHE & VRAM -->
-        <section id="view-cache" class="view" hidden>
+        <section id="view-cache" class="view" aria-label="KV Cache và HBM2 VRAM" hidden>
           <article class="panel">
             <div class="panel-head">
-              <h2 class="panel-title">Bản đồ phân bổ HBM2 (AMD Instinct MI50)</h2>
+              <div class="panel-head-left">
+                <h2 class="panel-title">Bản đồ phân bổ HBM2 (AMD Instinct MI50)</h2>
+              </div>
               <span id="memHeadBadge" class="badge">—</span>
             </div>
-            <div class="panel-body" style="display:flex;flex-direction:column;gap:14px">
-              <div class="bar-track lg" style="height:26px">
+            <div class="panel-body stack">
+              <div class="bar-track xl" aria-label="Phân bổ dung lượng HBM2">
                 <div id="memBarBase" class="bar-seg" style="background:var(--chart-4);width:0%"></div>
                 <div id="memBarL1" class="bar-seg" style="background:var(--chart-1);width:0%"></div>
                 <div id="memBarPoolFree" class="bar-seg" style="background:var(--accent-soft);width:0%"></div>
               </div>
               <div class="chart-legend" style="margin-top:0">
-                <span class="legend-item"><span class="legend-swatch" style="background:var(--chart-4);height:8px"></span>Model + Workspace (<strong id="memBaseLbl" class="num">—</strong>)</span>
-                <span class="legend-item"><span class="legend-swatch" style="background:var(--chart-1);height:8px"></span>L1 KV đang dùng (<strong id="memL1Lbl" class="num">—</strong>)</span>
-                <span class="legend-item"><span class="legend-swatch" style="background:var(--accent-soft);border:1px solid var(--accent);height:8px"></span>L1 Pool còn trống (<strong id="memL1FreeLbl" class="num">—</strong>)</span>
-                <span class="legend-item"><span class="legend-swatch" style="background:var(--bg-inset);border:1px solid var(--border-strong);height:8px"></span>Chưa cấp phát (<strong id="memFreeLbl" class="num">—</strong>)</span>
+                <span class="legend-item"><span class="legend-swatch box" style="background:var(--chart-4)"></span>Model + Workspace (<strong id="memBaseLbl" class="num">—</strong>)</span>
+                <span class="legend-item"><span class="legend-swatch box" style="background:var(--chart-1)"></span>L1 KV đang dùng (<strong id="memL1Lbl" class="num">—</strong>)</span>
+                <span class="legend-item"><span class="legend-swatch box" style="background:var(--accent-soft);border:1px solid var(--accent)"></span>L1 Pool trống (<strong id="memL1FreeLbl" class="num">—</strong>)</span>
+                <span class="legend-item"><span class="legend-swatch box" style="background:var(--bg-inset);border:1px solid var(--border-strong)"></span>Chưa cấp phát (<strong id="memFreeLbl" class="num">—</strong>)</span>
               </div>
+            </div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div class="panel-head-left">
+                <h2 class="panel-title">Biến động VRAM &amp; KV Cache theo thời gian</h2>
+                <span class="panel-sub">Peak HBM2 (trái) · L1/L2 Cache MiB (phải)</span>
+              </div>
+              <div class="panel-head-controls">
+                <div class="seg" role="group" aria-label="Cửa sổ thời gian biểu đồ bộ nhớ">
+                  <button type="button" data-window="60" aria-pressed="false">1p</button>
+                  <button type="button" data-window="180" aria-pressed="false">3p</button>
+                  <button type="button" data-window="0" aria-pressed="true">Tất cả</button>
+                </div>
+              </div>
+            </div>
+            <div class="panel-body">
+              <div class="chart-wrap compact">
+                <svg id="chartCache" class="chart-svg" role="img" tabindex="0" aria-label="Biểu đồ VRAM và KV Cache theo thời gian. Dùng phím mũi tên trái phải để xem từng mẫu."></svg>
+                <div id="tipCache" class="chart-tip" role="status" aria-live="polite"></div>
+              </div>
+              <div id="legendCache" class="chart-legend" role="group" aria-label="Bật tắt chuỗi dữ liệu bộ nhớ"></div>
             </div>
           </article>
 
           <div class="grid-2">
             <article class="panel">
               <div class="panel-head">
-                <h2 class="panel-title">Tầng L1 · HBM2 VRAM Pool</h2>
+                <div class="panel-head-left">
+                  <h2 class="panel-title">Tầng L1 · HBM2 VRAM Pool</h2>
+                </div>
                 <span id="l1CapBadge" class="badge info">—</span>
               </div>
               <div class="panel-body">
@@ -1431,7 +2123,7 @@
                   <div class="stat-row"><span>Dung lượng đang giữ</span><strong id="l1Used">—</strong></div>
                   <div class="stat-row"><span>Ngân sách L1</span><strong id="l1Budget">—</strong></div>
                   <div class="stat-row"><span>Lượt L1 Hit</span><strong id="l1Hits">—</strong></div>
-                  <div class="stat-row"><span>Số lần giáng cấp (L1→L2)</span><strong id="l1Demotions">—</strong></div>
+                  <div class="stat-row"><span>Giáng cấp (L1→L2)</span><strong id="l1Demotions">—</strong></div>
                   <div class="stat-row"><span>Kích thước block</span><strong id="cacheBlockTok">—</strong></div>
                   <div class="stat-row"><span>Chu kỳ checkpoint</span><strong id="cacheCkptTok">—</strong></div>
                 </div>
@@ -1440,7 +2132,9 @@
 
             <article class="panel">
               <div class="panel-head">
-                <h2 class="panel-title">Tầng L2 · Host RAM (PCIe Gen3 DMA)</h2>
+                <div class="panel-head-left">
+                  <h2 class="panel-title">Tầng L2 · Host RAM (PCIe Gen3 DMA)</h2>
+                </div>
                 <span id="l2CapBadge" class="badge">—</span>
               </div>
               <div class="panel-body">
@@ -1450,7 +2144,7 @@
                   <div class="stat-row"><span>Lượt L2 Hit</span><strong id="l2Hits">—</strong></div>
                   <div class="stat-row"><span>Evictions</span><strong id="l2Evictions">—</strong></div>
                   <div class="stat-row"><span>Số phiên tối đa</span><strong id="l2MaxSess">—</strong></div>
-                  <div class="stat-row"><span>Responses lưu trong RAM</span><strong id="l2RespStore">—</strong></div>
+                  <div class="stat-row"><span>Responses trong RAM</span><strong id="l2RespStore">—</strong></div>
                 </div>
               </div>
             </article>
@@ -1458,10 +2152,10 @@
         </section>
 
         <!-- VIEW 4: MI50 HARDWARE -->
-        <section id="view-hardware" class="view" hidden>
+        <section id="view-hardware" class="view" aria-label="Phần cứng AMD MI50" hidden>
           <div id="gpuUnavailable" class="panel" hidden>
             <div class="empty-state">
-              <svg width="24" height="24" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+              <svg width="24" height="24" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
                 <rect x="4" y="4" width="8" height="8" rx="1"/>
                 <path d="M6 1.5V4M10 1.5V4M6 12v2.5M10 12v2.5M1.5 6H4M1.5 10H4M12 6h2.5M12 10h2.5"/>
               </svg>
@@ -1470,38 +2164,43 @@
             </div>
           </div>
 
-          <div id="gpuPanels" style="display:flex;flex-direction:column;gap:16px">
+          <div id="gpuPanels" class="view">
             <div class="grid-3">
               <article class="panel">
                 <div class="panel-head">
-                  <h2 class="panel-title">Xung nhịp &amp; DPM</h2>
-                  <span id="gpuVbios" class="badge">—</span>
+                  <div class="panel-head-left">
+                    <h2 class="panel-title">Xung nhịp &amp; DPM</h2>
+                  </div>
+                  <span id="gpuVbios" class="badge mono">—</span>
                 </div>
-                <div class="panel-body" style="display:flex;flex-direction:column;gap:12px">
+                <div class="panel-body stack">
                   <div>
                     <div class="gauge-head"><span>SCLK (Shader)</span><strong id="hwSclk">—</strong></div>
-                    <div id="dpmSclk" class="dpm-pills"></div>
+                    <div id="dpmSclk" class="dpm-pills" aria-label="Bảng DPM SCLK"></div>
                   </div>
                   <div>
                     <div class="gauge-head"><span>MCLK (HBM2)</span><strong id="hwMclk">—</strong></div>
-                    <div id="dpmMclk" class="dpm-pills"></div>
+                    <div id="dpmMclk" class="dpm-pills" aria-label="Bảng DPM MCLK"></div>
                   </div>
                   <div>
                     <div class="gauge-head"><span>FCLK (Fabric)</span><strong id="hwFclk">—</strong></div>
-                    <div id="dpmFclk" class="dpm-pills"></div>
+                    <div id="dpmFclk" class="dpm-pills" aria-label="Bảng DPM FCLK"></div>
                   </div>
                 </div>
               </article>
 
               <article class="panel">
                 <div class="panel-head">
-                  <h2 class="panel-title">Điện năng &amp; Tải GPU</h2>
+                  <div class="panel-head-left">
+                    <h2 class="panel-title">Điện năng &amp; Tải GPU</h2>
+                  </div>
                   <span id="hwPowerCap" class="badge warn">Cap 178 W</span>
                 </div>
-                <div class="panel-body" style="display:flex;flex-direction:column;gap:12px">
+                <div class="panel-body stack">
                   <div class="gauge-card">
                     <div class="gauge-head"><span>Socket Power</span><strong id="hwPower">—</strong></div>
                     <div class="bar-track"><div id="barPower" class="bar-seg" style="background:var(--chart-3);width:0%"></div></div>
+                    <div class="gauge-sub"><span id="hwPowerHeadroom">Dự phòng —</span><span id="hwPowerSource">—</span></div>
                   </div>
                   <div class="gauge-card">
                     <div class="gauge-head"><span>GPU Busy</span><strong id="hwGpuBusy">—</strong></div>
@@ -1511,7 +2210,7 @@
                     <div class="gauge-head"><span>HBM2 Mem Busy</span><strong id="hwMemBusy">—</strong></div>
                     <div class="bar-track"><div id="barMemBusy" class="bar-seg" style="background:var(--chart-2);width:0%"></div></div>
                   </div>
-                  <div class="stat-row" style="border-bottom:none;padding-bottom:0">
+                  <div class="stat-row plain">
                     <span>Điện áp VDDGFX</span>
                     <strong id="hwVdd">—</strong>
                   </div>
@@ -1520,21 +2219,26 @@
 
               <article class="panel">
                 <div class="panel-head">
-                  <h2 class="panel-title">Nhiệt độ &amp; RAS ECC</h2>
+                  <div class="panel-head-left">
+                    <h2 class="panel-title">Nhiệt độ &amp; RAS ECC</h2>
+                  </div>
                   <span id="hwEccBadge" class="badge ok">ECC sạch</span>
                 </div>
-                <div class="panel-body" style="display:flex;flex-direction:column;gap:12px">
+                <div class="panel-body stack">
                   <div class="gauge-card">
                     <div class="gauge-head"><span>Edge</span><strong id="hwTempEdge">—</strong></div>
                     <div class="bar-track"><div id="barEdge" class="bar-seg" style="background:var(--chart-2);width:0%"></div></div>
+                    <div class="gauge-sub"><span id="hwTempEdgeState">—</span><span>Ngưỡng 85 °C</span></div>
                   </div>
                   <div class="gauge-card">
                     <div class="gauge-head"><span>Junction (Hotspot)</span><strong id="hwTempJunc">—</strong></div>
                     <div class="bar-track"><div id="barJunc" class="bar-seg" style="background:var(--chart-5);width:0%"></div></div>
+                    <div class="gauge-sub"><span id="hwTempJuncState">—</span><span>Ngưỡng 100 °C</span></div>
                   </div>
                   <div class="gauge-card">
                     <div class="gauge-head"><span>HBM2 Memory</span><strong id="hwTempMem">—</strong></div>
                     <div class="bar-track"><div id="barMem" class="bar-seg" style="background:var(--chart-3);width:0%"></div></div>
+                    <div class="gauge-sub"><span id="hwTempMemState">—</span><span>Ngưỡng 90 °C</span></div>
                   </div>
                 </div>
               </article>
@@ -1542,8 +2246,33 @@
 
             <article class="panel">
               <div class="panel-head">
-                <h2 class="panel-title">Bộ đếm lỗi phần cứng RAS ECC</h2>
-                <span id="hwDevPath" class="mono" style="font-size:11.5px;color:var(--text-muted)">—</span>
+                <div class="panel-head-left">
+                  <h2 class="panel-title">Xung nhịp SCLK &amp; Tải GPU theo thời gian</h2>
+                  <span class="panel-sub">SCLK MHz (trái) · GPU Busy % (phải)</span>
+                </div>
+                <div class="panel-head-controls">
+                  <div class="seg" role="group" aria-label="Cửa sổ thời gian biểu đồ phần cứng">
+                    <button type="button" data-window="60" aria-pressed="false">1p</button>
+                    <button type="button" data-window="180" aria-pressed="false">3p</button>
+                    <button type="button" data-window="0" aria-pressed="true">Tất cả</button>
+                  </div>
+                </div>
+              </div>
+              <div class="panel-body">
+                <div class="chart-wrap compact">
+                  <svg id="chartHardware" class="chart-svg" role="img" tabindex="0" aria-label="Biểu đồ xung nhịp SCLK và mức tải GPU theo thời gian. Dùng phím mũi tên trái phải để xem từng mẫu."></svg>
+                  <div id="tipHardware" class="chart-tip" role="status" aria-live="polite"></div>
+                </div>
+                <div id="legendHardware" class="chart-legend" role="group" aria-label="Bật tắt chuỗi dữ liệu phần cứng"></div>
+              </div>
+            </article>
+
+            <article class="panel">
+              <div class="panel-head">
+                <div class="panel-head-left">
+                  <h2 class="panel-title">Bộ đếm lỗi phần cứng RAS ECC</h2>
+                </div>
+                <span id="hwDevPath" class="mono panel-sub">—</span>
               </div>
               <div class="panel-body flush" id="eccTableWrap"></div>
             </article>
@@ -1554,48 +2283,89 @@
   </div>
 
   <!-- Request Detail Inspector Drawer -->
-  <dialog id="inspectorDialog" class="drawer" aria-label="Chi tiết request">
+  <dialog id="inspectorDialog" class="drawer" aria-labelledby="inspTitle">
     <div class="dialog-head">
       <h2 id="inspTitle">Chi tiết request</h2>
-      <button type="button" id="closeInspector" class="ctrl-btn icon-only" aria-label="Đóng bảng chi tiết">
-        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
-          <path d="M3 3l10 10M13 3 3 13"/>
-        </svg>
-      </button>
+      <div class="btn-row">
+        <button type="button" id="copyReqIdBtn" class="ctrl-btn sm">Chép ID</button>
+        <button type="button" id="copyReqJsonBtn" class="ctrl-btn sm">JSON</button>
+        <button type="button" id="closeInspector" class="ctrl-btn icon-only" aria-label="Đóng bảng chi tiết">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <path d="M3 3l10 10M13 3 3 13"/>
+          </svg>
+        </button>
+      </div>
     </div>
     <div id="inspBody" class="dialog-body"></div>
   </dialog>
 
-  <!-- Quick Ping & API Key Dialog -->
-  <dialog id="pingDialog" aria-label="Kiểm tra nhanh API">
+  <!-- Auth & Quick Ping Dialog -->
+  <dialog id="pingDialog" aria-labelledby="pingDialogTitle">
     <div class="dialog-head">
-      <h2>Kết nối dashboard</h2>
+      <h2 id="pingDialogTitle">Kết nối dashboard &amp; Kiểm tra API</h2>
       <button type="button" id="closePing" class="ctrl-btn icon-only" aria-label="Đóng hộp thoại">
-        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
           <path d="M3 3l10 10M13 3 3 13"/>
         </svg>
       </button>
     </div>
     <div class="dialog-body">
-      <div class="field">
-        <label for="apiKeyInput">Bearer API Key (lưu trong bộ nhớ phiên trình duyệt, để trống nếu chạy --allow-anonymous)</label>
-        <input id="apiKeyInput" class="input" type="password" placeholder="Nhập API key" autocomplete="off" />
-      </div>
-      <div class="field">
-        <button type="button" class="ctrl-btn primary" id="connectBtn">Kết nối</button>
-        <span id="authMessage" role="status"></span>
-      </div>
-      <div class="field">
-        <label for="pingPrompt">Nội dung thử nghiệm (/v1/chat/completions, max_tokens=32)</label>
-        <textarea id="pingPrompt">Reply with one concise sentence confirming the local MI50 server is ready.</textarea>
-      </div>
-      <div style="display:flex;gap:8px;justify-content:flex-end">
-        <button type="button" id="copyCurlBtn" class="ctrl-btn">Chép lệnh curl</button>
-        <button type="button" id="runPingBtn" class="ctrl-btn primary">Gửi request thử</button>
-      </div>
-      <div id="pingResult" class="ping-result" hidden></div>
+      <section class="dialog-section" aria-labelledby="authSectionTitle">
+        <div class="dialog-section-head">
+          <h3 id="authSectionTitle">Xác thực Gateway</h3>
+          <span id="authModeBadge" class="badge">—</span>
+        </div>
+        <div class="field">
+          <label for="apiKeyInput">Bearer API Key</label>
+          <div class="input-group">
+            <input
+              id="apiKeyInput"
+              class="input mono"
+              type="password"
+              placeholder="Nhập API key (hoặc để trống nếu --allow-anonymous)"
+              autocomplete="off"
+              aria-describedby="apiKeyHint authMessage"
+            />
+            <button type="button" id="toggleKeyVisBtn" class="ctrl-btn" aria-pressed="false" aria-label="Hiện API key">Hiện</button>
+          </div>
+          <p id="apiKeyHint" class="field-hint">Chỉ lưu trong sessionStorage của tab hiện tại, tự xóa khi đóng trình duyệt.</p>
+          <span id="authMessage" class="field-error" role="status" aria-live="polite"></span>
+        </div>
+        <div class="btn-row end">
+          <button type="button" id="clearKeyBtn" class="ctrl-btn" hidden>Xóa key</button>
+          <button type="button" class="ctrl-btn primary" id="connectBtn">Kết nối</button>
+        </div>
+      </section>
+
+      <section class="dialog-section" aria-labelledby="pingSectionTitle">
+        <div class="dialog-section-head">
+          <h3 id="pingSectionTitle">Kiểm tra nhanh (/v1/chat/completions)</h3>
+        </div>
+        <div class="field">
+          <label for="pingPrompt">Nội dung prompt thử nghiệm</label>
+          <textarea id="pingPrompt">Reply with one concise sentence confirming the local MI50 server is ready.</textarea>
+        </div>
+        <div class="btn-row" style="justify-content:space-between">
+          <div style="display:flex;align-items:center;gap:8px">
+            <label for="pingMaxTokens" style="font-size:12px;color:var(--text-secondary)">max_tokens</label>
+            <select id="pingMaxTokens" class="select">
+              <option value="16">16</option>
+              <option value="32" selected>32</option>
+              <option value="64">64</option>
+              <option value="128">128</option>
+            </select>
+          </div>
+          <div class="btn-row">
+            <button type="button" id="copyCurlBtn" class="ctrl-btn">Chép lệnh curl</button>
+            <button type="button" id="runPingBtn" class="ctrl-btn primary">Gửi request thử</button>
+          </div>
+        </div>
+        <div id="pingResult" class="ping-result" role="status" aria-live="polite" hidden></div>
+      </section>
     </div>
   </dialog>
+
+  <div id="toastRegion" class="toast-region" role="status" aria-live="polite" aria-atomic="true"></div>
 
   <script>
     (() => {
@@ -1608,10 +2378,23 @@
         hardware: "Phần cứng MI50",
       };
 
+      const ECC_BLOCK_LABELS = {
+        gfx_err_count: "GFX (Shader Core)",
+        umc_err_count: "UMC (HBM2 Memory)",
+        sdma_err_count: "SDMA (DMA Engine)",
+        mmhub_err_count: "MMHUB (Memory Hub)",
+        pcie_bif_err_count: "PCIe BIF (Host Bus)",
+        hdp_err_count: "HDP (Host Data Path)",
+      };
+
       const state = {
         view: "overview",
         chartMode: "throughput",
         gpuMode: "power",
+        timeWindowSec: 0,
+        hiddenSeries: new Set(),
+        activeScrubChart: null,
+        sseRetryMs: 2000,
         streaming: true,
         connected: false,
         hasLoaded: false,
@@ -1620,6 +2403,12 @@
         search: "",
         statusFilter: "",
         endpointFilter: "",
+        sortKey: "timestamp",
+        sortDir: "desc",
+        lastOvReqSig: "",
+        lastInfReqSig: "",
+        inspectedReq: null,
+        lastFocusBeforeDialog: null,
       };
 
       const $ = (id) => document.getElementById(id);
@@ -1674,9 +2463,11 @@
 
       function fmtUptime(sec) {
         const s = Math.max(0, Math.floor(Number(sec || 0)));
-        const h = Math.floor(s / 3600);
+        const d = Math.floor(s / 86400);
+        const h = Math.floor((s % 86400) / 3600);
         const m = Math.floor((s % 3600) / 60);
         const r = s % 60;
+        if (d > 0) return `${d}d ${h}h`;
         if (h > 0) return `${h}h ${m}m`;
         if (m > 0) return `${m}m ${r}s`;
         return `${r}s`;
@@ -1688,25 +2479,77 @@
         return d.toLocaleTimeString("vi-VN", { hour12: false });
       }
 
-      function setTheme(theme) {
+      function showToast(message, tone = "ok") {
+        const region = $("toastRegion");
+        const node = el("div", { class: `toast ${tone}`, text: message });
+        region.replaceChildren(node);
+        clearTimeout(showToast._timer);
+        showToast._timer = setTimeout(() => {
+          if (node.parentNode === region) node.remove();
+        }, 3200);
+      }
+
+      function cssVar(name) {
+        return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+      }
+
+      function thermalLevel(tempC, warnAt, dangerAt) {
+        if (tempC == null || Number.isNaN(Number(tempC))) return { tone: "info", label: "—" };
+        const t = Number(tempC);
+        if (t >= dangerAt) return { tone: "danger", label: "Nóng" };
+        if (t >= warnAt) return { tone: "warn", label: "Ấm" };
+        return { tone: "ok", label: "Bình thường" };
+      }
+
+      function setTheme(theme, announce = false) {
         document.documentElement.setAttribute("data-theme", theme);
+        const isDark = theme === "dark";
+        if (isDark) {
+          $("themeIconSun").removeAttribute("hidden");
+          $("themeIconMoon").setAttribute("hidden", "");
+        } else {
+          $("themeIconSun").setAttribute("hidden", "");
+          $("themeIconMoon").removeAttribute("hidden");
+        }
+        $("themeToggle").setAttribute(
+          "aria-label",
+          isDark ? "Chuyển sang giao diện Sáng" : "Chuyển sang giao diện Tối"
+        );
         try { localStorage.setItem("muse-dashboard-theme", theme); } catch {}
-        if (state.data) renderCharts(state.data);
+        if (state.data) renderVisibleCharts(state.data);
+        if (announce) showToast(isDark ? "Đã chuyển sang giao diện Tối (Basalt)." : "Đã chuyển sang giao diện Sáng (Limestone).");
       }
 
       function initTheme() {
+        let initial = "dark";
         try {
           const saved = localStorage.getItem("muse-dashboard-theme");
-          if (saved === "light" || saved === "dark") {
-            document.documentElement.setAttribute("data-theme", saved);
-          }
+          if (saved === "light" || saved === "dark") initial = saved;
         } catch {}
+        setTheme(initial, false);
       }
 
-      function switchView(view) {
+      function openMobileNav() {
+        $("sidebar").classList.add("open");
+        $("mobileBackdrop").classList.add("open");
+        $("mobileMenuBtn").setAttribute("aria-expanded", "true");
+        $("closeRailBtn").focus();
+      }
+
+      function closeMobileNav(restoreFocus = false) {
+        const wasOpen = $("sidebar").classList.contains("open");
+        $("sidebar").classList.remove("open");
+        $("mobileBackdrop").classList.remove("open");
+        $("mobileMenuBtn").setAttribute("aria-expanded", "false");
+        if (restoreFocus && wasOpen) $("mobileMenuBtn").focus();
+      }
+
+      function switchView(view, { updateHash = true, focusTitle = false } = {}) {
         if (!VIEW_TITLES[view]) return;
+        state.activeScrubChart = null;
         state.view = view;
         $("pageTitle").textContent = VIEW_TITLES[view];
+        document.title = `${VIEW_TITLES[view]} · Muse MI50`;
         document.querySelectorAll(".nav-btn").forEach((btn) => {
           if (btn.dataset.view === view) btn.setAttribute("aria-current", "page");
           else btn.removeAttribute("aria-current");
@@ -1716,39 +2559,77 @@
             $(`view-${v}`).hidden = v !== view;
           });
         }
-        $("sidebar").classList.remove("open");
-        $("mobileBackdrop").classList.remove("open");
-        if (state.data && view === "overview") renderCharts(state.data);
+        if (updateHash && location.hash !== `#${view}`) {
+          try { history.replaceState(null, "", `#${view}`); } catch {}
+        }
+        closeMobileNav(false);
+        if (focusTitle) $("pageTitle").focus();
+        if (state.data) renderVisibleCharts(state.data);
       }
 
-      function cssVar(name) {
-        return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+      function filterSeriesWindow(series) {
+        if (!series || !series.length || !state.timeWindowSec) return series || [];
+        const latest = series[series.length - 1].ts || 0;
+        const cutoff = latest - state.timeWindowSec;
+        const sliced = series.filter((pt) => (pt.ts || 0) >= cutoff);
+        return sliced.length >= 2 ? sliced : series.slice(-Math.min(series.length, 2));
       }
 
-      function renderLineChart(svgId, tipId, legendId, series, config) {
+      /* Dual-axis accessible SVG chart renderer */
+      function renderLineChart(svgId, tipId, legendId, rawSeries, config) {
+        if (state.activeScrubChart === svgId) return;
         const svg = $(svgId);
         const tip = $(tipId);
         const legend = $(legendId);
+        if (!svg || !tip || !legend) return;
+
+        const series = filterSeriesWindow(rawSeries);
         svg.replaceChildren();
         legend.replaceChildren();
 
         const wrap = svg.parentElement;
-        const W = Math.max(300, Math.round((wrap && wrap.clientWidth) || 600));
-        const H = Math.max(180, Math.round((wrap && wrap.clientHeight) || 210));
+        const W = Math.max(280, Math.round((wrap && wrap.clientWidth) || 600));
+        const H = Math.max(160, Math.round((wrap && wrap.clientHeight) || 224));
         svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-        const pad = { l: 44, r: 12, t: 14, b: 24 };
-        const pw = W - pad.l - pad.r;
-        const ph = H - pad.t - pad.b;
 
+        const hasRightAxis = Boolean(config.dualAxis && config.lines.some((ln) => ln.axis === "right"));
+        const pad = { l: 46, r: hasRightAxis ? 46 : 14, t: 16, b: 26 };
+        const pw = Math.max(80, W - pad.l - pad.r);
+        const ph = Math.max(60, H - pad.t - pad.b);
+
+        const lastPt = series.length ? series[series.length - 1] : null;
         config.lines.forEach((ln) => {
+          const seriesKey = `${svgId}:${ln.id}`;
+          const visible = !state.hiddenSeries.has(seriesKey);
           const sw = el("span", {
             class: "legend-swatch",
-            style: `background:${cssVar(ln.colorVar)}${ln.dash ? ";border-top:2px dashed " + cssVar(ln.colorVar) + ";background:none" : ""}`,
+            style: `background:${cssVar(ln.colorVar)}`,
           });
-          legend.append(el("span", { class: "legend-item" }, [sw, document.createTextNode(ln.label)]));
+          const lastVal = lastPt ? ln.get(lastPt) : null;
+          const valText = lastVal == null || Number.isNaN(lastVal)
+            ? "—"
+            : `${fmtNum(lastVal, ln.digits ?? 1)}${ln.unit || ""}`;
+          const btn = el("button", {
+            type: "button",
+            class: "legend-btn",
+            "aria-pressed": String(visible),
+            title: visible ? `Ẩn đường ${ln.label}` : `Hiện đường ${ln.label}`,
+          }, [
+            sw,
+            document.createTextNode(`${ln.label} `),
+            el("strong", { text: valText }),
+          ]);
+          btn.addEventListener("click", () => {
+            if (state.hiddenSeries.has(seriesKey)) state.hiddenSeries.delete(seriesKey);
+            else state.hiddenSeries.add(seriesKey);
+            if (state.data) renderVisibleCharts(state.data);
+          });
+          legend.append(btn);
         });
 
-        if (!series || series.length === 0) {
+        const activeLines = config.lines.filter((ln) => !state.hiddenSeries.has(`${svgId}:${ln.id}`));
+
+        if (!series.length) {
           const emptyLabel = svgEl("text", {
             x: W / 2, y: H / 2,
             "text-anchor": "middle",
@@ -1760,18 +2641,45 @@
           return;
         }
 
-        let maxVal = config.minMax || 10;
-        for (const pt of series) {
-          for (const ln of config.lines) {
-            const v = ln.get(pt);
-            if (v !== null && v !== undefined && v > maxVal) maxVal = v;
-          }
+        if (!activeLines.length) {
+          const hiddenLabel = svgEl("text", {
+            x: W / 2, y: H / 2,
+            "text-anchor": "middle",
+            fill: cssVar("--text-muted"),
+            "font-size": 12,
+          });
+          hiddenLabel.textContent = "Bật ít nhất một chuỗi ở chú giải bên dưới.";
+          svg.append(hiddenLabel);
+          return;
         }
-        if (config.refLine) maxVal = Math.max(maxVal, config.refLine.value * 1.08);
-        maxVal = maxVal * 1.08;
 
+        const calcMax = (axisSide, fallbackMin, fixedCap) => {
+          if (fixedCap) return fixedCap;
+          let m = fallbackMin;
+          for (const pt of series) {
+            for (const ln of activeLines) {
+              const side = hasRightAxis ? (ln.axis || "left") : "left";
+              if (side !== axisSide) continue;
+              const v = ln.get(pt);
+              if (v !== null && v !== undefined && !Number.isNaN(v) && v > m) m = v;
+            }
+          }
+          if (axisSide === "left" && config.refLine) {
+            m = Math.max(m, config.refLine.value * 1.06);
+          }
+          return m * 1.08;
+        };
+
+        const leftMax = calcMax("left", config.leftMinMax || config.minMax || 10, config.leftFixedMax);
+        const rightMax = hasRightAxis ? calcMax("right", config.rightMinMax || 10, config.rightFixedMax) : leftMax;
+
+        const leftLine = activeLines.find((l) => (l.axis || "left") === "left") || activeLines[0];
+        const rightLine = hasRightAxis ? activeLines.find((l) => l.axis === "right") : null;
         const gridColor = cssVar("--chart-grid");
         const mutedColor = cssVar("--text-muted");
+        const leftAxisColor = hasRightAxis && leftLine ? cssVar(leftLine.colorVar) : mutedColor;
+        const rightAxisColor = rightLine ? cssVar(rightLine.colorVar) : mutedColor;
+
         const ticks = 4;
         for (let i = 0; i <= ticks; i++) {
           const ratio = i / ticks;
@@ -1780,19 +2688,35 @@
             x1: pad.l, x2: W - pad.r, y1: y, y2: y,
             stroke: gridColor, "stroke-width": 1,
           }));
-          const txt = svgEl("text", {
+          const lTxt = svgEl("text", {
             x: pad.l - 6, y: y + 3.5,
             "text-anchor": "end",
-            fill: mutedColor,
+            fill: leftAxisColor,
             "font-size": 10,
             "font-family": cssVar("--font-mono"),
           });
-          txt.textContent = config.formatY ? config.formatY(maxVal * ratio) : Math.round(maxVal * ratio);
-          svg.append(txt);
+          lTxt.textContent = config.formatLeftY
+            ? config.formatLeftY(leftMax * ratio)
+            : Math.round(leftMax * ratio);
+          svg.append(lTxt);
+
+          if (hasRightAxis && rightLine) {
+            const rTxt = svgEl("text", {
+              x: W - pad.r + 6, y: y + 3.5,
+              "text-anchor": "start",
+              fill: rightAxisColor,
+              "font-size": 10,
+              "font-family": cssVar("--font-mono"),
+            });
+            rTxt.textContent = config.formatRightY
+              ? config.formatRightY(rightMax * ratio)
+              : Math.round(rightMax * ratio);
+            svg.append(rTxt);
+          }
         }
 
         if (config.refLine) {
-          const y = pad.t + ph - (config.refLine.value / maxVal) * ph;
+          const y = pad.t + ph - (config.refLine.value / leftMax) * ph;
           svg.append(svgEl("line", {
             x1: pad.l, x2: W - pad.r, y1: y, y2: y,
             stroke: cssVar(config.refLine.colorVar),
@@ -1800,7 +2724,7 @@
             "stroke-dasharray": "4 4",
           }));
           const rlbl = svgEl("text", {
-            x: W - pad.r - 2, y: y - 4,
+            x: W - pad.r - 4, y: Math.max(pad.t + 10, y - 4),
             "text-anchor": "end",
             fill: cssVar(config.refLine.colorVar),
             "font-size": 10,
@@ -1811,19 +2735,25 @@
         }
 
         const xAt = (i) => series.length <= 1 ? pad.l + pw : pad.l + (i / (series.length - 1)) * pw;
-        const yAt = (v) => pad.t + ph - Math.min(1, Math.max(0, v / maxVal)) * ph;
+        const yAt = (v, axisSide) => {
+          const maxV = axisSide === "right" ? rightMax : leftMax;
+          return pad.t + ph - Math.min(1, Math.max(0, v / maxV)) * ph;
+        };
 
-        for (const ln of config.lines) {
+        const hoverDots = [];
+        for (const ln of activeLines) {
+          const side = hasRightAxis ? (ln.axis || "left") : "left";
+          const color = cssVar(ln.colorVar);
           const pts = [];
           for (let i = 0; i < series.length; i++) {
             const v = ln.get(series[i]);
             if (v !== null && v !== undefined && !Number.isNaN(v)) {
-              pts.push(`${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`);
+              pts.push(`${xAt(i).toFixed(1)},${yAt(v, side).toFixed(1)}`);
             }
           }
           if (pts.length === 1) {
             const [cx, cy] = pts[0].split(",");
-            svg.append(svgEl("circle", { cx, cy, r: 3, fill: cssVar(ln.colorVar) }));
+            svg.append(svgEl("circle", { cx, cy, r: 3.2, fill: color }));
           } else if (pts.length > 1) {
             if (ln.area) {
               const firstX = pts[0].split(",")[0];
@@ -1831,23 +2761,38 @@
               const baseY = (pad.t + ph).toFixed(1);
               svg.append(svgEl("polygon", {
                 points: `${firstX},${baseY} ${pts.join(" ")} ${lastX},${baseY}`,
-                fill: cssVar(ln.colorVar),
-                "fill-opacity": 0.08,
+                fill: color,
+                "fill-opacity": 0.09,
               }));
             }
             svg.append(svgEl("polyline", {
               points: pts.join(" "),
               fill: "none",
-              stroke: cssVar(ln.colorVar),
-              "stroke-width": 1.8,
+              stroke: color,
+              "stroke-width": 1.9,
               "stroke-linejoin": "round",
               "stroke-linecap": "round",
             }));
           }
+          const dot = svgEl("circle", {
+            cx: 0, cy: 0, r: 3.5,
+            fill: color,
+            stroke: cssVar("--bg-surface"),
+            "stroke-width": 1.5,
+            visibility: "hidden",
+          });
+          svg.append(dot);
+          hoverDots.push({ ln, side, dot });
         }
 
         const firstTs = svgEl("text", { x: pad.l, y: H - 6, fill: mutedColor, "font-size": 10, "font-family": cssVar("--font-mono") });
         firstTs.textContent = fmtTime(series[0].ts);
+        const midIdx = Math.floor((series.length - 1) / 2);
+        if (series.length >= 6) {
+          const midTs = svgEl("text", { x: pad.l + pw / 2, y: H - 6, "text-anchor": "middle", fill: mutedColor, "font-size": 10, "font-family": cssVar("--font-mono") });
+          midTs.textContent = fmtTime(series[midIdx].ts);
+          svg.append(midTs);
+        }
         const lastTs = svgEl("text", { x: W - pad.r, y: H - 6, "text-anchor": "end", fill: mutedColor, "font-size": 10, "font-family": cssVar("--font-mono") });
         lastTs.textContent = fmtTime(series[series.length - 1].ts);
         svg.append(firstTs, lastTs);
@@ -1856,77 +2801,180 @@
           x1: 0, x2: 0, y1: pad.t, y2: pad.t + ph,
           stroke: cssVar("--border-strong"),
           "stroke-width": 1,
+          "stroke-dasharray": "3 3",
           visibility: "hidden",
         });
         svg.append(crosshair);
 
-        const overlay = svgEl("rect", {
-          x: pad.l, y: pad.t, width: pw, height: ph,
-          fill: "transparent",
-        });
-        overlay.addEventListener("mousemove", (ev) => {
-          const rect = svg.getBoundingClientRect();
-          const rx = ((ev.clientX - rect.left) / rect.width) * W;
-          const idx = series.length <= 1 ? 0 : Math.max(0, Math.min(series.length - 1, Math.round(((rx - pad.l) / pw) * (series.length - 1))));
-          const pt = series[idx];
-          const cx = xAt(idx);
+        let kbIdx = series.length - 1;
+
+        function showPoint(idx) {
+          const clamped = Math.max(0, Math.min(series.length - 1, idx));
+          const pt = series[clamped];
+          const cx = xAt(clamped);
           crosshair.setAttribute("x1", cx);
           crosshair.setAttribute("x2", cx);
           crosshair.setAttribute("visibility", "visible");
 
           tip.replaceChildren(
-            el("div", { class: "mono", style: "color:var(--text-muted);margin-bottom:3px", text: fmtTime(pt.ts) })
+            el("div", { class: "mono", style: "color:var(--text-muted);margin-bottom:4px", text: fmtTime(pt.ts) })
           );
-          for (const ln of config.lines) {
+          for (const { ln, side, dot } of hoverDots) {
             const val = ln.get(pt);
-            tip.append(el("div", { class: "mono", text: `${ln.short}: ${val === null || val === undefined ? "—" : fmtNum(val, ln.digits ?? 1)}${ln.unit || ""}` }));
+            if (val !== null && val !== undefined && !Number.isNaN(val)) {
+              dot.setAttribute("cx", cx);
+              dot.setAttribute("cy", yAt(val, side));
+              dot.setAttribute("visibility", "visible");
+            } else {
+              dot.setAttribute("visibility", "hidden");
+            }
+            const sw = el("span", { class: "legend-swatch", style: `background:${cssVar(ln.colorVar)}` });
+            tip.append(
+              el("div", { class: "chart-tip-row mono" }, [
+                el("span", { style: "display:inline-flex;align-items:center;gap:6px" }, [sw, document.createTextNode(ln.short)]),
+                el("strong", { text: val == null || Number.isNaN(val) ? "—" : `${fmtNum(val, ln.digits ?? 1)}${ln.unit || ""}` }),
+              ])
+            );
           }
-          tip.style.display = "block";
-          const tipLeft = (cx / W) * rect.width;
-          tip.style.left = tipLeft > rect.width * 0.65 ? `${tipLeft - tip.offsetWidth - 10}px` : `${tipLeft + 10}px`;
-        });
-        overlay.addEventListener("mouseleave", () => {
-          crosshair.setAttribute("visibility", "hidden");
-          tip.style.display = "none";
-        });
-        svg.append(overlay);
-      }
 
-      function renderCharts(data) {
-        const series = data.timeseries || [];
-        if (state.chartMode === "throughput") {
-          renderLineChart("chartThroughput", "tipThroughput", "legendThroughput", series, {
-            minMax: 60,
-            lines: [
-              { label: "Decode tok/s", short: "Decode", colorVar: "--chart-1", area: true, unit: " tok/s", get: (p) => p.decode_tok_s },
-              { label: "Prefill tok/s", short: "Prefill", colorVar: "--chart-2", area: false, unit: " tok/s", get: (p) => p.prefill_tok_s },
-            ],
-          });
-        } else {
-          renderLineChart("chartThroughput", "tipThroughput", "legendThroughput", series, {
-            minMax: 50,
-            lines: [
-              { label: "TTFT (ms)", short: "TTFT", colorVar: "--chart-4", area: true, unit: " ms", get: (p) => p.ttft_ms },
-            ],
-          });
+          tip.style.display = "block";
+          const rect = svg.getBoundingClientRect();
+          const tipWidth = tip.offsetWidth || 160;
+          const rawLeft = (cx / W) * rect.width;
+          const placeLeft = rawLeft > rect.width * 0.6
+            ? Math.max(4, rawLeft - tipWidth - 10)
+            : Math.min(Math.max(4, rect.width - tipWidth - 4), rawLeft + 10);
+          tip.style.left = `${placeLeft}px`;
         }
 
+        function hidePoint() {
+          crosshair.setAttribute("visibility", "hidden");
+          hoverDots.forEach(({ dot }) => dot.setAttribute("visibility", "hidden"));
+          tip.style.display = "none";
+          if (state.activeScrubChart === svgId) state.activeScrubChart = null;
+        }
+
+        const overlay = svgEl("rect", {
+          x: pad.l, y: pad.t, width: pw, height: ph,
+          fill: "transparent",
+        });
+        overlay.addEventListener("pointermove", (ev) => {
+          state.activeScrubChart = svgId;
+          const rect = svg.getBoundingClientRect();
+          const rx = ((ev.clientX - rect.left) / rect.width) * W;
+          const idx = series.length <= 1
+            ? 0
+            : Math.round(((rx - pad.l) / pw) * (series.length - 1));
+          kbIdx = idx;
+          showPoint(idx);
+        });
+        overlay.addEventListener("pointerleave", hidePoint);
+        overlay.addEventListener("pointercancel", hidePoint);
+        overlay.addEventListener("pointerup", (ev) => { if (ev.pointerType !== "mouse") hidePoint(); });
+        svg.append(overlay);
+
+        svg.onfocus = () => {
+          state.activeScrubChart = svgId;
+          kbIdx = series.length - 1;
+          showPoint(kbIdx);
+        };
+        svg.onblur = hidePoint;
+        svg.onkeydown = (ev) => {
+          if (ev.key === "ArrowLeft") {
+            ev.preventDefault();
+            kbIdx = Math.max(0, kbIdx - 1);
+            showPoint(kbIdx);
+          } else if (ev.key === "ArrowRight") {
+            ev.preventDefault();
+            kbIdx = Math.min(series.length - 1, kbIdx + 1);
+            showPoint(kbIdx);
+          } else if (ev.key === "Home") {
+            ev.preventDefault();
+            kbIdx = 0;
+            showPoint(kbIdx);
+          } else if (ev.key === "End") {
+            ev.preventDefault();
+            kbIdx = series.length - 1;
+            showPoint(kbIdx);
+          } else if (ev.key === "Escape") {
+            hidePoint();
+            svg.blur();
+          }
+        };
+      }
+
+      function renderVisibleCharts(data) {
+        const series = data.timeseries || [];
         const capW = (data.gpu && data.gpu.power_cap_w) || 178;
-        if (state.gpuMode === "power") {
-          renderLineChart("chartGpu", "tipGpu", "legendGpu", series, {
-            minMax: 100,
-            refLine: { value: capW, label: `Cap ${Math.round(capW)} W`, colorVar: "--chart-3" },
+
+        if (state.view === "overview") {
+          if (state.chartMode === "throughput") {
+            renderLineChart("chartThroughput", "tipThroughput", "legendThroughput", series, {
+              dualAxis: true,
+              leftMinMax: 40,
+              rightMinMax: 500,
+              lines: [
+                { id: "decode", axis: "left", label: "Decode tok/s", short: "Decode", colorVar: "--chart-1", area: true, unit: " tok/s", get: (p) => p.decode_tok_s },
+                { id: "prefill", axis: "right", label: "Prefill tok/s", short: "Prefill", colorVar: "--chart-2", area: false, unit: " tok/s", digits: 0, get: (p) => p.prefill_tok_s },
+              ],
+            });
+          } else {
+            renderLineChart("chartThroughput", "tipThroughput", "legendThroughput", series, {
+              dualAxis: false,
+              leftMinMax: 50,
+              lines: [
+                { id: "ttft", axis: "left", label: "TTFT (ms)", short: "TTFT", colorVar: "--chart-4", area: true, unit: " ms", get: (p) => p.ttft_ms },
+              ],
+            });
+          }
+
+          if (state.gpuMode === "power") {
+            renderLineChart("chartGpu", "tipGpu", "legendGpu", series, {
+              dualAxis: true,
+              leftMinMax: 100,
+              rightMinMax: 90,
+              formatLeftY: (v) => `${Math.round(v)}W`,
+              formatRightY: (v) => `${Math.round(v)}°`,
+              refLine: { value: capW, label: `Cap ${Math.round(capW)} W`, colorVar: "--chart-3" },
+              lines: [
+                { id: "power", axis: "left", label: "Power (W)", short: "Power", colorVar: "--chart-3", area: true, unit: " W", get: (p) => p.power_w },
+                { id: "junction", axis: "right", label: "Junction (°C)", short: "Junction", colorVar: "--chart-5", area: false, unit: " °C", get: (p) => p.junction_c },
+              ],
+            });
+          } else {
+            renderLineChart("chartGpu", "tipGpu", "legendGpu", series, {
+              dualAxis: false,
+              leftFixedMax: 100,
+              formatLeftY: (v) => `${Math.round(v)}%`,
+              lines: [
+                { id: "gpu_busy", axis: "left", label: "GPU Busy (%)", short: "GPU", colorVar: "--chart-1", area: true, unit: "%", digits: 0, get: (p) => p.gpu_busy_pct },
+                { id: "mem_busy", axis: "left", label: "HBM2 Busy (%)", short: "HBM2", colorVar: "--chart-2", area: false, unit: "%", digits: 0, get: (p) => p.mem_busy_pct },
+              ],
+            });
+          }
+        } else if (state.view === "cache") {
+          renderLineChart("chartCache", "tipCache", "legendCache", series, {
+            dualAxis: true,
+            leftMinMax: 1024,
+            rightMinMax: 64,
+            formatLeftY: (v) => `${(v / 1024).toFixed(1)}G`,
+            formatRightY: (v) => `${Math.round(v)}M`,
             lines: [
-              { label: "Socket Power (W)", short: "Power", colorVar: "--chart-3", area: true, unit: " W", get: (p) => p.power_w },
-              { label: "Junction (°C)", short: "Junction", colorVar: "--chart-5", area: false, unit: " °C", get: (p) => p.junction_c },
+              { id: "peak_vram", axis: "left", label: "Peak VRAM (MiB)", short: "VRAM", colorVar: "--chart-4", area: true, unit: " MiB", digits: 0, get: (p) => p.peak_vram_mib },
+              { id: "l1_mib", axis: "right", label: "L1 Cache (MiB)", short: "L1", colorVar: "--chart-1", area: false, unit: " MiB", digits: 1, get: (p) => p.l1_cache_mib },
+              { id: "l2_mib", axis: "right", label: "L2 RAM (MiB)", short: "L2", colorVar: "--chart-2", area: false, unit: " MiB", digits: 1, get: (p) => p.l2_cache_mib },
             ],
           });
-        } else {
-          renderLineChart("chartGpu", "tipGpu", "legendGpu", series, {
-            minMax: 100,
+        } else if (state.view === "hardware" && data.gpu && data.gpu.available) {
+          renderLineChart("chartHardware", "tipHardware", "legendHardware", series, {
+            dualAxis: true,
+            leftMinMax: 1800,
+            rightFixedMax: 100,
+            formatLeftY: (v) => `${Math.round(v)}`,
+            formatRightY: (v) => `${Math.round(v)}%`,
             lines: [
-              { label: "GPU Busy (%)", short: "GPU", colorVar: "--chart-1", area: true, unit: "%", digits: 0, get: (p) => p.gpu_busy_pct },
-              { label: "HBM2 Busy (%)", short: "HBM2", colorVar: "--chart-2", area: false, unit: "%", digits: 0, get: (p) => p.mem_busy_pct },
+              { id: "sclk", axis: "left", label: "SCLK (MHz)", short: "SCLK", colorVar: "--chart-1", area: true, unit: " MHz", digits: 0, get: (p) => p.sclk_mhz },
+              { id: "hw_busy", axis: "right", label: "GPU Busy (%)", short: "GPU", colorVar: "--chart-3", area: false, unit: "%", digits: 0, get: (p) => p.gpu_busy_pct },
             ],
           });
         }
@@ -1938,25 +2986,94 @@
         return el("span", { class: "badge danger", text: "Lỗi" });
       }
 
-      function buildEmptyRequests() {
-        const box = el("div", { class: "empty-state" });
+      function shellSingleQuote(s) {
+        return "'" + String(s).replace(/'/g, "'\\''") + "'";
+      }
+
+      function buildCurlExample() {
+        const model = (state.data && state.data.model_name) || "muse-glimmer-1.5-30b";
+        const key = (!requiresKey && !activeKey) ? "dummy" : "$MUSE_API_KEY";
+        const body = JSON.stringify({
+          model,
+          messages: [{ role: "user", content: "Hello" }],
+          max_tokens: 32,
+        });
+        return `curl ${shellSingleQuote(location.origin + "/v1/chat/completions")} \\\n  -H 'Content-Type: application/json' \\\n  -H ${shellSingleQuote("Authorization: Bearer " + key)} \\\n  -d ${shellSingleQuote(body)}`;
+      }
+
+      function buildEmptyRequests(isFiltered) {
+        const box = el("div", { class: "empty-state", role: "status" });
+        if (isFiltered) {
+          const resetBtn = el("button", { type: "button", class: "ctrl-btn primary", text: "Xóa bộ lọc" });
+          resetBtn.addEventListener("click", clearFilters);
+          box.append(
+            el("h3", { text: "Không có request nào khớp bộ lọc" }),
+            el("p", { text: "Thử thay đổi từ khóa tìm kiếm, trạng thái hoặc endpoint để xem toàn bộ nhật ký gần đây." }),
+            resetBtn
+          );
+          return box;
+        }
+        const cmd = buildCurlExample();
+        const copyBtn = el("button", { type: "button", class: "ctrl-btn sm", text: "Sao chép lệnh curl" });
+        copyBtn.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(cmd);
+            showToast("Đã sao chép lệnh curl mẫu.");
+          } catch {
+            showToast("Trình duyệt không cho phép sao chép tự động.", "danger");
+          }
+        });
         box.append(
           el("h3", { text: "Chưa có request suy luận nào" }),
           el("p", { text: "Trỏ Codex CLI, OpenCode, Cline hoặc OpenAI SDK vào endpoint tương thích bên dưới. Mọi thông số độ trễ và KV cache sẽ xuất hiện trực tiếp tại đây." }),
-          el("pre", {
-            class: "code-box",
-            text: `curl ${location.origin}/v1/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer dummy" \\\n  -d '{"model":"${(state.data && state.data.model_name) || "muse-glimmer-1.5-30b"}","messages":[{"role":"user","content":"Hello"}],"max_tokens":32}'`,
-          })
+          el("div", { class: "code-wrap" }, [
+            el("pre", { class: "code-box", text: cmd }),
+            el("div", { class: "btn-row end" }, [copyBtn]),
+          ])
         );
         return box;
       }
 
-      function openInspector(req) {
+      function renderLatencyBar(barEl, legendEl, timings) {
+        const segments = [
+          ["Tokenizer", Number(timings.tokenizer_ms || 0), "var(--chart-4)"],
+          ["Queue", Number(timings.queue_ms || 0), "var(--chart-3)"],
+          ["Save", Number(timings.save_ms || 0), "var(--chart-5)"],
+          ["Restore", Number(timings.restore_ms || 0), "var(--chart-2)"],
+          ["Suffix", Number(timings.suffix_ms || 0), "var(--chart-1)"],
+        ];
+        const total = Math.max(0.01, segments.reduce((acc, [, v]) => acc + v, 0));
+        barEl.replaceChildren();
+        if (legendEl) legendEl.replaceChildren();
+        for (const [label, val, color] of segments) {
+          if (val > 0) {
+            const pct = (val / total) * 100;
+            barEl.append(el("div", {
+              class: "bar-seg",
+              style: `background:${color};width:${pct}%`,
+              title: `${label}: ${fmtNum(val, 2)} ms (${pct.toFixed(0)}%)`,
+            }));
+          }
+          if (legendEl) {
+            legendEl.append(
+              el("span", { class: "legend-item" }, [
+                el("span", { class: "legend-swatch box", style: `background:${color}` }),
+                document.createTextNode(`${label} `),
+                el("strong", { class: "num", text: `${fmtNum(val, 1)}ms` }),
+              ])
+            );
+          }
+        }
+      }
+
+      function openInspector(req, triggerEl = null) {
+        state.inspectedReq = req;
+        state.lastFocusBeforeDialog = triggerEl || document.activeElement;
         $("inspTitle").textContent = `Request ${req.request_id}`;
         const body = $("inspBody");
         body.replaceChildren();
 
-        const topRow = el("div", { style: "display:flex;gap:8px;align-items:center;flex-wrap:wrap" }, [
+        const topRow = el("div", { class: "btn-row" }, [
           statusBadge(req.status),
           el("span", { class: "badge info mono", text: req.endpoint }),
           req.dflash ? el("span", { class: "badge ok", text: `DFlash-2 · ${Math.round(req.dflash_accept_rate * 100)}%` }) : null,
@@ -1964,8 +3081,24 @@
         body.append(topRow);
 
         if (req.error_message) {
-          body.append(el("div", { class: "ping-result", style: "color:var(--signal-danger);border-color:var(--signal-danger)", text: req.error_message }));
+          body.append(el("div", { class: "ping-result error", text: req.error_message }));
         }
+
+        // Per-request latency waterfall
+        const wfBar = el("div", { class: "bar-track lg", "aria-label": "Phân rã độ trễ request" });
+        const wfLeg = el("div", { class: "lat-legend" });
+        renderLatencyBar(wfBar, wfLeg, req);
+        const wfSum = Number(req.tokenizer_ms || 0) + Number(req.queue_ms || 0) + Number(req.save_ms || 0) + Number(req.restore_ms || 0) + Number(req.suffix_ms || 0);
+        body.append(
+          el("div", { class: "gauge-card" }, [
+            el("div", { class: "gauge-head" }, [
+              el("span", { text: "Phân rã độ trễ pre-decode" }),
+              el("strong", { text: `${fmtNum(wfSum, 2)} ms` }),
+            ]),
+            wfBar,
+            wfLeg,
+          ])
+        );
 
         const fields = [
           ["Thời điểm", fmtTime(req.timestamp)],
@@ -1984,20 +3117,22 @@
           ["VRAM / RAM Hits", `${fmtInt(req.vram_hits)} / ${fmtInt(req.ram_hits)}`],
           ["Demotions", fmtInt(req.vram_demotions)],
         ];
+
         if (req.spec_sampling_mode) {
           fields.push(
-            ["Nguồn", req.draft_source || "—"],
-            ["Sampling", req.spec_sampling_mode],
-            ["Token từ verify / bước đơn", [req.verified_emitted, req.standalone_tokens].map(v => v == null ? "—" : fmtInt(v)).join(" / ")],
+            ["Nguồn draft", req.draft_source || "—"],
+            ["Spec sampling", req.spec_sampling_mode],
+            ["Verify / Bước đơn", [req.verified_emitted, req.standalone_tokens].map((v) => v == null ? "—" : fmtInt(v)).join(" / ")],
             ["Hiệu chỉnh (ms)", req.calibration_ms == null ? "—" : fmtNum(req.calibration_ms, 2)],
-            ["Lý do bỏ qua", req.spec_fallback_reason || "—"],
-            ["Draft / Target / Rejection (ms)", [req.draft_sample_ms, req.target_sample_ms, req.rejection_ms].map(v => v == null ? "—" : fmtNum(v, 2)).join(" / ")],
-            ["Chấp nhận / Từ chối", `${req.accepted_tokens} / ${req.rejected_tokens}`],
+            ["Lý do fallback", req.spec_fallback_reason || "—"],
+            ["Draft / Target / Reject (ms)", [req.draft_sample_ms, req.target_sample_ms, req.rejection_ms].map((v) => v == null ? "—" : fmtNum(v, 2)).join(" / ")],
+            ["Chấp nhận / Từ chối", `${req.accepted_tokens ?? "—"} / ${req.rejected_tokens ?? "—"}`],
             ["Token / chu kỳ", fmtNum(req.tokens_per_cycle, 2)],
             ["ms / token", fmtNum(req.spec_ms_per_token, 2)],
-            ["Tăng tốc", req.spec_speedup == null ? "—" : fmtNum(req.spec_speedup, 2) + "×"]
+            ["Tăng tốc", req.spec_speedup == null ? "—" : `${fmtNum(req.spec_speedup, 2)}×`]
           );
         }
+
         if (req.dflash) {
           fields.push(
             ["DFlash cycles", fmtInt(req.dflash_cycles)],
@@ -2006,35 +3141,108 @@
             ["Bypass steps", fmtInt(req.dflash_bypass_steps)]
           );
         }
-        const list = el("div", { class: "stat-list", style: "grid-template-columns:1fr" });
+
+        const list = el("div", { class: "stat-list single" });
         for (const [k, v] of fields) {
           list.append(el("div", { class: "stat-row" }, [el("span", { text: k }), el("strong", { text: v })]));
         }
         body.append(list);
+
         $("inspectorDialog").showModal();
+        $("closeInspector").focus();
       }
 
-      function renderRequestsTable(containerId, rows, compact) {
+      function sortRows(rows) {
+        const key = state.sortKey;
+        const dir = state.sortDir === "asc" ? 1 : -1;
+        return [...rows].sort((a, b) => {
+          const av = Number(a[key] ?? 0);
+          const bv = Number(b[key] ?? 0);
+          return (av - bv) * dir;
+        });
+      }
+
+      function renderRequestsTable(containerId, rows, compact, isFiltered = false) {
+        const sig = JSON.stringify({
+          compact,
+          isFiltered,
+          sortKey: compact ? "" : state.sortKey,
+          sortDir: compact ? "" : state.sortDir,
+          rows: rows.map((r) => [r.request_id, r.timestamp, r.status, r.generated_tokens, r.decode_tok_s, r.ttft_ms]),
+        });
+        const sigField = compact ? "lastOvReqSig" : "lastInfReqSig";
+        if (state[sigField] === sig) return;
+        state[sigField] = sig;
+
         const container = $(containerId);
         container.replaceChildren();
         if (!rows.length) {
-          container.append(buildEmptyRequests());
+          container.append(buildEmptyRequests(isFiltered));
           return;
         }
-        const headers = compact
-          ? ["ID", "Trạng thái", "Prompt/Hit", "Sinh", "TTFT", "Decode"]
-          : ["Thời gian", "Request ID", "Endpoint", "Session", "Trạng thái", "Prompt / Hit", "Sinh", "TTFT", "Decode", "DFlash"];
-        const numCols = compact ? new Set([2, 3, 4, 5]) : new Set([5, 6, 7, 8]);
+
+        const cols = compact
+          ? [
+              { label: "Request ID" },
+              { label: "Trạng thái" },
+              { label: "Prompt / Hit", num: true },
+              { label: "Sinh", num: true },
+              { label: "TTFT", num: true },
+              { label: "Decode", num: true },
+            ]
+          : [
+              { label: "Thời gian", sortKey: "timestamp" },
+              { label: "Request ID" },
+              { label: "Endpoint" },
+              { label: "Session" },
+              { label: "Trạng thái" },
+              { label: "Prompt / Hit", num: true, sortKey: "prompt_tokens" },
+              { label: "Sinh", num: true, sortKey: "generated_tokens" },
+              { label: "TTFT", num: true, sortKey: "ttft_ms" },
+              { label: "Decode", num: true, sortKey: "decode_tok_s" },
+              { label: "DFlash" },
+            ];
+
         const thead = el("thead", {}, [
-          el("tr", {}, headers.map((h, i) => el("th", { class: numCols.has(i) ? "num-col" : "", text: h }))),
+          el("tr", {}, cols.map((col) => {
+            const thAttrs = { scope: "col", class: col.num ? "num-col" : "" };
+            if (!col.sortKey) return el("th", thAttrs, [document.createTextNode(col.label)]);
+            const isActive = state.sortKey === col.sortKey;
+            thAttrs["aria-sort"] = isActive ? (state.sortDir === "asc" ? "ascending" : "descending") : "none";
+            const arrow = isActive ? (state.sortDir === "asc" ? " ↑" : " ↓") : "";
+            const btn = el("button", { type: "button", class: "sort-btn", text: `${col.label}${arrow}` });
+            btn.addEventListener("click", () => {
+              if (state.sortKey === col.sortKey) {
+                state.sortDir = state.sortDir === "desc" ? "asc" : "desc";
+              } else {
+                state.sortKey = col.sortKey;
+                state.sortDir = "desc";
+              }
+              if (state.data) renderDashboard(state.data);
+            });
+            return el("th", thAttrs, [btn]);
+          })),
         ]);
+
         const tbody = el("tbody");
         for (const r of rows) {
-          const shortId = r.request_id.length > 16 ? r.request_id.slice(0, 15) + "…" : r.request_id;
+          const shortId = r.request_id.length > 18 ? r.request_id.slice(0, 17) + "…" : r.request_id;
           const shortSess = (r.session_id || "").length > 16 ? r.session_id.slice(0, 15) + "…" : (r.session_id || "—");
+          const idTrigger = el("button", {
+            type: "button",
+            class: "row-trigger",
+            "aria-label": `Xem chi tiết request ${r.request_id}`,
+            title: r.request_id,
+            text: shortId,
+          });
+          idTrigger.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            openInspector(r, idTrigger);
+          });
+
           const cells = compact
             ? [
-                el("td", { class: "mono", text: shortId }),
+                el("td", {}, [idTrigger]),
                 el("td", {}, [statusBadge(r.status)]),
                 el("td", { class: "num-col mono", text: `${r.prompt_tokens}/${r.cached_tokens}` }),
                 el("td", { class: "num-col mono", text: String(r.generated_tokens) }),
@@ -2043,18 +3251,22 @@
               ]
             : [
                 el("td", { class: "mono", text: fmtTime(r.timestamp) }),
-                el("td", { class: "mono", text: shortId }),
+                el("td", {}, [idTrigger]),
                 el("td", { class: "mono", text: r.endpoint }),
-                el("td", { class: "mono", text: shortSess }),
+                el("td", { class: "mono", title: r.session_id || "", text: shortSess }),
                 el("td", {}, [statusBadge(r.status)]),
                 el("td", { class: "num-col mono", text: `${r.prompt_tokens} / ${r.cached_tokens}` }),
                 el("td", { class: "num-col mono", text: String(r.generated_tokens) }),
                 el("td", { class: "num-col mono", text: `${fmtNum(r.ttft_ms, 1)} ms` }),
                 el("td", { class: "num-col mono", text: `${fmtNum(r.decode_tok_s, 1)} tok/s` }),
-                el("td", {}, [r.dflash ? el("span", { class: "badge ok", text: `${Math.round(r.dflash_accept_rate * 100)}%` }) : el("span", { style: "color:var(--text-muted)", text: "—" })]),
+                el("td", {}, [
+                  r.dflash
+                    ? el("span", { class: "badge ok", text: `${Math.round(r.dflash_accept_rate * 100)}%` })
+                    : el("span", { style: "color:var(--text-muted)", text: "—" }),
+                ]),
               ];
           const tr = el("tr", { class: "clickable" }, cells);
-          tr.addEventListener("click", () => openInspector(r));
+          tr.addEventListener("click", () => openInspector(r, idTrigger));
           tbody.append(tr);
         }
         container.append(el("div", { class: "table-wrap" }, [el("table", {}, [thead, tbody])]));
@@ -2063,12 +3275,34 @@
       function renderDpmPills(containerId, entries) {
         const box = $(containerId);
         box.replaceChildren();
-        for (const item of entries || []) {
+        if (!entries || !entries.length) {
+          box.append(el("span", { class: "dpm-pill", text: "Không có bảng DPM" }));
+          return;
+        }
+        for (const item of entries) {
           box.append(el("span", {
             class: item.active ? "dpm-pill active" : "dpm-pill",
-            text: `${item.mhz}`,
+            title: `P${item.level}: ${item.mhz} MHz${item.active ? " (đang chạy)" : ""}`,
+            text: `P${item.level} ${item.mhz}`,
           }));
         }
+      }
+
+      function setKpiTag(id, text, tone) {
+        const node = $(id);
+        if (!text) {
+          node.hidden = true;
+          return;
+        }
+        node.hidden = false;
+        node.className = `kpi-tag ${tone}`;
+        node.textContent = text;
+      }
+
+      function setMicroBar(id, pct, colorVar) {
+        const bar = $(id);
+        bar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+        bar.style.background = cssVar(colorVar);
       }
 
       function renderDashboard(data) {
@@ -2076,7 +3310,7 @@
         if (!state.hasLoaded) {
           state.hasLoaded = true;
           $("loadingState").hidden = true;
-          switchView(state.view);
+          switchView(state.view, { updateHash: false });
         }
 
         const h = data.health || {};
@@ -2087,11 +3321,21 @@
 
         // Rail info
         $("railModel").textContent = data.model_name || "muse-glimmer-1.5-30b";
+        $("railModel").title = data.model_name || "";
         $("railCap").textContent = eng.capacity ? `${Math.round(eng.capacity / 1024)}K` : "—";
         $("railKvMode").textContent = (eng.kv_mode || "q4").toUpperCase();
         $("railDflash").textContent = eng.assistant ? (eng.draft_block || "adaptive") : "off";
+        $("railAdapter").textContent = eng.adapter || "base";
         $("railUptime").textContent = fmtUptime(h.uptime_s);
         $("navReqBadge").textContent = String(m.requests_total || 0);
+
+        const flagsBox = $("railFlags");
+        flagsBox.replaceChildren();
+        if (eng.adaptive_split_k) flagsBox.append(el("span", { class: "flag-chip accent", text: "split-k" }));
+        if (eng.prompt_lookup) flagsBox.append(el("span", { class: "flag-chip accent", text: "lookup" }));
+        if (eng.agent_checkpoints) flagsBox.append(el("span", { class: "flag-chip accent", text: "ckpt" }));
+        if (eng.kv_cache_tail_checkpoint) flagsBox.append(el("span", { class: "flag-chip", text: "tail-ckpt" }));
+        if (eng.restarts > 0) flagsBox.append(el("span", { class: "flag-chip warn", text: `restart ×${eng.restarts}` }));
 
         // Topbar status pill
         const pill = $("statusPill");
@@ -2110,14 +3354,23 @@
           $("statusText").textContent = "Chờ khởi động";
         }
 
-        // Topbar live chips
+        // Topbar live chips with thermal/power warnings
         const vramPeakGiB = (m.peak_vram_mib || 0) / 1024;
         const vramTotalGiB = (m.total_vram_mib || 32768) / 1024;
+        const vramPct = vramTotalGiB > 0 ? (vramPeakGiB / vramTotalGiB) * 100 : 0;
+        const capW = g.power_cap_w || 178;
+        const powerPct = g.available && g.power_w != null ? (g.power_w / capW) * 100 : 0;
         const junc = g.temps_c ? g.temps_c.junction : null;
+        const juncState = thermalLevel(junc, 85, 100);
+
         $("chipTokS").textContent = m.decode_tok_s > 0 ? `${fmtNum(m.decode_tok_s, 1)} tok/s` : "—";
         $("chipVram").textContent = m.peak_vram_mib > 0 ? `${fmtNum(vramPeakGiB, 1)}/${fmtNum(vramTotalGiB, 0)}G` : "—";
         $("chipPower").textContent = g.available && g.power_w != null ? `${Math.round(g.power_w)} W` : "—";
         $("chipTemp").textContent = g.available && junc != null ? `${Math.round(junc)} °C` : "—";
+
+        $("chipVramWrap").className = `tel-chip hide-md${vramPct >= 92 ? " danger" : vramPct >= 82 ? " warn" : ""}`;
+        $("chipPowerWrap").className = `tel-chip hide-md${powerPct >= 95 ? " danger" : powerPct >= 85 ? " warn" : ""}`;
+        $("chipTempWrap").className = `tel-chip${juncState.tone === "danger" ? " danger" : juncState.tone === "warn" ? " warn" : ""}`;
 
         // Active band
         const band = $("activeBand");
@@ -2128,6 +3381,7 @@
           $("activeBadge").textContent = act.phase === "prefilling" ? "PREFILL" : "DECODE";
           $("activeTitle").textContent = `${act.endpoint} · ${act.request_id}`;
           $("activeSub").textContent = `Session: ${act.session_id} · Prompt: ${fmtInt(act.prompt_tokens)} tok`;
+          $("actTtft").textContent = act.live_ttft_ms != null ? `${fmtNum(act.live_ttft_ms, 0)} ms` : "…";
           $("actGen").textContent = `${fmtInt(act.generated_tokens)} tok`;
           $("actTokS").textContent = act.live_tok_s > 0 ? `${fmtNum(act.live_tok_s, 1)} tok/s` : "—";
           $("actElapsed").textContent = `${fmtNum(act.elapsed_ms, 0)} ms`;
@@ -2138,6 +3392,7 @@
           $("activeBadge").textContent = "Nhàn rỗi";
           $("activeTitle").textContent = "Gateway sẵn sàng phục vụ coding agent";
           $("activeSub").textContent = `Tổng ${fmtInt(m.requests_succeeded)} thành công · ${fmtInt(m.requests_cancelled)} hủy · ${fmtInt(m.requests_failed)} lỗi`;
+          $("actTtft").textContent = "—";
           $("actGen").textContent = "—";
           $("actTokS").textContent = "—";
           $("actElapsed").textContent = "—";
@@ -2147,32 +3402,58 @@
         // KPIs
         $("kpiDecode").firstChild.textContent = m.decode_tok_s > 0 ? fmtNum(m.decode_tok_s, 1) : "—";
         $("kpiDecodeMeta").textContent = `p50 ${fmtNum(m.decode_p50_ms, 1)} · p95 ${fmtNum(m.decode_p95_ms, 1)} ms`;
+        setKpiTag("kpiDecodeTag", act ? "Live" : "", "info");
+
         $("kpiTtft").firstChild.textContent = m.ttft_ms > 0 ? fmtNum(m.ttft_ms, 1) : "—";
         $("kpiPrefillMeta").textContent = `Prefill ${fmtNum(m.prefill_tok_s, 0)} tok/s`;
+
         const hitPct = (m.cache_hit_ratio || 0) * 100;
         $("kpiHit").firstChild.textContent = m.prompt_tokens_total > 0 ? fmtNum(hitPct, 1) : "—";
         $("kpiHitMeta").textContent = `${fmtInt(m.prefill_cache_hit_tokens_total)} / ${fmtInt(m.prompt_tokens_total)} tok`;
+        setMicroBar("kpiHitBar", m.prompt_tokens_total > 0 ? hitPct : 0, hitPct >= 60 ? "--signal-ok" : "--chart-1");
+        setKpiTag("kpiHitTag", m.prompt_tokens_total > 0 ? (hitPct >= 70 ? "Tốt" : hitPct >= 30 ? "Trung bình" : "Thấp") : "", hitPct >= 70 ? "ok" : hitPct >= 30 ? "info" : "warn");
+
         if (m.dflash_active || eng.assistant) {
-          $("kpiDflash").firstChild.textContent = m.dflash_cycles > 0 ? fmtNum(m.dflash_accept_rate * 100, 0) : "—";
-          $("kpiDflashMeta").textContent = m.dflash_cycles > 0 ? `${fmtNum(m.tokens_per_cycle ?? m.dflash_mean_tokens_per_cycle, 2)} tok/cyc · ${m.dflash_cycles} cyc` : (m.spec_fallback_reason ? `Target · ${m.spec_fallback_reason}` : "Sẵn sàng");
+          const accPct = m.dflash_cycles > 0 ? m.dflash_accept_rate * 100 : 0;
+          $("kpiDflash").firstChild.textContent = m.dflash_cycles > 0 ? fmtNum(accPct, 0) : "—";
+          $("kpiDflashMeta").textContent = m.dflash_cycles > 0
+            ? `${fmtNum(m.tokens_per_cycle ?? m.dflash_mean_tokens_per_cycle, 2)} tok/cyc · ${m.dflash_cycles} cyc`
+            : (m.spec_fallback_reason ? `Target · ${m.spec_fallback_reason}` : "Sẵn sàng");
+          setMicroBar("kpiDflashBar", accPct, accPct >= 50 ? "--signal-ok" : "--accent");
+          setKpiTag("kpiDflashTag", m.dflash_active ? "Verify" : "Bật", m.dflash_active ? "ok" : "info");
         } else {
           $("kpiDflash").firstChild.textContent = "—";
           $("kpiDflashMeta").textContent = "Chưa bật --assistant";
+          setMicroBar("kpiDflashBar", 0, "--accent");
+          setKpiTag("kpiDflashTag", "", "info");
         }
+
         $("kpiVram").firstChild.textContent = m.peak_vram_mib > 0 ? fmtNum(vramPeakGiB, 1) : "—";
-        $("kpiVramMeta").textContent = `Trên tổng ${fmtNum(vramTotalGiB, 0)} GiB HBM2`;
+        $("kpiVramMeta").textContent = m.peak_vram_mib > 0
+          ? `${fmtNum(vramPct, 0)}% trên ${fmtNum(vramTotalGiB, 0)} GiB HBM2`
+          : `Trên tổng ${fmtNum(vramTotalGiB, 0)} GiB HBM2`;
+        setMicroBar("kpiVramBar", vramPct, vramPct >= 92 ? "--signal-danger" : vramPct >= 82 ? "--signal-warn" : "--chart-4");
+        setKpiTag("kpiVramTag", m.peak_vram_mib > 0 ? (vramPct >= 92 ? "Gần đầy" : vramPct >= 82 ? "Cao" : "Ổn") : "", vramPct >= 92 ? "danger" : vramPct >= 82 ? "warn" : "ok");
+
         $("kpiPower").firstChild.textContent = g.available && g.power_w != null ? fmtNum(g.power_w, 0) : "—";
-        const capW = g.power_cap_w || 178;
-        $("kpiPowerMeta").textContent = g.available ? `Cap ${Math.round(capW)} W · ${junc != null ? Math.round(junc) + " °C" : "—"}` : "Không có sysfs MI50";
+        $("kpiPowerMeta").textContent = g.available
+          ? `Cap ${Math.round(capW)} W · ${junc != null ? Math.round(junc) + " °C" : "—"}`
+          : "Không có sysfs MI50";
+        setMicroBar("kpiPowerBar", powerPct, powerPct >= 95 ? "--signal-danger" : powerPct >= 82 ? "--signal-warn" : "--chart-3");
+        setKpiTag(
+          "kpiPowerTag",
+          g.available ? (powerPct >= 95 ? "Sát ngưỡng" : juncState.tone !== "ok" && junc != null ? juncState.label : "Ổn") : "",
+          powerPct >= 95 || juncState.tone === "danger" ? "danger" : powerPct >= 82 || juncState.tone === "warn" ? "warn" : "ok"
+        );
 
         // Cache summary & HBM2 map
         const totalMib = m.total_vram_mib || 32768;
         const l1UsedMib = (m.vram_cache_bytes || 0) / (1024 * 1024);
         const l1BudgetMib = m.kv_cache_vram_mib || 0;
         const peakMib = m.peak_vram_mib || 0;
-        const baseMib = Math.max(0, peakMib - l1UsedMib);
+        const baseMib = peakMib >= l1BudgetMib ? Math.max(0, peakMib - Math.max(l1BudgetMib, l1UsedMib)) : Math.max(0, peakMib - l1UsedMib);
         const l1FreeMib = Math.max(0, l1BudgetMib - l1UsedMib);
-        const freeMib = Math.max(0, totalMib - Math.max(peakMib, baseMib + l1BudgetMib));
+        const freeMib = Math.max(0, totalMib - Math.max(peakMib, baseMib + Math.max(l1BudgetMib, l1UsedMib)));
 
         $("ovVramLabel").textContent = `${fmtNum(peakMib / 1024, 2)} / ${fmtNum(totalMib / 1024, 0)} GiB`;
         $("ovBarModel").style.width = `${Math.min(100, (baseMib / totalMib) * 100)}%`;
@@ -2214,21 +3495,8 @@
         const sMs = Number(m.save_ms || 0);
         const rMs = Number(m.restore_ms || 0);
         const sufMs = Number(m.suffix_ms || 0);
-        const sumMs = Math.max(0.01, tokMs + qMs + sMs + rMs + sufMs);
         $("latTotal").textContent = `${fmtNum(tokMs + qMs + sMs + rMs + sufMs, 2)} ms`;
-        const bar = $("latBar");
-        bar.replaceChildren();
-        for (const [val, color, label] of [
-          [tokMs, "var(--chart-4)", "Tokenizer"],
-          [qMs, "var(--chart-3)", "Queue"],
-          [sMs, "var(--chart-5)", "Save"],
-          [rMs, "var(--chart-2)", "Restore"],
-          [sufMs, "var(--chart-1)", "Suffix"],
-        ]) {
-          if (val > 0) {
-            bar.append(el("div", { class: "bar-seg", style: `background:${color};width:${(val / sumMs) * 100}%`, title: `${label}: ${fmtNum(val, 2)} ms` }));
-          }
-        }
+        renderLatencyBar($("latBar"), $("latLegend"), m);
         $("latTok").textContent = `${fmtNum(tokMs, 2)} ms`;
         $("latQueue").textContent = `${fmtNum(qMs, 2)} ms`;
         $("latSave").textContent = `${fmtNum(sMs, 2)} ms`;
@@ -2238,25 +3506,35 @@
 
         // DFlash panel
         $("dfStatusBadge").className = m.dflash_active ? "badge ok" : (eng.assistant ? "badge info" : "badge");
-        $("dfStatusBadge").textContent = m.dflash_active ? "Đã verify" : (eng.assistant ? m.spec_fallback_reason || "Sẵn sàng" : "Tắt");
-        $("dfPolicy").textContent = eng.assistant ? [eng.draft_block || "adaptive", m.spec_sampling_mode || eng.spec_draft_sampling].filter(Boolean).join(" · ") : "—";
+        $("dfStatusBadge").textContent = m.dflash_active ? "Đã verify" : (eng.assistant ? (m.spec_fallback_reason || "Sẵn sàng") : "Tắt");
+        $("dfPolicy").textContent = eng.assistant
+          ? [eng.draft_block || "adaptive", m.spec_sampling_mode || eng.spec_draft_sampling].filter(Boolean).join(" · ")
+          : "—";
         $("dfAccept").textContent = m.dflash_cycles > 0 ? `${fmtNum(m.dflash_accept_rate * 100, 1)}%` : "—";
         $("dfMtc").textContent = m.dflash_cycles > 0 ? fmtNum(m.tokens_per_cycle ?? m.dflash_mean_tokens_per_cycle, 2) : "—";
         $("dfCycles").textContent = fmtInt(m.dflash_cycles);
         $("dfTrans").textContent = fmtInt(m.dflash_block_transitions);
         $("dfBypass").textContent = fmtInt(m.dflash_bypass_steps);
+        $("dfSpeedup").textContent = m.spec_speedup != null ? `${fmtNum(m.spec_speedup, 2)}×` : "—";
+        $("dfLookup").textContent = m.lookup_hits != null ? `${fmtInt(m.lookup_hits)} (${fmtInt(m.lookup_accepted || 0)} tok)` : "—";
 
         // Requests tables
         const allReqs = data.recent_requests || [];
-        renderRequestsTable("ovReqContainer", allReqs.slice(0, 8), true);
+        renderRequestsTable("ovReqContainer", allReqs.slice(0, 8), true, false);
+
         const q = state.search.trim().toLowerCase();
-        const filtered = allReqs.filter((r) => {
+        const hasFilters = Boolean(q || state.statusFilter || state.endpointFilter);
+        $("clearFiltersBtn").hidden = !hasFilters;
+        const filtered = sortRows(allReqs.filter((r) => {
           if (state.statusFilter && r.status !== state.statusFilter) return false;
           if (state.endpointFilter && r.endpoint !== state.endpointFilter) return false;
           if (q && !`${r.request_id} ${r.session_id} ${r.workspace_id}`.toLowerCase().includes(q)) return false;
           return true;
-        });
-        renderRequestsTable("infReqContainer", filtered, false);
+        }));
+        $("reqCountSummary").textContent = hasFilters
+          ? `Hiển thị ${filtered.length} / ${allReqs.length} request`
+          : `${allReqs.length} request gần đây`;
+        renderRequestsTable("infReqContainer", filtered, false, hasFilters && allReqs.length > 0);
 
         // Hardware view
         if (!g.available) {
@@ -2272,66 +3550,142 @@
           renderDpmPills("dpmSclk", (g.dpm_tables || {}).sclk);
           renderDpmPills("dpmMclk", (g.dpm_tables || {}).mclk);
           renderDpmPills("dpmFclk", (g.dpm_tables || {}).fclk);
+
           $("hwPowerCap").textContent = `Cap ${Math.round(capW)} W`;
           $("hwPower").textContent = g.power_w != null ? `${fmtNum(g.power_w, 1)} W` : "—";
-          $("barPower").style.width = `${Math.min(100, ((g.power_w || 0) / capW) * 100)}%`;
+          $("barPower").style.width = `${Math.min(100, powerPct)}%`;
+          $("barPower").style.background = cssVar(powerPct >= 95 ? "--signal-danger" : powerPct >= 82 ? "--signal-warn" : "--chart-3");
+          const headroomW = g.power_w != null ? Math.max(0, capW - g.power_w) : null;
+          $("hwPowerHeadroom").textContent = headroomW != null ? `Còn dự phòng ${fmtNum(headroomW, 1)} W` : "Dự phòng —";
+          $("hwPowerSource").textContent = g.power_source || "sysfs";
+
           $("hwGpuBusy").textContent = g.gpu_busy_pct != null ? `${g.gpu_busy_pct}%` : "—";
           $("barGpuBusy").style.width = `${Math.min(100, g.gpu_busy_pct || 0)}%`;
           $("hwMemBusy").textContent = g.mem_busy_pct != null ? `${g.mem_busy_pct}%` : "—";
           $("barMemBusy").style.width = `${Math.min(100, g.mem_busy_pct || 0)}%`;
           $("hwVdd").textContent = g.vddgfx_mv != null ? `${Math.round(g.vddgfx_mv)} mV` : "—";
+
           const temps = g.temps_c || {};
+          const edgeSt = thermalLevel(temps.edge, 70, 85);
+          const memSt = thermalLevel(temps.mem, 75, 90);
           $("hwTempEdge").textContent = temps.edge != null ? `${fmtNum(temps.edge, 1)} °C` : "—";
           $("hwTempJunc").textContent = temps.junction != null ? `${fmtNum(temps.junction, 1)} °C` : "—";
           $("hwTempMem").textContent = temps.mem != null ? `${fmtNum(temps.mem, 1)} °C` : "—";
+          $("hwTempEdgeState").textContent = edgeSt.label;
+          $("hwTempJuncState").textContent = juncState.label;
+          $("hwTempMemState").textContent = memSt.label;
           $("barEdge").style.width = `${Math.min(100, ((temps.edge || 0) / 100) * 100)}%`;
+          $("barEdge").style.background = cssVar(edgeSt.tone === "danger" ? "--signal-danger" : edgeSt.tone === "warn" ? "--signal-warn" : "--signal-ok");
           $("barJunc").style.width = `${Math.min(100, ((temps.junction || 0) / 110) * 100)}%`;
+          $("barJunc").style.background = cssVar(juncState.tone === "danger" ? "--signal-danger" : juncState.tone === "warn" ? "--signal-warn" : "--chart-1");
           $("barMem").style.width = `${Math.min(100, ((temps.mem || 0) / 105) * 100)}%`;
-          $("hwEccBadge").className = g.ecc_clean ? "badge ok" : "badge danger";
-          $("hwEccBadge").textContent = g.ecc_clean ? "ECC sạch (0 lỗi)" : "Phát hiện lỗi ECC";
-          $("hwDevPath").textContent = g.device_path || "—";
+          $("barMem").style.background = cssVar(memSt.tone === "danger" ? "--signal-danger" : memSt.tone === "warn" ? "--signal-warn" : "--chart-3");
+
+          // Accurate 3-state RAS ECC status
+          const eccKeys = Object.keys(g.ecc || {});
+          let totalCe = 0;
+          let totalUe = 0;
+          for (const k of eccKeys) {
+            totalCe += Number((g.ecc[k] || {}).ce || 0);
+            totalUe += Number((g.ecc[k] || {}).ue || 0);
+          }
+          if (g.ecc_available === false) {
+            $("hwEccBadge").className = "badge warn";
+            $("hwEccBadge").textContent = "ECC không khả dụng";
+          } else if (g.ecc_clean) {
+            $("hwEccBadge").className = "badge ok";
+            $("hwEccBadge").textContent = "ECC sạch (0 lỗi)";
+          } else {
+            $("hwEccBadge").className = "badge danger";
+            $("hwEccBadge").textContent = `Lỗi ECC (CE ${totalCe} / UE ${totalUe})`;
+          }
+          $("hwDevPath").textContent = g.device_path || "sysfs ẩn danh";
 
           const eccWrap = $("eccTableWrap");
           eccWrap.replaceChildren();
-          const eccKeys = Object.keys(g.ecc || {});
           if (!eccKeys.length) {
-            eccWrap.append(el("div", { class: "empty-state", style: "padding:18px" }, [el("p", { text: "Không có tệp bộ đếm ras/*_err_count khả dụng." })]));
+            eccWrap.append(el("div", { class: "empty-state", style: "padding:18px" }, [
+              el("p", { text: "Không có tệp bộ đếm ras/*_err_count khả dụng trên thiết bị này." }),
+            ]));
           } else {
             const tbody = el("tbody");
             for (const k of eccKeys) {
-              const cnt = g.ecc[k];
-              const ok = (cnt.ue || 0) === 0 && (cnt.ce || 0) === 0;
+              const cnt = g.ecc[k] || {};
+              const ce = Number(cnt.ce || 0);
+              const ue = Number(cnt.ue || 0);
+              const badgeCls = ue > 0 ? "badge danger" : ce > 0 ? "badge warn" : "badge ok";
+              const badgeTxt = ue > 0 ? "Lỗi nghiêm trọng (UE)" : ce > 0 ? "Đã sửa (CE)" : "Sạch";
               tbody.append(el("tr", {}, [
-                el("td", { class: "mono", text: k }),
-                el("td", { class: "num-col mono", text: String(cnt.ce || 0) }),
-                el("td", { class: "num-col mono", text: String(cnt.ue || 0) }),
-                el("td", {}, [el("span", { class: ok ? "badge ok" : "badge danger", text: ok ? "Sạch" : "Cần kiểm tra" })]),
+                el("td", {}, [
+                  el("div", { style: "font-weight:500;color:var(--text-ink)", text: ECC_BLOCK_LABELS[k] || k }),
+                  el("div", { class: "mono", style: "font-size:11px;color:var(--text-muted)", text: k }),
+                ]),
+                el("td", { class: "num-col mono", text: String(ce) }),
+                el("td", { class: "num-col mono", text: String(ue) }),
+                el("td", {}, [el("span", { class: badgeCls, text: badgeTxt })]),
               ]));
             }
             const thead = el("thead", {}, [el("tr", {}, [
-              el("th", { text: "Khối phần cứng" }),
-              el("th", { class: "num-col", text: "Corrected (CE)" }),
-              el("th", { class: "num-col", text: "Uncorrected (UE)" }),
-              el("th", { text: "Trạng thái" }),
+              el("th", { scope: "col", text: "Khối phần cứng" }),
+              el("th", { scope: "col", class: "num-col", text: "Corrected (CE)" }),
+              el("th", { scope: "col", class: "num-col", text: "Uncorrected (UE)" }),
+              el("th", { scope: "col", text: "Trạng thái" }),
             ])]);
             eccWrap.append(el("div", { class: "table-wrap" }, [el("table", {}, [thead, tbody])]));
           }
         }
 
-        if (state.view === "overview") renderCharts(data);
+        renderVisibleCharts(data);
+      }
+
+      function clearFilters() {
+        state.search = "";
+        state.statusFilter = "";
+        state.endpointFilter = "";
+        $("reqSearch").value = "";
+        $("reqStatusFilter").value = "";
+        $("reqEndpointFilter").value = "";
+        if (state.data) renderDashboard(state.data);
       }
 
       function setConnected(ok, message) {
         state.connected = ok;
         $("errorBanner").hidden = ok;
         if (!ok && message) $("errorText").textContent = message;
+        updateAuthBadge();
       }
 
+      // Auth & SSE Stream
       const keySlot = "muse.dashboard.apiKey";
       const requiresKey = document.documentElement.dataset.auth === "required";
       let activeKey = "";
       try { activeKey = sessionStorage.getItem(keySlot) || ""; } catch {}
       $("apiKeyInput").value = activeKey;
+
+      function updateAuthBadge() {
+        const b = $("authModeBadge");
+        $("clearKeyBtn").hidden = !activeKey;
+        if (!requiresKey && !activeKey) {
+          b.className = "badge info";
+          b.textContent = "Anonymous";
+        } else if (state.connected && activeKey) {
+          b.className = "badge ok";
+          b.textContent = "Đã xác thực";
+        } else if (requiresKey) {
+          b.className = "badge warn";
+          b.textContent = "Yêu cầu API key";
+        } else {
+          b.className = "badge";
+          b.textContent = "Chưa kết nối";
+        }
+      }
+
+      function setAuthFeedback(message, isError = false) {
+        const elMsg = $("authMessage");
+        elMsg.textContent = message || "";
+        elMsg.className = isError ? "field-error" : "field-error ok";
+        $("apiKeyInput").setAttribute("aria-invalid", isError ? "true" : "false");
+      }
 
       function dashboardAuthHeaders(key = activeKey) {
         return key ? { Authorization: `Bearer ${key}` } : {};
@@ -2343,19 +3697,19 @@
         activeKey = "";
         try { sessionStorage.removeItem(keySlot); } catch {}
         setConnected(false, message);
-        $("authMessage").textContent = message;
-        if (!$("pingDialog").open) $("pingDialog").showModal();
+        setAuthFeedback(message, true);
+        if (!$("pingDialog").open) {
+          state.lastFocusBeforeDialog = document.activeElement;
+          $("pingDialog").showModal();
+        }
         $("apiKeyInput").focus();
-      }
-
-      function shellSingleQuote(s) {
-        return "'" + String(s).replace(/'/g, "'\\''") + "'";
       }
 
       async function fetchSnapshot(key = activeKey, closeDialog = false) {
         if (requiresKey && !key) return requestKey("Nhập API key để xem dashboard.");
-        if ($("connectBtn").disabled) return;
-        $("connectBtn").disabled = true;
+        if ($("connectBtn").getAttribute("aria-busy") === "true") return;
+        $("connectBtn").setAttribute("aria-busy", "true");
+        $("connectBtn").textContent = "Đang kết nối...";
         state.es?.abort();
         state.es = null;
         try {
@@ -2367,22 +3721,30 @@
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const data = await res.json();
           activeKey = key;
-          try { sessionStorage.setItem(keySlot, key); } catch {}
-          $("authMessage").textContent = "";
-          if (closeDialog) $("pingDialog").close();
+          try {
+            if (key) sessionStorage.setItem(keySlot, key);
+            else sessionStorage.removeItem(keySlot);
+          } catch {}
+          setAuthFeedback("", false);
+          if (closeDialog) {
+            closeDialogWithRestore($("pingDialog"));
+            showToast("Đã kết nối tới Muse MI50 Gateway.");
+          }
           setConnected(true);
           renderDashboard(data);
           connectStream();
         } catch (err) {
           const message = `Không thể tải trạng thái gateway (${err.message}).`;
           setConnected(false, message);
-          $("authMessage").textContent = message;
+          setAuthFeedback(message, true);
         } finally {
-          $("connectBtn").disabled = false;
+          $("connectBtn").removeAttribute("aria-busy");
+          $("connectBtn").textContent = "Kết nối";
         }
       }
 
       function connectStream() {
+        state.sseRetryMs = state.sseRetryMs || 2000;
         state.es?.abort();
         state.es = null;
         if (!state.streaming) return;
@@ -2397,6 +3759,7 @@
               signal: ctrl.signal,
             });
             if (ctrl.signal.aborted) return;
+            if (res.status === 429) { setConnected(false, "Quá nhiều luồng SSE (giới hạn 8 luồng). Đang tự động kết nối lại..."); return; }
             if (res.status === 401) return requestKey("API key hết hiệu lực. Hãy nhập lại.");
             if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
             const reader = res.body.getReader();
@@ -2406,6 +3769,7 @@
               const { value, done } = await reader.read();
               if (done) throw new Error("SSE disconnected");
               buf += decoder.decode(value, { stream: true });
+              buf = buf.replace(/\r\n/g, "\n");
               let sep;
               while ((sep = buf.indexOf("\n\n")) !== -1) {
                 const block = buf.slice(0, sep);
@@ -2417,63 +3781,97 @@
                 if (dataLines.length) {
                   try {
                     const data = JSON.parse(dataLines.join("\n"));
+                    state.sseRetryMs = 2000;
                     setConnected(true);
                     renderDashboard(data);
                   } catch {}
                 }
               }
             }
-          } catch (err) {
+          } catch {
             if (!ctrl.signal.aborted) {
               setConnected(false, "Mất kết nối luồng SSE tới gateway. Đang tự động kết nối lại...");
-              setTimeout(() => { if (state.es === ctrl) connectStream(); }, 2000);
+              const delay = state.sseRetryMs || 2000;
+              state.sseRetryMs = Math.min(30000, delay * 2);
+              setTimeout(() => { if (state.es === ctrl) connectStream(); }, delay);
             }
           }
         })();
       }
 
-      // Wire events
+      function closeDialogWithRestore(dlg) {
+        if (dlg.open) dlg.close();
+        const target = state.lastFocusBeforeDialog;
+        state.lastFocusBeforeDialog = null;
+        if (target && target !== document.body && typeof target.focus === "function" && document.contains(target)) {
+          target.focus();
+        } else {
+          $("pageTitle").focus();
+        }
+      }
+
+      function wireBackdropClose(dlg) {
+        dlg.addEventListener("click", (ev) => {
+          if (ev.target === dlg) closeDialogWithRestore(dlg);
+        });
+        dlg.addEventListener("cancel", (ev) => {
+          ev.preventDefault();
+          closeDialogWithRestore(dlg);
+        });
+      }
+
+      // Wire navigation & controls
       document.querySelectorAll(".nav-btn").forEach((btn) => {
-        btn.addEventListener("click", () => switchView(btn.dataset.view));
+        btn.addEventListener("click", () => switchView(btn.dataset.view, { focusTitle: true }));
       });
       document.querySelectorAll("[data-jump]").forEach((btn) => {
-        btn.addEventListener("click", () => switchView(btn.dataset.jump));
+        btn.addEventListener("click", () => switchView(btn.dataset.jump, { focusTitle: true }));
       });
+
+      document.querySelectorAll("[data-window]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.timeWindowSec = Number(btn.dataset.window || 0);
+          document.querySelectorAll("[data-window]").forEach((b) => {
+            b.setAttribute("aria-pressed", String(Number(b.dataset.window || 0) === state.timeWindowSec));
+          });
+          if (state.data) renderVisibleCharts(state.data);
+        });
+      });
+
       document.querySelectorAll("[data-chart-mode]").forEach((btn) => {
         btn.addEventListener("click", () => {
           state.chartMode = btn.dataset.chartMode;
           document.querySelectorAll("[data-chart-mode]").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
-          if (state.data) renderCharts(state.data);
+          if (state.data) renderVisibleCharts(state.data);
         });
       });
+
       document.querySelectorAll("[data-gpu-mode]").forEach((btn) => {
         btn.addEventListener("click", () => {
           state.gpuMode = btn.dataset.gpuMode;
           document.querySelectorAll("[data-gpu-mode]").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
-          if (state.data) renderCharts(state.data);
+          if (state.data) renderVisibleCharts(state.data);
         });
       });
+
       $("streamToggle").addEventListener("click", () => {
         state.streaming = !state.streaming;
         $("streamToggle").setAttribute("aria-pressed", String(state.streaming));
         $("streamLabel").textContent = state.streaming ? "Trực tiếp" : "Tạm dừng";
         connectStream();
+        showToast(state.streaming ? "Đã tiếp tục luồng SSE trực tiếp." : "Đã tạm dừng cập nhật trực tiếp.");
       });
+
       $("themeToggle").addEventListener("click", () => {
         const cur = document.documentElement.getAttribute("data-theme") || "dark";
-        setTheme(cur === "dark" ? "light" : "dark");
+        setTheme(cur === "dark" ? "light" : "dark", true);
       });
-      $("retryBtn").addEventListener("click", () => {
-        fetchSnapshot();
-      });
-      $("mobileMenuBtn").addEventListener("click", () => {
-        $("sidebar").classList.add("open");
-        $("mobileBackdrop").classList.add("open");
-      });
-      $("mobileBackdrop").addEventListener("click", () => {
-        $("sidebar").classList.remove("open");
-        $("mobileBackdrop").classList.remove("open");
-      });
+
+      $("retryBtn").addEventListener("click", () => fetchSnapshot());
+      $("mobileMenuBtn").addEventListener("click", openMobileNav);
+      $("closeRailBtn").addEventListener("click", () => closeMobileNav(true));
+      $("mobileBackdrop").addEventListener("click", () => closeMobileNav(true));
+
       $("reqSearch").addEventListener("input", (ev) => {
         state.search = ev.target.value;
         if (state.data) renderDashboard(state.data);
@@ -2486,45 +3884,131 @@
         state.endpointFilter = ev.target.value;
         if (state.data) renderDashboard(state.data);
       });
-      $("closeInspector").addEventListener("click", () => $("inspectorDialog").close());
-      $("openPingBtn").addEventListener("click", () => {
-        $("pingResult").hidden = true;
-        $("pingDialog").showModal();
-      });
-      $("connectBtn").addEventListener("click", () => fetchSnapshot($("apiKeyInput").value.trim(), true));
-      $("apiKeyInput").addEventListener("keydown", (ev) => {
-        if (ev.key === "Enter") $("connectBtn").click();
-      });
-      $("closePing").addEventListener("click", () => $("pingDialog").close());
-      $("cancelActiveBtn").addEventListener("click", async () => {
-        const reqId = $("cancelActiveBtn").dataset.reqId;
-        if (!reqId) return;
-        const headers = dashboardAuthHeaders();
+      $("clearFiltersBtn").addEventListener("click", clearFilters);
+
+      // Inspector dialog
+      wireBackdropClose($("inspectorDialog"));
+      $("closeInspector").addEventListener("click", () => closeDialogWithRestore($("inspectorDialog")));
+      $("copyReqIdBtn").addEventListener("click", async () => {
+        if (!state.inspectedReq) return;
         try {
-          await fetch(`/v1/requests/${encodeURIComponent(reqId)}/cancel`, { method: "POST", headers });
-          fetchSnapshot();
-        } catch {}
+          await navigator.clipboard.writeText(state.inspectedReq.request_id);
+          showToast("Đã sao chép Request ID.");
+        } catch {
+          showToast("Không thể sao chép vào clipboard.", "danger");
+        }
       });
+      $("copyReqJsonBtn").addEventListener("click", async () => {
+        if (!state.inspectedReq) return;
+        try {
+          await navigator.clipboard.writeText(JSON.stringify(state.inspectedReq, null, 2));
+          showToast("Đã sao chép JSON chi tiết request.");
+        } catch {
+          showToast("Không thể sao chép vào clipboard.", "danger");
+        }
+      });
+
+      // Auth & Ping dialog
+      wireBackdropClose($("pingDialog"));
+      $("openPingBtn").addEventListener("click", () => {
+        state.lastFocusBeforeDialog = document.activeElement;
+        $("pingResult").hidden = true;
+        updateAuthBadge();
+        $("pingDialog").showModal();
+        $("apiKeyInput").focus();
+      });
+      $("closePing").addEventListener("click", () => closeDialogWithRestore($("pingDialog")));
+
+      $("toggleKeyVisBtn").addEventListener("click", () => {
+        const inp = $("apiKeyInput");
+        const showing = inp.type === "text";
+        inp.type = showing ? "password" : "text";
+        $("toggleKeyVisBtn").setAttribute("aria-pressed", String(!showing));
+        $("toggleKeyVisBtn").textContent = showing ? "Hiện" : "Ẩn";
+        $("toggleKeyVisBtn").setAttribute("aria-label", showing ? "Hiện API key" : "Ẩn API key");
+      });
+
+      $("clearKeyBtn").addEventListener("click", () => {
+        activeKey = "";
+        $("apiKeyInput").value = "";
+        try { sessionStorage.removeItem(keySlot); } catch {}
+        updateAuthBadge();
+        setAuthFeedback("Đã xóa API key khỏi phiên hiện tại.", false);
+        if (requiresKey) {
+          state.es?.abort();
+          state.es = null;
+          setConnected(false, "Đã ngắt kết nối. Nhập API key để tiếp tục.");
+        }
+      });
+
+      $("connectBtn").addEventListener("click", () => {
+        fetchSnapshot($("apiKeyInput").value.trim(), true);
+      });
+      $("apiKeyInput").addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          $("connectBtn").click();
+        }
+      });
+
+      $("cancelActiveBtn").addEventListener("click", async () => {
+        const btn = $("cancelActiveBtn");
+        const reqId = btn.dataset.reqId;
+        if (!reqId || btn.getAttribute("aria-busy") === "true") return;
+        btn.setAttribute("aria-busy", "true");
+        btn.textContent = "Đang hủy...";
+        try {
+          const res = await fetch(`/v1/requests/${encodeURIComponent(reqId)}/cancel`, {
+            method: "POST",
+            headers: dashboardAuthHeaders(),
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          showToast(`Đã gửi tín hiệu hủy request ${reqId}.`);
+          fetchSnapshot();
+        } catch (err) {
+          showToast(`Hủy request thất bại: ${err.message}`, "danger");
+        } finally {
+          btn.removeAttribute("aria-busy");
+          btn.textContent = "Hủy request";
+        }
+      });
+
       $("copyCurlBtn").addEventListener("click", async () => {
         const model = (state.data && state.data.model_name) || "muse-glimmer-1.5-30b";
-        const key = $("apiKeyInput").value.trim() || "dummy";
-        const body = JSON.stringify({ model, messages: [{ role: "user", content: $("pingPrompt").value }], max_tokens: 32 });
+        const key = (!requiresKey && !activeKey) ? "dummy" : "$MUSE_API_KEY";
+        const maxTok = Number($("pingMaxTokens").value || 32);
+        const body = JSON.stringify({
+          model,
+          messages: [{ role: "user", content: $("pingPrompt").value }],
+          max_tokens: maxTok,
+        });
         const cmd = `curl ${shellSingleQuote(location.origin + "/v1/chat/completions")} -H 'Content-Type: application/json' -H ${shellSingleQuote("Authorization: Bearer " + key)} -d ${shellSingleQuote(body)}`;
         try {
           await navigator.clipboard.writeText(cmd);
           $("pingResult").hidden = false;
+          $("pingResult").className = "ping-result";
           $("pingResult").textContent = "Đã sao chép lệnh curl vào clipboard.";
+          showToast("Đã sao chép lệnh curl.");
         } catch {
           $("pingResult").hidden = false;
+          $("pingResult").className = "ping-result";
           $("pingResult").textContent = cmd;
         }
       });
+
       $("runPingBtn").addEventListener("click", async () => {
+        const btn = $("runPingBtn");
+        if (btn.getAttribute("aria-busy") === "true") return;
         const out = $("pingResult");
         out.hidden = false;
+        out.className = "ping-result";
         out.textContent = "Đang gửi request tới /v1/chat/completions...";
+        btn.setAttribute("aria-busy", "true");
+        btn.textContent = "Đang chạy...";
+
         const key = $("apiKeyInput").value.trim();
         const model = (state.data && state.data.model_name) || "muse-glimmer-1.5-30b";
+        const maxTok = Number($("pingMaxTokens").value || 32);
         const t0 = performance.now();
         try {
           const res = await fetch("/v1/chat/completions", {
@@ -2536,30 +4020,74 @@
             body: JSON.stringify({
               model,
               messages: [{ role: "user", content: $("pingPrompt").value }],
-              max_tokens: 32,
+              max_tokens: maxTok,
               temperature: 0,
             }),
           });
           const elapsed = Math.round(performance.now() - t0);
           const json = await res.json();
           if (!res.ok) {
+            out.className = "ping-result error";
             out.textContent = `HTTP ${res.status} (${elapsed} ms): ${(json.error && json.error.message) || JSON.stringify(json)}`;
             return;
           }
           const txt = (((json.choices || [])[0] || {}).message || {}).content || "";
           const cached = (((json.usage || {}).prompt_tokens_details) || {}).cached_tokens || 0;
-          out.textContent = `OK (${elapsed} ms · cached=${cached} tok)\n\n${txt}`;
+          const compTok = (json.usage || {}).completion_tokens || 0;
+          out.textContent = `OK (${elapsed} ms · out=${compTok} tok · cached=${cached} tok)\n\n${txt}`;
           if (key === activeKey) fetchSnapshot();
         } catch (err) {
+          out.className = "ping-result error";
           out.textContent = `Lỗi kết nối: ${err.message}`;
+        } finally {
+          btn.removeAttribute("aria-busy");
+          btn.textContent = "Gửi request thử";
         }
       });
 
-      initTheme();
-      fetchSnapshot();
-      window.addEventListener("resize", () => {
-        if (state.data && state.view === "overview") renderCharts(state.data);
+      // Keyboard shortcuts (ignored while typing or when dialogs are open)
+      document.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape" && $("sidebar").classList.contains("open")) {
+          closeMobileNav(true);
+          return;
+        }
+        if ($("pingDialog").open || $("inspectorDialog").open) return;
+        const tag = (document.activeElement && document.activeElement.tagName) || "";
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+
+        if (ev.key === "1") switchView("overview", { focusTitle: true });
+        else if (ev.key === "2") switchView("inference", { focusTitle: true });
+        else if (ev.key === "3") switchView("cache", { focusTitle: true });
+        else if (ev.key === "4") switchView("hardware", { focusTitle: true });
+        else if (ev.key === "p" || ev.key === "P") $("streamToggle").click();
+        else if (ev.key === "t" || ev.key === "T") $("themeToggle").click();
+        else if (ev.key === "k" || ev.key === "K") $("openPingBtn").click();
+        else if (ev.key === "/") {
+          ev.preventDefault();
+          if (state.view !== "inference") switchView("inference");
+          $("reqSearch").focus();
+        }
       });
+
+      // Hash routing support
+      const initialHash = (location.hash || "").replace(/^#/, "");
+      if (VIEW_TITLES[initialHash]) state.view = initialHash;
+      window.addEventListener("hashchange", () => {
+        const next = (location.hash || "").replace(/^#/, "");
+        if (VIEW_TITLES[next] && next !== state.view) switchView(next, { updateHash: false });
+      });
+
+      let resizeRaf = 0;
+      window.addEventListener("resize", () => {
+        cancelAnimationFrame(resizeRaf);
+        resizeRaf = requestAnimationFrame(() => {
+          if (state.data) renderVisibleCharts(state.data);
+        });
+      });
+
+      initTheme();
+      updateAuthBadge();
+      fetchSnapshot();
     })();
   </script>
 </body>
