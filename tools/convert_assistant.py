@@ -222,12 +222,21 @@ def verify_container_bytes(st: AssistantSafetensors, out_path: Path, specs: dict
                         raise ValueError(f"non-finite BF16 values in {section}")
                 if len(parts) == 2:
                     if not (
-                        np.array_equal(data[0::2].view("u1"), parts[0].view("u1"))
-                        and np.array_equal(data[1::2].view("u1"), parts[1].view("u1"))
+                        np.array_equal(
+                            np.ascontiguousarray(data[0::2]).view("u1"),
+                            np.ascontiguousarray(parts[0]).view("u1"),
+                        )
+                        and np.array_equal(
+                            np.ascontiguousarray(data[1::2]).view("u1"),
+                            np.ascontiguousarray(parts[1]).view("u1"),
+                        )
                     ):
                         raise ValueError(f"paired mismatch in {section}")
                 else:
-                    if not np.array_equal(data.view("u1"), parts[0].view("u1")):
+                    if not np.array_equal(
+                        np.ascontiguousarray(data).view("u1"),
+                        np.ascontiguousarray(parts[0]).view("u1"),
+                    ):
                         raise ValueError(f"byte mismatch in {section}")
             dtype, shape = specs[section]
             expected_section_bytes = math.prod(shape) * (1 if dtype == "U8" else 2)
