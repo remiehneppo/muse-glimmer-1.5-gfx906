@@ -4,7 +4,7 @@
 
 Built from scratch for GCN5 / Vega 20 (`gfx906`) without re-quantizing Meta's QAT weights: native `fractional_q4` W4A8 (`v_dot4_i32_i8`), **1M-token context in 18.65 GiB VRAM**, **+30% to +58% faster than `llama.cpp` (`mi50-gfx906`)** in target-only speed, **2×–3.9× faster with DFlash-2 W4A16 speculative decoding**, native multimodal Vision, GPU LoRA, and a **726.75 GB/s** L1 HBM2 / L2 Host RAM Radix KV Session Cache for multi-turn coding agents.
 
-> **Documentation:** [Architecture & Math (VI)](docs/ARCHITECTURE.md) · [Build & Operations (VI)](docs/BUILD.md) · [Benchmarks vs `llama.cpp` (VI)](docs/BENCHMARK_VS_LLAMACPP.md) · [Vision Pipeline (VI)](docs/VISION.md) · [Session Cache & Gateway (VI)](docs/SESSION_CACHE.md) · [Inference Logging & Tracing (VI)](docs/INFERENCE_LOGGING.md) · [Glossary](GLOSSARY.md) · [ADRs](docs/adr/README.md) · [Progress](docs/tickets/README.md)
+> **Documentation:** [Architecture & Math (VI)](docs/ARCHITECTURE.md) · [Build & Operations (VI)](docs/BUILD.md) · [Benchmarks vs `llama.cpp` (VI)](docs/BENCHMARK_VS_LLAMACPP.md) · [Vision Pipeline (VI)](docs/VISION.md) · [Session Cache & Gateway (VI)](docs/SESSION_CACHE.md) · [Inference Logging & Tracing (VI)](docs/INFERENCE_LOGGING.md) · [Glossary](GLOSSARY.md) · [ADRs](docs/adr/README.md)
 
 ---
 
@@ -17,6 +17,8 @@ Built from scratch for GCN5 / Vega 20 (`gfx906`) without re-quantizing Meta's QA
 - **Native Multimodal Vision (`--vision`):** Dynamic 28×28-grid image encoder (`glimmer-vision.mi50`, 50 layers, optional `--vision-a8` W4A8/W8A8 acceleration) accepting inline PNG/JPEG via OpenAI `image_url` / `input_image`.
 - **Tiered Radix KV Session Cache (`ADR-0002`):** 256-byte `SlabAllocator` over an L1 HBM2 VRAM pool + L2 Pinned/Pageable Host RAM with coalesced multi-plane DMA (`726.75 GB/s` D2D, **0.50–0.57 ms** to restore 8K context from L1; **9.86 ms** at `11.75 GB/s` from L2).
 - **GPU LoRA FP32 (`--adapter`):** SHA-256-pinned GGUF/PEFT adapters (`AtomicChat`, `mrfakename`, `meepen`) isolated in `PrefixKey` and `DecodeGraphKey`, zero overhead when disabled.
+- **Multi-Slot Concurrent Serving (`ADR-0005`):** Shares one weight copy across up to **3 concurrent DFlash sessions** (`--batch-slots 1..3`, default `3` at 256K in `tools/serve.sh`) via `ServeMux` with per-slot KV, assistant ring, RNG, and rollback state.
+- **Simple `llama.cpp`-Style Model Loading (`-hf` / `-m`):** Load pre-converted `.mi50` artifacts directly from Hugging Face (`-hf tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50`) or any local directory / `glimmer-target.mi50` file (`-m PATH`) across `tools/serve.sh`, `tools/server.py`, and `tools/chat.py`.
 - **OpenAI-Compatible Gateway & Offline Dashboard (`tools/server.py`):** `/v1/chat/completions`, `/v1/responses` (with `previous_response_id`), `/v1/models`, SSE streaming, ATEM tool calling & private reasoning separation, workspace isolation, hardware RAS ECC fail-closed telemetry, per-layer GPU tracing, and a zero-CDN live dashboard at `/dashboard`.
 
 ---
@@ -70,11 +72,11 @@ Every architectural choice in MI-Kernel was validated against MI50 hardware coun
 |---|---|---|
 | **Grouped W4A8 (`v_dot4_i32_i8`) + Global Q4 KV (`ADR-0001`)** | Preserves Meta's exact QAT parameters without re-quantization; halves Global KV from `512 B/tok` to `160 B/tok` so 1M context fits in `18.65 GiB`. | Removed `meta`, `bf16_lut`, `grouped_row`, `row_split_meta` paths after parity + speed audits showed `grouped` dominated both accuracy and throughput. |
 | **Fixed FP32 default (`-ffp-contract=off`), opt-in `--adaptive-split-k`** | Guarantees reproducible FP32 summation order matching the 52-layer CPU trace (`tools/verify_gpu_trace.py`), while unlocking FA2, Wave64 split-K, and `Fa2Inv` when explicitly enabled. | Enabling reordered reductions unconditionally broke bitwise trace parity and hid subtle numerical drift. |
-| **XOR-Swizzle `64×64` GEMM at `84 VGPR` (`12 waves/CU`)** | Eliminated LDS bank conflicts (`8.18 → 0.00`), lifted `v_dot4` ISA share (`49.1% → 65.4%`) and `VALUBusy` (`77.3% → 85.6%`), pushing `pp512` to `597.1 tok/s`. | **`<= 64 VGPR` / `16 waves/CU` (`62 VGPR`) was slower** (`841.15 ms` vs `802.25 ms` at 32K); `64×32_2×2` (`16.8 TOPS`) and `64×128` were rejected ([P12](docs/tickets/P12-gemm-occupancy-and-container-v2.md)). |
+| **XOR-Swizzle `64×64` GEMM at `84 VGPR` (`12 waves/CU`)** | Eliminated LDS bank conflicts (`8.18 → 0.00`), lifted `v_dot4` ISA share (`49.1% → 65.4%`) and `VALUBusy` (`77.3% → 85.6%`), pushing `pp512` to `597.1 tok/s`. | **`<= 64 VGPR` / `16 waves/CU` (`62 VGPR`) was slower** (`841.15 ms` vs `802.25 ms` at 32K); `64×32_2×2` (`16.8 TOPS`) and `64×128` were rejected ([p12-01](docs/results/p12-01-gemm-prefill-mi50.json)). |
 | **Invariant Octave Segments (`Fa2Inv`) for `pos >= 16K`** | Aligns segment boundaries between `M=1` decode and `M<=16` speculative verify (`105/105` bit-exact, `8/8 greedy_exact` at 128K/256K), lifting hybrid 256K decode `30.2 → 39.5 tok/s`. | Standard FA2 verify caused greedy token mismatch at step 3 at 256K; register K/V prefetch raised VGPR `62 → 93` and slowed decode `533 → 616 µs` at 128K; `TileQ=8` regressed ([mi50-p15.md](docs/results/mi50-p15.md)). |
 | **Keep `--qk-int8` and `--sparse-prefill` opt-in (off by default)** | Real non-repeating text revealed quality degradation that synthetic repeating benchmarks masked (`2e-4` synthetic KL vs `0.0124` real KL). | `--qk-int8` gave only `+3.2%` at 128K for `98.4%` top-1; `--sparse-prefill` gave `+64–70%` at 128K but `KL = 0.026–0.096` (`K=16` rejected) ([mi50-p15.md](docs/results/mi50-p15.md)). |
 | **Keep `.mi50` v1 + parallel `pread()` + `O_DIRECT` + `EVP_sha256` (`ADR-0003`)** | Profiling showed GPU weight repacking took only **`82 ms`**—the `84.96 s` bottleneck was 629 sequential `open()` calls + single-thread SHA-256. Fixed directly to `6.76 s` (`12.6×`). | Deferred `.mi50` v2 pre-repacked container format to avoid breaking artifact compatibility for an `82 ms` gain. |
-| **L1 HBM2 + L2 Pinned RAM Radix Cache (`native`, no LZ4 default) (`ADR-0002`)** | Coding agents switch between 2–3 long sessions; `~10 GiB` spare HBM2 gives sub-millisecond restores (`0.50 ms`), while `B=1` keeps kernels simple and latency minimal. | `lz4` rarely achieved `>= 5%` savings on already-quantized Q4 KV while adding save latency; continuous batched decode (`P11-04/05`) deferred for single-agent priority. |
+| **L1 HBM2 + L2 Pinned RAM Radix Cache (`native`, no LZ4 default) (`ADR-0002`, `ADR-0005`)** | Coding agents switch between 2–3 long sessions; `~10 GiB` spare HBM2 gives sub-millisecond restores (`0.50 ms`), while up to 3 concurrent `ServeMux` slots share one weight copy. | `lz4` rarely achieved `>= 5%` savings on already-quantized Q4 KV while adding save latency. |
 | **DFlash-2 isolated in W4A16/BF16, default `off` for sampling CLI (`ADR-0004`)** | Keeps drafter immune to A8 quantization error and LoRA weight changes; target retains sole acceptance authority. Sampling modes (`probabilistic`/`auto`) remain opt-in while `serve.sh` uses `probabilistic` block 4 based on 256K runs. | Full-session `DraftCosts` policy (`--draft-policy cost`) regressed short-prompt latency by `+4.54%` vs `adaptive` ([mi50-p18.md](docs/results/mi50-p18.md)). |
 
 ---
@@ -149,7 +151,20 @@ cmake -S . -B build-native-hip -DCMAKE_BUILD_TYPE=Release -DMUSE_HIP=ON \
 cmake --build build-native-hip -j"$(nproc)"
 ```
 
-### 2. Prepare Pinned `.mi50` Artifacts
+### 2. Prepare `.mi50` Artifacts (Pre-Converted Hugging Face or Self-Convert)
+
+**Option A — Launch or download pre-converted `.mi50` v1 directly from Hugging Face:**
+
+```bash
+# Automatic download + cache + serve in one command
+tools/serve.sh -hf tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50 --host 127.0.0.1 --context-size 256K
+
+# Or download manually and verify SHA-256
+hf download tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50 --local-dir /path/to/muse-glimmer-1.5-gfx906
+cd /path/to/muse-glimmer-1.5-gfx906 && sha256sum -c SHA256SUMS.txt
+```
+
+**Option B — Self-convert from pinned Meta safetensors:**
 
 ```bash
 # Target model (3 text shards, ~13.38 GiB)
@@ -169,15 +184,31 @@ cmake --build build-native-hip -j"$(nproc)"
 ```bash
 unset HSA_OVERRIDE_GFX_VERSION
 
-# 256K preset with 3 concurrent slots (auto L1 VRAM up to 10 GiB + L2 RAM + DFlash-2 + Vision + RAS ECC preflight)
+# Pre-converted Hugging Face repo (downloads & caches automatically)
+tools/serve.sh -hf tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50 --host 127.0.0.1 --context-size 256K
+
+# Local directory or glimmer-target.mi50 file
+tools/serve.sh -m /path/to/muse-glimmer-1.5-gfx906 --host 127.0.0.1 --context-size 256K
+
+# Default directory from MUSE_MODEL_DIR / .local/model-dir / .local
 tools/serve.sh --host 127.0.0.1 --context-size 256K
 
-# Use --batch-slots 1 for serial serving. Other context sizes default to one slot.
 # Or launch tools.server directly (no LoRA by default, greedy DFlash-2 adaptive)
-.venv/bin/python -m tools.server --allow-anonymous --host 127.0.0.1 --port 8000 \
-  --capacity 32768 --chunk 512 --adaptive-split-k --kv-cache-vram-mib 4096 \
-  --assistant .local/glimmer-assistant.mi50 --draft-block adaptive --warmup
+.venv/bin/python -m tools.server -hf tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50 \
+  --allow-anonymous --host 127.0.0.1 --port 8000 \
+  --capacity 32768 --chunk 512 --adaptive-split-k --kv-cache-vram-mib 4096 --warmup
 ```
+
+### Environment Variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `MUSE_MODEL_DIR` | `.local/model-dir`, then `.local` | Default local artifact directory |
+| `MUSE_HF_REPO` | unset | Default Hugging Face repo ID for `-hf` / `--hf-repo` |
+| `MUSE_HOST` / `MUSE_PORT` | `tailscale` / `8000` | Gateway bind address and port (`tools/serve.sh`) |
+| `MUSE_API_KEYS` | unset | Comma-separated `key=workspace` pairs (required for non-localhost unless `--allow-anonymous`) |
+| `MUSE_CAPACITY` | `262144` (256K) | Total prompt + output token budget (`chunk..1M`) |
+| `HSA_OVERRIDE_GFX_VERSION` | **must be unset** | Spoofing gfx version is rejected by `require_mi50()` |
 
 Connect any OpenAI-compatible client (`base_url="http://127.0.0.1:8000/v1"`, `model="muse-glimmer-1.5-30b"`, `X-Session-Id` for KV prefix reuse) and open `http://127.0.0.1:8000/dashboard` for live telemetry.
 
@@ -188,17 +219,14 @@ Use distinct session IDs for concurrent agents. The Overview and Inference views
 ## Verification Gates
 
 ```bash
-# 1. Host + HIP CTest suite (19 C++ host suites + Python unittest)
+# 1. Host + HIP CTest suite (20 suites: 19 C++ host + Python unittest)
 cmake --build build-native-hip -j"$(nproc)"
 ctest --test-dir build-native-hip --output-on-failure
 
 # 2. Standalone Python unit tests
 .venv/bin/python -m unittest discover -v
 
-# 3. Ticket DAG & progress dashboard check
-.venv/bin/python -m tools.progress --check
-
-# 4. gfx906 Wave64 & zero-VGPR-spill static ISA audit (13 HIP units)
+# 3. gfx906 Wave64 & zero-VGPR-spill static ISA audit (13 HIP units)
 ./tools/check-isa.sh build-native-hip/isa
 ```
 
@@ -207,7 +235,7 @@ ctest --test-dir build-native-hip --output-on-failure
 ## Scope & Known Limitations
 
 - **Single-GPU, single-architecture focus:** Hand-tuned specifically for `Muse-Glimmer-1.5-30B-INT4` on AMD Instinct MI50 (`gfx906`, 60 CU, Wave64). Not a general-purpose multi-architecture runtime.
-- **Serial `B=1` worker:** One `muse-run --serve` process owns the GPU and serves queued requests serially with fast L1/L2 session switching (`ADR-0002`); continuous batched decode (`B > 1`) is deferred.
+- **Experimental multi-slot serving (`ADR-0005`):** Up to 3 concurrent DFlash sessions share one weight copy in `tools/serve.sh` at 256K (`--batch-slots 3`); pass `--batch-slots 1` for serial serving.
 - **Experimental opt-in modes:** Sampled DFlash-2 (`ADR-0004`), `--vision-a8`, `--qk-int8`, and `--sparse-prefill` remain opt-in while broader holdout evaluations continue.
 
 ---
@@ -221,9 +249,9 @@ ctest --test-dir build-native-hip --output-on-failure
 ├── src/                     # C++20/HIP engine (W4Layout, GEMM/GEMV, FA2/Wave64/Q4 KV,
 │                            #   DFlash-2 W4A16, Vision, GPU LoRA, SessionCache, KvTransfer,
 │                            #   SessionCoordinator, HIP Graph, sampling & microbenchmarks)
-├── tools/                   # FastAPI gateway (server.py, serve_backend.py, atem.py),
-│                            #   offline dashboard, launcher (serve.sh), converters,
-│                            #   CPU reference, ISA/ECC gates, layer tracing & benchmarks
+├── tools/                   # FastAPI gateway (server.py, serve_backend.py, serve_mux.py, atem.py),
+│                            #   offline dashboard, launcher (serve.sh), HF/local model_dir.py,
+│                            #   converters, CPU reference, ISA/ECC gates, layer tracing & benchmarks
 ├── tests/                   # 19 C++ host suites + Python unittest suites (20 CTest targets)
 ├── docs/
 │   ├── ARCHITECTURE.md      # Detailed architecture, math, parameters & module map (VI)
@@ -232,9 +260,8 @@ ctest --test-dir build-native-hip --output-on-failure
 │   ├── VISION.md            # Native dynamic-grid Vision encoder & A8 experiments (VI)
 │   ├── SESSION_CACHE.md     # Tiered KV cache, Responses API & dashboard guide (VI)
 │   ├── INFERENCE_LOGGING.md # JSONL request telemetry & per-layer GPU tracing (VI)
-│   ├── adr/                 # Architecture Decision Records (ADR-0001..ADR-0004)
+│   ├── adr/                 # Architecture Decision Records (ADR-0001..ADR-0005)
 │   ├── diagrams/            # MI50 execution & memory hierarchy diagram (.drawio)
-│   ├── tickets/             # Phase checklists verified via tools.progress
-│   └── results/             # Raw JSON/CSV/Markdown benchmark logs & pinned manifests
-└── .local/                  # Local .mi50 artifacts, shards, adapters & logs (gitignored)
+│   └── results/             # Referenced benchmark reports, raw evidence & pinned manifests
+└── .local/                  # Local model-dir pointer & runtime logs (gitignored)
 ```

@@ -1,2 +1,0 @@
-{"tokens": 2048, "candidate_ms": [4371.44, 4387.85, 4401.37, 4418.53], "baseline_ms": [4417.9, 4418.24, 4441.98, 4443.19], "candidate_tok_s": 466.025426602133, "baseline_tok_s": 462.2910040608473, "gain_pct": 0.8078077463073763, "tokens_equal": true}
-{"tokens": 512, "candidate_ms": [974.82, 978.91, 980.26, 979.07], "baseline_ms": [978.7, 980.62, 982.69, 982.1], "candidate_tok_s": 522.987977405285, "baseline_tok_s": 521.7249531262737, "gain_pct": 0.2420862317286332, "tokens_equal": true}

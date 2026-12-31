@@ -14,4 +14,4 @@ Giữ nguyên đường greedy và thêm hai cách xác minh khi có assistant, 
 
 ## Hệ quả và nghiệm thu
 
-Không đổi `PrefixKey`, định dạng snapshot hay khóa graph decode. Sample-and-Match phải trùng ID với target trên lịch cố định. Probabilistic cần kiểm định phân phối và khả năng lặp với cùng lịch. Auto phụ thuộc thời gian chạy nên lịch có thể thay đổi. Đối chiếu [số đo](../results/mi50-p20.md) và [checklist](../tickets/P20-sampling.md) trước khi đổi mặc định. Nhánh sampling tính softcap khi đọc logits để chọn Top-K. Nhánh greedy giữ argmax hợp nhất.
+Không đổi `PrefixKey`, định dạng snapshot hay khóa graph decode. Sample-and-Match phải trùng ID với target trên lịch cố định. Probabilistic cần kiểm định phân phối và khả năng lặp với cùng lịch. Auto phụ thuộc thời gian chạy nên lịch có thể thay đổi. Đối chiếu [số đo](../results/mi50-p20.md) trước khi đổi mặc định. Nhánh sampling tính softcap khi đọc logits để chọn Top-K. Nhánh greedy giữ argmax hợp nhất.

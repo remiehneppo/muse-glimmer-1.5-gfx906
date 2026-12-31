@@ -35,7 +35,7 @@ uv pip install -r requirements.txt
 uv pip install -r tools/requirements-server.txt
 ```
 
-Nếu chỉ cần chạy kiểm thử host hoặc quản lý checklist mà chưa cài gateway, bước (1) là đủ.
+Nếu chỉ cần chạy kiểm thử host mà chưa cài gateway, bước (1) là đủ.
 
 ---
 
@@ -52,7 +52,6 @@ cmake -S . -B build-native -DCMAKE_BUILD_TYPE=Release
 cmake --build build-native -j"$(nproc)"
 ctest --test-dir build-native --output-on-failure
 .venv/bin/python -m unittest discover -v
-.venv/bin/python -m tools.progress --check
 ```
 
 ### 3.2. Build Native MI50 HIP (`build-native-hip`) và kiểm toán ISA `gfx906`
@@ -81,7 +80,7 @@ Optional shard 4 vision conversion: `.venv/bin/python -m tools.convert_vision --
 Chạy 2 cổng kiểm chứng bắt buộc ngay sau khi build:
 
 ```bash
-# 1. Toàn bộ 19 bộ CTest (18 bộ C++ host + 1 bộ Python unittest)
+# 1. Toàn bộ 20 bộ CTest (19 bộ C++ host + 1 bộ Python unittest)
 ctest --test-dir build-native-hip --output-on-failure
 
 # 2. Kiểm toán tĩnh ISA gfx906 (Wave64, 0 spill, 0 dynamic stack, kiểm tra rò rỉ kernel)
@@ -103,9 +102,22 @@ cmake --build build-ref -j"$(nproc)"
 
 ---
 
-## 4. Chuẩn bị Model, Tokenizer và Artifact (`.local/`)
+## 4. Chuẩn bị Model, Tokenizer và Artifact
 
-Mọi file dữ liệu lớn lưu trong `.local/` (đã nằm trong `.gitignore`). Có thể đặt file `.mi50` trên ổ NVMe khác rồi tạo symlink vào `.local/`.
+Có thể tải trực tiếp bộ `.mi50` v1 đã convert sẵn từ Hugging Face (mục 4.0) hoặc tự convert từ safetensors Meta gốc vào `.local/` (mục 4.1–4.3).
+
+### 4.0. Tải nhanh bộ `.mi50` v1 đã convert sẵn từ Hugging Face
+
+Repo công khai [`tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50`](https://huggingface.co/tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50) đóng gói sẵn `glimmer-target.mi50`, `glimmer-assistant.mi50`, `glimmer-vision.mi50`, tokenizer/config và `SHA256SUMS.txt` (lossless repack từ revision ghim của Meta):
+
+```bash
+# Cách 1: Truyền trực tiếp cờ -hf cho serve.sh / server.py / chat.py (tự tải và cache)
+tools/serve.sh -hf tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50 --host 127.0.0.1
+
+# Cách 2: Tải thủ công, kiểm SHA-256 và trỏ qua cờ -m
+hf download tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50 --local-dir /path/to/muse-glimmer-1.5-gfx906
+cd /path/to/muse-glimmer-1.5-gfx906 && sha256sum -c SHA256SUMS.txt
+```
 
 ### 4.1. Target Model (`Muse-Glimmer-1.5-30B-INT4`)
 
@@ -249,6 +261,10 @@ unset HSA_OVERRIDE_GFX_VERSION
 .venv/bin/python tools/chat.py \
   --interactive --capacity 32768 --chunk 512 --adaptive-split-k --max-tokens 256
 
+# Chọn model kiểu llama.cpp từ thư mục local / tệp .mi50 hoặc trực tiếp từ Hugging Face
+.venv/bin/python tools/chat.py -m /path/to/muse-glimmer-1.5-gfx906 --interactive
+.venv/bin/python tools/chat.py -hf tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50 "Giải thích ngắn gọn cơ chế Sliding Window Attention."
+
 # Hoặc chạy một lượt
 .venv/bin/python tools/chat.py \
   --adaptive-split-k --max-tokens 128 "Giải thích ngắn gọn cơ chế Sliding Window Attention."
@@ -256,7 +272,11 @@ unset HSA_OVERRIDE_GFX_VERSION
 
 ### 5.3. Khởi chạy HTTP Gateway OpenAI-Compatible (`tools/server.py`)
 
-Gateway kiểm tra SHA-256 của `.local/target/tokenizer.json` và `.local/target/chat_template.jinja` theo `tools/target.json` ngay khi khởi động, và mở giao diện dashboard trực tiếp tại `http://127.0.0.1:8000/dashboard`.
+`tools/serve.sh`, `tools/server.py` và `tools/chat.py` hỗ trợ cờ chọn model kiểu `llama.cpp`:
+- `-m /path/to/dir` hoặc `-m /path/to/glimmer-target.mi50` (tự động suy ra `target/tokenizer.json`, `target/chat_template.jinja`, `adapters/`, và trong `serve.sh` tự suy ra `glimmer-assistant.mi50`, `glimmer-vision.mi50`).
+- `-hf tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50` (hỗ trợ hậu tố `@revision` hoặc tiền tố `hf://`; tải qua `huggingface_hub.snapshot_download` và cache cục bộ).
+
+Gateway kiểm tra SHA-256 của `tokenizer.json` và `chat_template.jinja` theo `tools/target.json` ngay khi khởi động, và mở giao diện dashboard trực tiếp tại `http://127.0.0.1:8000/dashboard`.
 
 #### Cấu hình khóa API (Bắt buộc trừ khi bật `--allow-anonymous`)
 
@@ -491,7 +511,7 @@ Kiểm tra các mẫu RAM còn trống, swap, VRAM, bộ đếm hit và demotion
 ### 6.1. Bộ cổng kiểm định tự động
 
 ```bash
-# Cổng host (CTest + unittest + progress)
+# Cổng host (CTest + unittest)
 .venv/bin/python -m tools.verify_optimization_gates --profile host
 
 # Cổng ISA tĩnh (gfx906 Wave64 + zero spill + VGPR cliffs)

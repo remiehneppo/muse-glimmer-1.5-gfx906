@@ -9,3 +9,5 @@ __pycache__/
 *.mi50
 *.safetensors
 /.ruff_cache/
+/.pytest_cache/
+/.rocprofv3/

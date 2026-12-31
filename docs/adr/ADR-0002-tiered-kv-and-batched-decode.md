@@ -1,6 +1,6 @@
 # ADR-0002: Phân tầng KV Session Cache (L1 HBM2 VRAM + L2 Host RAM) và Continuous Batched Decode trên MI50 32 GiB
 
-**Trạng thái:** Đã chấp nhận (`2026-12-28`) · Nghiệm thu tại [P11-01](../tickets/P11-vram-cache-and-batching.md#p11-01) (ưu tiên `P11-01/02/03` L1 HBM2 + L2 Coalesced DMA cho kịch bản coding agent 1 người dùng `B=1` ngữ cảnh dài `128K–512K+`; hoãn triển khai `P11-04/05` batched decode phía sau `--batch-slots 1`).
+**Trạng thái:** Đã chấp nhận (`2026-12-28`) · Giai đoạn `P11` (ưu tiên `P11-01/02/03` L1 HBM2 + L2 Coalesced DMA cho kịch bản coding agent ngữ cảnh dài `128K–512K+`; mở rộng đa slot sau đó tại [ADR-0005](ADR-0005-multi-request.md)).
 
 ## Bối cảnh
 

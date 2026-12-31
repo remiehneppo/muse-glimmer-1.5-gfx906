@@ -1,6 +1,6 @@
 # ADR-0003: Định dạng Container `.mi50` v2 lưu sẵn Tile 128 hàng với tương thích lùi v1
 
-**Trạng thái:** Đề xuất (`2026-12-27`) · Nghiệm thu tại [P12-02](../tickets/P12-gemm-occupancy-and-container-v2.md#p12-02)
+**Trạng thái:** Đề xuất (`2026-12-27`) · Giai đoạn `P12` (`P12-02` tạm hoãn sau kết quả `P12-04`)
 
 ## Bối cảnh
 

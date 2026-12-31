@@ -168,7 +168,6 @@ def run_host_profile(build_dir: Path, env: dict[str, str]) -> dict[str, Any]:
     steps = [
         _run_step("ctest", ["ctest", "--test-dir", str(build_dir), "--output-on-failure"], env),
         _run_step("unittest", [sys.executable, "-m", "unittest", "discover", "-v"], env, cwd=REPO_ROOT),
-        _run_step("progress", [sys.executable, "-m", "tools.progress", "--check"], env, cwd=REPO_ROOT),
     ]
     return {"profile": "host", "ok": all(s["ok"] for s in steps), "steps": steps}
 

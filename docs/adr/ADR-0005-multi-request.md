@@ -16,7 +16,7 @@ Khởi động với S slot trừ khỏi L1 chi phí của S−1 vùng KV mới,
 
 ## Hệ quả
 
-Bản đầu dùng slot cố định và giữ thứ tự reduction của attention từng sequence. Việc tách attention theo đoạn tăng số lần launch. Kích thước batch phụ thuộc thời điểm phản hồi ACK. Số slot đang hoạt động có thể cao hơn số sequence trong một forward. Hiệu quả phải đo bằng token đầu, khoảng cách token và tổng throughput. Theo yêu cầu triển khai, launcher 256K chuyển sang 3 slot trước khi hoàn tất [các cổng P21](../tickets/P21-multi-request.md). Dùng `--batch-slots 1` để quay về chế độ tuần tự.
+Bản đầu dùng slot cố định và giữ thứ tự reduction của attention từng sequence. Việc tách attention theo đoạn tăng số lần launch. Kích thước batch phụ thuộc thời điểm phản hồi ACK. Số slot đang hoạt động có thể cao hơn số sequence trong một forward. Hiệu quả phải đo bằng token đầu, khoảng cách token và tổng throughput. Theo yêu cầu triển khai, launcher 256K chuyển sang 3 slot trước khi hoàn tất toàn bộ cổng P21. Dùng `--batch-slots 1` để quay về chế độ tuần tự.
 
 ## Lập lịch và kích thước đoạn
 
