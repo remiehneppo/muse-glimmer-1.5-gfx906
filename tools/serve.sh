@@ -15,6 +15,13 @@ PORT="${MUSE_PORT:-8000}"
 BINARY="${MUSE_BINARY:-build-native-hip/muse-run}"
 PYTHON_BIN="${MUSE_PYTHON:-.venv/bin/python}"
 # Best tool PPL in docs/results/p8-04-lora-eval-mi50.json at strength 0.75.
+MODEL_ARG=""
+HF_REPO="${MUSE_HF_REPO:-}"
+if [[ -n "${MUSE_ADAPTER+x}" ]]; then
+    ADAPTER_EXPLICIT=1
+else
+    ADAPTER_EXPLICIT=0
+fi
 ADAPTER="${MUSE_ADAPTER:-mrfakename}"
 ADAPTER_STRENGTH="${MUSE_ADAPTER_STRENGTH:-0.75}"
 
@@ -59,6 +66,10 @@ Usage: tools/serve.sh [options]
 MI50 32 GiB inference gateway • 256K default context • grouped W4A8 • Q4 KV
 Adaptive split-K and warmup are enabled. Defaults below assume no overrides.
 Pass values as separate arguments. CLI options override environment settings.
+
+Model source
+  -m, --model PATH            Local model directory or glimmer-target.mi50 file
+  -hf, --hf-repo REPO         Hugging Face repo ID (user/repo or user/repo@rev)
 
 Network and authentication
   --host HOST                 Bind address (default: tailscale, local Tailscale IPv4)
@@ -134,7 +145,7 @@ Environment-only settings
   under that directory. MUSE_API_KEYS supplies inline keys as described above.
 
 Environment defaults for CLI options
-  MUSE_CAPACITY, MUSE_HOST, MUSE_PORT, MUSE_API_KEYS_FILE, MUSE_MAX_TOKENS, MUSE_TEMP,
+  MUSE_HF_REPO, MUSE_CAPACITY, MUSE_HOST, MUSE_PORT, MUSE_API_KEYS_FILE, MUSE_MAX_TOKENS, MUSE_TEMP,
   MUSE_TOP_K, MUSE_TOP_P, MUSE_SEED, MUSE_SPEC_DRAFT_SAMPLING, MUSE_DRAFT_BLOCK,
   MUSE_ADAPTER, MUSE_ADAPTER_STRENGTH, MUSE_BATCH_SLOTS, MUSE_MAX_SESSIONS, MUSE_KV_CACHE_VRAM_MIB,
   MUSE_KV_CACHE_RAM_MIB, MUSE_KV_CHECKPOINT_TOKENS, MUSE_TRACE (1 enables),
@@ -142,6 +153,8 @@ Environment defaults for CLI options
   MUSE_TRACE_FLAG, MUSE_LOG_FILE, MUSE_LOG_LEVEL
 
 Examples
+  tools/serve.sh -hf tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50 --host 127.0.0.1
+  tools/serve.sh -m /path/to/muse-glimmer-1.5-gfx906 --host 127.0.0.1 --dry-run
   tools/serve.sh --host 127.0.0.1 --context-size 128K --dry-run
   tools/serve.sh --api-keys-file .local/keys.json
   tools/serve.sh --host 127.0.0.1 --spec-draft-sampling auto
@@ -152,6 +165,8 @@ require_arg() { if [[ $# -lt 2 ]]; then echo "ERROR: missing value for $1" >&2; 
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        -m|--model) require_arg "$@"; MODEL_ARG="$2"; shift 2 ;;
+        -hf|--hf-repo) require_arg "$@"; HF_REPO="$2"; shift 2 ;;
         --host) require_arg "$@"; HOST="$2"; shift 2 ;;
         --port) require_arg "$@"; PORT="$2"; shift 2 ;;
         --temp) require_arg "$@"; TEMP="$2"; shift 2 ;;
@@ -178,9 +193,9 @@ while [[ $# -gt 0 ]]; do
         --no-assistant) USE_ASSISTANT=0; shift ;;
         --spec-draft-sampling) require_arg "$@"; SPEC_DRAFT_SAMPLING="$2"; shift 2 ;;
         --draft-block) require_arg "$@"; DRAFT_BLOCK="$2"; shift 2 ;;
-        --adapter) require_arg "$@"; ADAPTER="$2"; shift 2 ;;
+        --adapter) require_arg "$@"; ADAPTER="$2"; ADAPTER_EXPLICIT=1; shift 2 ;;
         --adapter-strength) require_arg "$@"; ADAPTER_STRENGTH="$2"; shift 2 ;;
-        --no-lora) ADAPTER=""; shift ;;
+        --no-lora) ADAPTER=""; ADAPTER_EXPLICIT=0; shift ;;
         --api-keys-file) require_arg "$@"; API_KEYS_FILE="$2"; shift 2 ;;
         --allow-anonymous) ALLOW_ANONYMOUS=1; shift ;;
         --cors-origin) require_arg "$@"; CORS_ORIGINS+=("$2"); shift 2 ;;
@@ -195,6 +210,10 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ -n "$MODEL_ARG" && -n "$HF_REPO" ]]; then
+    echo "ERROR: specify either -m/--model or -hf/--hf-repo, not both." >&2
+    exit 2
+fi
 if [[ "$KV_CACHE_VRAM_MIB" != "auto" && ! "$KV_CACHE_VRAM_MIB" =~ ^[0-9]+$ ]]; then echo "ERROR: invalid KV_CACHE_VRAM_MIB '$KV_CACHE_VRAM_MIB' (use auto or a non-negative integer)." >&2; exit 2; fi
 if [[ ! "$KV_CACHE_RAM_MIB" =~ ^[0-9]+$ ]]; then echo "ERROR: invalid KV_CACHE_RAM_MIB '$KV_CACHE_RAM_MIB' (use a non-negative integer)." >&2; exit 2; fi
 if [[ -n "$INV_SHIFT" && ! "$INV_SHIFT" =~ ^(7|8|9)$ ]]; then echo "ERROR: invalid INV_SHIFT '$INV_SHIFT' (must be 7, 8, or 9)." >&2; exit 2; fi
@@ -230,17 +249,6 @@ if [[ ! "$BATCH_SLOTS" =~ ^[123]$ ]]; then
     exit 2
 fi
 
-# Resolve after CLI overrides. Block 4 led the 256K run in docs/results/mi50-dflash-auto.md.
-if [[ "$USE_ASSISTANT" -eq 0 ]]; then
-    SPEC_DRAFT_SAMPLING=off
-elif [[ -z "$DRAFT_BLOCK" ]]; then
-    if [[ "$SPEC_DRAFT_SAMPLING" == probabilistic ]]; then
-        DRAFT_BLOCK=4
-    else
-        DRAFT_BLOCK=adaptive
-    fi
-fi
-
 if [[ "$HOST" == "tailscale" ]]; then
     if ! HOST=$(tailscale ip -4) || [[ -z "$HOST" ]]; then
         echo "ERROR: Tailscale IPv4 unavailable. Connect Tailscale or use --host 127.0.0.1." >&2
@@ -257,19 +265,76 @@ require_file() {
 }
 
 require_file "$PYTHON_BIN"
-MODEL_DIR=$("$PYTHON_BIN" tools/model_dir.py)
-MODEL="${MUSE_MODEL:-$MODEL_DIR/glimmer-target.mi50}"
+CUSTOM_MODEL_SOURCE=0
+if [[ -n "$HF_REPO" ]]; then
+    CUSTOM_MODEL_SOURCE=1
+    HF_ARGS=(--hf-repo "$HF_REPO")
+    if [[ "$USE_ASSISTANT" -eq 0 ]]; then
+        HF_ARGS+=(--no-assistant)
+    fi
+    if [[ "$USE_VISION" -eq 0 ]]; then
+        HF_ARGS+=(--no-vision)
+    fi
+    MODEL_DIR=$("$PYTHON_BIN" tools/model_dir.py "${HF_ARGS[@]}")
+    MODEL="${MUSE_MODEL:-$MODEL_DIR/glimmer-target.mi50}"
+elif [[ -n "$MODEL_ARG" ]]; then
+    CUSTOM_MODEL_SOURCE=1
+    if [[ -d "$MODEL_ARG" ]] || [[ ! -e "$MODEL_ARG" && "$MODEL_ARG" != *.mi50 ]]; then
+        MODEL_DIR="$MODEL_ARG"
+        MODEL="$MODEL_DIR/glimmer-target.mi50"
+    else
+        MODEL="$MODEL_ARG"
+        MODEL_DIR="$(dirname "$MODEL_ARG")"
+    fi
+else
+    MODEL_DIR=$("$PYTHON_BIN" tools/model_dir.py)
+    MODEL="${MUSE_MODEL:-$MODEL_DIR/glimmer-target.mi50}"
+fi
 ASSISTANT="${MUSE_ASSISTANT:-$MODEL_DIR/glimmer-assistant.mi50}"
 VISION="${MUSE_VISION:-$MODEL_DIR/glimmer-vision.mi50}"
 ADAPTERS_DIR="${MUSE_ADAPTERS_DIR:-$MODEL_DIR/adapters}"
+TOKENIZER="$MODEL_DIR/target/tokenizer.json"
+if [[ ! -e "$TOKENIZER" && -e "$MODEL_DIR/tokenizer.json" ]]; then
+    TOKENIZER="$MODEL_DIR/tokenizer.json"
+fi
+CHAT_TEMPLATE="$MODEL_DIR/target/chat_template.jinja"
+if [[ ! -e "$CHAT_TEMPLATE" && -e "$MODEL_DIR/chat_template.jinja" ]]; then
+    CHAT_TEMPLATE="$MODEL_DIR/chat_template.jinja"
+fi
+
+if [[ "$CUSTOM_MODEL_SOURCE" -eq 1 ]]; then
+    if [[ "$USE_VISION" -eq 1 && -z "${MUSE_VISION:-}" && ! -e "$VISION" ]]; then
+        echo "WARN: vision weights not found at $VISION; disabling vision." >&2
+        USE_VISION=0
+    fi
+    if [[ "$USE_ASSISTANT" -eq 1 && -z "${MUSE_ASSISTANT:-}" && ! -e "$ASSISTANT" ]]; then
+        echo "WARN: assistant weights not found at $ASSISTANT; disabling DFlash-2." >&2
+        USE_ASSISTANT=0
+    fi
+    if [[ -n "$ADAPTER" && "$ADAPTER_EXPLICIT" -eq 0 && ! -e "$ADAPTERS_DIR/$ADAPTER" ]]; then
+        echo "WARN: default LoRA adapter '$ADAPTER' not found under $ADAPTERS_DIR; disabling LoRA." >&2
+        ADAPTER=""
+    fi
+fi
+
+# Resolve after model discovery and CLI overrides. Block 4 led the 256K run in docs/results/mi50-dflash-auto.md.
+if [[ "$USE_ASSISTANT" -eq 0 ]]; then
+    SPEC_DRAFT_SAMPLING=off
+elif [[ -z "$DRAFT_BLOCK" ]]; then
+    if [[ "$SPEC_DRAFT_SAMPLING" == probabilistic ]]; then
+        DRAFT_BLOCK=4
+    else
+        DRAFT_BLOCK=adaptive
+    fi
+fi
 
 require_file "$BINARY"
 require_file "$MODEL"
 if [[ "$USE_VISION" -eq 1 ]]; then
     require_file "$VISION"
 fi
-require_file "$MODEL_DIR/target/tokenizer.json"
-require_file "$MODEL_DIR/target/chat_template.jinja"
+require_file "$TOKENIZER"
+require_file "$CHAT_TEMPLATE"
 if [[ "$USE_ASSISTANT" -eq 1 ]]; then
     require_file "$ASSISTANT"
 fi
@@ -374,6 +439,8 @@ CMD=(
     --port "$PORT"
     --binary "$BINARY"
     --model "$MODEL"
+    --tokenizer "$TOKENIZER"
+    --chat-template "$CHAT_TEMPLATE"
     --mode grouped
     --kv-mode q4
     --capacity "$CAPACITY"
@@ -427,6 +494,7 @@ fi
 # --- Print configuration summary ---
 cat <<EOF
 === MI50 Multi-Subagent Inference Gateway ===
+  Model:         ${MODEL}$( [[ -n "$HF_REPO" ]] && echo " (hf: $HF_REPO)" || true )
   GPU VRAM:      ${FREE_VRAM_MIB} MiB free / ${TOTAL_VRAM_MIB} MiB total
   Host RAM:      ${AVAIL_RAM_MIB} MiB available / ${TOTAL_RAM_MIB} MiB total
   Max Context:   ${CAPACITY} tokens, chunk=${CHUNK}, kv-mode=q4, adaptive-split-k=on

@@ -147,3 +147,119 @@ class LauncherTests(unittest.TestCase):
             cli = launch("--spec-draft-sampling", "auto", "--draft-block", "adaptive").stdout
             self.assertIn("--spec-draft-sampling auto", cli)
             self.assertIn("--draft-block adaptive", cli)
+
+    def test_model_and_hf_repo_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stub_bin = root / "bin"
+            stub_bin.mkdir()
+            for name, command in (
+                ("tailscale", "echo 100.64.1.2"),
+                ("awk", "echo 65536 6144"),
+                (
+                    "python",
+                    'if [ "${1:-}" = "tools/model_dir.py" ]; then '
+                    'if [ "${2:-}" = "--hf-repo" ]; then echo "$FAKE_HF_DIR"; '
+                    'else echo "$MUSE_MODEL_DIR"; fi; '
+                    'else echo 32768 32000; fi',
+                ),
+            ):
+                script = stub_bin / name
+                script.write_text("#!/bin/sh\n" + command + "\n")
+                script.chmod(0o755)
+
+            full_dir = root / "full"
+            (full_dir / "target").mkdir(parents=True)
+            (full_dir / "adapters/mrfakename").mkdir(parents=True)
+            for rel in (
+                "glimmer-target.mi50",
+                "glimmer-assistant.mi50",
+                "glimmer-vision.mi50",
+                "target/tokenizer.json",
+                "target/chat_template.jinja",
+            ):
+                (full_dir / rel).touch()
+
+            min_dir = root / "minimal"
+            min_dir.mkdir()
+            for rel in (
+                "glimmer-target.mi50",
+                "tokenizer.json",
+                "chat_template.jinja",
+            ):
+                (min_dir / rel).touch()
+
+            base_env = {
+                "PATH": str(stub_bin) + ":" + os.environ["PATH"],
+                "MUSE_MODEL_DIR": str(full_dir),
+                "FAKE_HF_DIR": str(min_dir),
+                "MUSE_PYTHON": str(stub_bin / "python"),
+                "MUSE_BINARY": "/bin/true",
+                "MUSE_API_KEYS": "fake=ws",
+            }
+
+            def launch(*extra, env_override=None):
+                env = {**base_env, **(env_override or {})}
+                return subprocess.run(
+                    [
+                        "bash",
+                        "tools/serve.sh",
+                        "--skip-ecc-check",
+                        "--dry-run",
+                        *extra,
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            # -m pointing to full local directory
+            r_dir = launch("-m", str(full_dir))
+            self.assertEqual(r_dir.returncode, 0, r_dir.stderr)
+            self.assertIn(f"--model {full_dir}/glimmer-target.mi50", r_dir.stdout)
+            self.assertIn(f"--tokenizer {full_dir}/target/tokenizer.json", r_dir.stdout)
+            self.assertIn(f"--chat-template {full_dir}/target/chat_template.jinja", r_dir.stdout)
+            self.assertIn(f"--assistant {full_dir}/glimmer-assistant.mi50", r_dir.stdout)
+            self.assertIn(f"--vision {full_dir}/glimmer-vision.mi50", r_dir.stdout)
+            self.assertIn("--adapter mrfakename", r_dir.stdout)
+
+            # -m pointing to explicit .mi50 file
+            r_file = launch("-m", str(full_dir / "glimmer-target.mi50"))
+            self.assertEqual(r_file.returncode, 0, r_file.stderr)
+            self.assertIn(f"--model {full_dir}/glimmer-target.mi50", r_file.stdout)
+            self.assertIn(f"--tokenizer {full_dir}/target/tokenizer.json", r_file.stdout)
+
+            # -m pointing to minimal dir gracefully disables missing optional defaults
+            r_min = launch("-m", str(min_dir))
+            self.assertEqual(r_min.returncode, 0, r_min.stderr)
+            self.assertIn(f"--tokenizer {min_dir}/tokenizer.json", r_min.stdout)
+            self.assertIn(f"--chat-template {min_dir}/chat_template.jinja", r_min.stdout)
+            self.assertNotIn("--vision ", r_min.stdout)
+            self.assertNotIn("--assistant ", r_min.stdout)
+            self.assertIn("--spec-draft-sampling off", r_min.stdout)
+            self.assertNotIn("--adapter ", r_min.stdout)
+            self.assertIn("disabling vision", r_min.stderr)
+            self.assertIn("disabling DFlash-2", r_min.stderr)
+            self.assertIn("disabling LoRA", r_min.stderr)
+
+            # Explicit --adapter on minimal dir fails closed
+            r_bad_adapter = launch("-m", str(min_dir), "--adapter", "meepen")
+            self.assertNotEqual(r_bad_adapter.returncode, 0)
+            self.assertIn("missing required file", r_bad_adapter.stderr)
+
+            # -hf resolves via tools/model_dir.py --hf-repo and annotates Model summary
+            r_hf = launch("-hf", "tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50")
+            self.assertEqual(r_hf.returncode, 0, r_hf.stderr)
+            self.assertIn("(hf: tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50)", r_hf.stdout)
+            self.assertIn(f"--model {min_dir}/glimmer-target.mi50", r_hf.stdout)
+
+            # MUSE_HF_REPO env default works too
+            r_env_hf = launch(env_override={"MUSE_HF_REPO": "tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50"})
+            self.assertEqual(r_env_hf.returncode, 0, r_env_hf.stderr)
+            self.assertIn("(hf: tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50)", r_env_hf.stdout)
+
+            # Mutual exclusivity between -m and -hf
+            r_both = launch("-m", str(full_dir), "-hf", "tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50")
+            self.assertEqual(r_both.returncode, 2)
+            self.assertIn("not both", r_both.stderr)

@@ -11,10 +11,10 @@ from pathlib import Path
 from tokenizers import Tokenizer
 
 if __package__:
-    from .model_dir import model_dir
+    from .model_dir import ResolvedModelPaths, resolve_model_paths
     from .sampling import add_sampling_args
 else:
-    from model_dir import model_dir
+    from model_dir import ResolvedModelPaths, resolve_model_paths
     from sampling import add_sampling_args
 
 
@@ -165,15 +165,23 @@ def run_interactive(args, tok: Tokenizer, env: dict):
                     pass
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prompt", nargs="?", help="Input prompt text")
     parser.add_argument(
-        "--model", type=Path, default=model_dir() / "glimmer-target.mi50"
+        "-m",
+        "--model",
+        type=Path,
+        default=None,
+        help="Local model directory or glimmer-target.mi50 path",
     )
     parser.add_argument(
-        "--tokenizer", type=Path, default=model_dir() / "target/tokenizer.json"
+        "-hf",
+        "--hf-repo",
+        default=None,
+        help="Hugging Face repo ID (e.g. tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50 or user/repo@rev)",
     )
+    parser.add_argument("--tokenizer", type=Path, default=None)
     parser.add_argument(
         "--binary", type=Path, default=Path("build-native-hip/muse-run")
     )
@@ -197,7 +205,28 @@ def main():
     )
     parser.add_argument("--interactive", action="store_true")
     parser.add_argument("--json", action="store_true")
+    return parser
+
+
+def resolve_cli_model_paths(args: argparse.Namespace) -> ResolvedModelPaths:
+    return resolve_model_paths(
+        model=args.model,
+        hf_repo=args.hf_repo,
+        tokenizer=args.tokenizer,
+        include_assistant=False,
+        include_vision=False,
+    )
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
+    try:
+        resolved = resolve_cli_model_paths(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+    args.model = resolved.model
+    args.tokenizer = resolved.tokenizer
 
     tok = Tokenizer.from_file(str(args.tokenizer))
     env = os.environ.copy()

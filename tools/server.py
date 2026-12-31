@@ -90,7 +90,7 @@ from .dashboard import (  # noqa: F401
     read_dashboard_html,
 )
 from .inference_log import configure_logging, event
-from .model_dir import model_dir
+from .model_dir import ResolvedModelPaths, model_dir, resolve_model_paths
 from .sampling import add_sampling_args
 from .serve_backend import (  # noqa: F401
     COUNTER_METRICS,
@@ -2060,15 +2060,21 @@ def make_arg_parser() -> argparse.ArgumentParser:
         "--binary", type=Path, default=Path("build-native-hip/muse-run")
     )
     parser.add_argument(
-        "--model", type=Path, default=model_dir() / "glimmer-target.mi50"
+        "-m",
+        "--model",
+        type=Path,
+        default=None,
+        help="Local model directory or glimmer-target.mi50 path",
+    )
+    parser.add_argument(
+        "-hf",
+        "--hf-repo",
+        default=None,
+        help="Hugging Face repo ID (e.g. tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50 or user/repo@rev)",
     )
     parser.add_argument("--model-name", default=DEFAULT_MODEL_NAME)
-    parser.add_argument(
-        "--tokenizer", type=Path, default=model_dir() / "target/tokenizer.json"
-    )
-    parser.add_argument(
-        "--chat-template", type=Path, default=model_dir() / "target/chat_template.jinja"
-    )
+    parser.add_argument("--tokenizer", type=Path, default=None)
+    parser.add_argument("--chat-template", type=Path, default=None)
     parser.add_argument("--mode", choices=("grouped",), default="grouped")
     parser.add_argument("--kv-mode", choices=("fp16", "q4"), default="q4")
     parser.add_argument("--capacity", type=int, default=8192)
@@ -2117,7 +2123,7 @@ def make_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fuse-gate-up", action="store_true")
     parser.add_argument("--inv-shift", type=int, default=None, choices=(7, 8, 9))
     parser.add_argument("--inv-compact", action="store_true")
-    parser.add_argument("--adapters-dir", type=Path, default=model_dir() / "adapters")
+    parser.add_argument("--adapters-dir", type=Path, default=None)
     parser.add_argument("--adapter", default=None)
     parser.add_argument("--adapter-strength", type=float, default=None)
     parser.add_argument("--prompt-lookup", action="store_true")
@@ -2161,8 +2167,27 @@ def _gateway_server(app: FastAPI, host: str, port: int):
     return gateway
 
 
+def resolve_cli_model_paths(args: argparse.Namespace) -> ResolvedModelPaths:
+    return resolve_model_paths(
+        model=args.model,
+        hf_repo=args.hf_repo,
+        tokenizer=args.tokenizer,
+        chat_template=args.chat_template,
+        assistant=args.assistant,
+        vision=args.vision,
+        adapters_dir=args.adapters_dir,
+        include_assistant=args.assistant is not None,
+        include_vision=args.vision is not None,
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
-    args = make_arg_parser().parse_args(argv)
+    parser = make_arg_parser()
+    args = parser.parse_args(argv)
+    try:
+        resolved = resolve_cli_model_paths(args)
+    except ValueError as exc:
+        parser.error(str(exc))
     configure_logging(args.log_file, args.log_level)
     keys = load_api_keys(
         args.api_keys_file,
@@ -2176,22 +2201,22 @@ def main(argv: list[str] | None = None) -> None:
     )
     manifest = json.loads(Path(__file__).with_name("target.json").read_text())["files"]
     for path, name in (
-        (args.tokenizer, "tokenizer.json"),
-        (args.chat_template, "chat_template.jinja"),
+        (resolved.tokenizer, "tokenizer.json"),
+        (resolved.chat_template, "chat_template.jinja"),
     ):
         if hashlib.sha256(path.read_bytes()).hexdigest() != manifest[name]["sha256"]:
             raise ValueError(f"unexpected Meta artifact {path}")
-    tokenizer = load_tokenizer(args.tokenizer)
+    tokenizer = load_tokenizer(resolved.tokenizer)
     bos_token, _ = _resolve_bos_and_stops(tokenizer)
     template = MetaAtemTemplate(
-        args.chat_template,
+        resolved.chat_template,
         bos_token=bos_token,
     )
     config = EngineConfig(
         binary=args.binary,
         trace=args.trace,
         trace_flag=args.trace_flag,
-        model=args.model,
+        model=resolved.model,
         vision=args.vision,
         vision_a8=args.vision_a8,
         vision_max_tokens=args.vision_max_tokens,
@@ -2218,7 +2243,7 @@ def main(argv: list[str] | None = None) -> None:
         fuse_gate_up=args.fuse_gate_up,
         inv_shift=args.inv_shift,
         inv_compact=args.inv_compact,
-        adapters_dir=args.adapters_dir,
+        adapters_dir=resolved.adapters_dir,
         adapter=args.adapter,
         adapter_strength=args.adapter_strength,
         assistant=args.assistant,
