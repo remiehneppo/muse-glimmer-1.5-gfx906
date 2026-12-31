@@ -1,3 +1,4 @@
+import hashlib
 import io
 import os
 import subprocess
@@ -5,6 +6,7 @@ import sys
 import tempfile
 import types
 import unittest
+import urllib.request
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -17,19 +19,30 @@ class ModelDirTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cwd = Path.cwd()
             root = Path(tmp)
+            other = root / "other-cwd"
+            other.mkdir()
             (root / ".local").mkdir()
             (root / ".local/model-dir").write_text("/custom/from-file\n", encoding="utf-8")
             try:
-                os.chdir(root)
+                os.chdir(other)
                 with mock.patch.dict(os.environ, {}, clear=True):
-                    self.assertEqual(md.model_dir(), Path("/custom/from-file"))
+                    self.assertEqual(md.model_dir(base_dir=root), Path("/custom/from-file"))
+                    # Anchored to REPO_ROOT even when called from another cwd
+                    self.assertEqual(md.model_dir(), md.model_dir(base_dir=md.REPO_ROOT))
                 with mock.patch.dict(os.environ, {"MUSE_MODEL_DIR": "/custom/from-env"}, clear=True):
-                    self.assertEqual(md.model_dir(), Path("/custom/from-env"))
+                    self.assertEqual(md.model_dir(base_dir=root), Path("/custom/from-env"))
                 (root / ".local/model-dir").unlink()
                 with mock.patch.dict(os.environ, {}, clear=True):
-                    self.assertEqual(md.model_dir(), Path(".local"))
+                    self.assertEqual(md.model_dir(base_dir=root), root / ".local")
             finally:
                 os.chdir(cwd)
+        self.assertTrue(md.DEFAULT_BINARY.is_absolute())
+        self.assertEqual(md.DEFAULT_BINARY, md.REPO_ROOT / "build-native-hip/muse-run")
+
+    def test_parse_optional_auto_path(self):
+        self.assertEqual(md.parse_optional_auto_path("auto"), "auto")
+        self.assertEqual(md.parse_optional_auto_path(" AUTO "), "auto")
+        self.assertEqual(md.parse_optional_auto_path("assistant.mi50"), Path("assistant.mi50"))
 
     def test_parse_hf_repo_valid_and_invalid(self):
         self.assertEqual(
@@ -188,10 +201,37 @@ class ModelDirTests(unittest.TestCase):
                 s_hf = server.make_arg_parser().parse_args(
                     ["-hf", "tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50"]
                 )
-                self.assertEqual(server.resolve_cli_model_paths(s_hf).root, root)
+                s_hf_res = server.resolve_cli_model_paths(s_hf)
+                self.assertEqual(s_hf_res.root, root)
+                self.assertIsNone(s_hf_res.assistant)
+                self.assertIsNone(s_hf_res.vision)
                 dl.assert_called_once()
                 self.assertFalse(dl.call_args.kwargs["include_assistant"])
                 self.assertFalse(dl.call_args.kwargs["include_vision"])
+
+            with mock.patch("tools.model_dir.download_hf_model", return_value=root) as dl:
+                s_auto = server.make_arg_parser().parse_args(
+                    [
+                        "-hf",
+                        "tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50",
+                        "--assistant",
+                        "auto",
+                        "--vision",
+                        "auto",
+                    ]
+                )
+                s_auto_res = server.resolve_cli_model_paths(s_auto)
+                self.assertEqual(s_auto_res.assistant, root / "glimmer-assistant.mi50")
+                self.assertEqual(s_auto_res.vision, root / "glimmer-vision.mi50")
+                dl.assert_called_once()
+                self.assertTrue(dl.call_args.kwargs["include_assistant"])
+                self.assertTrue(dl.call_args.kwargs["include_vision"])
+
+            # Bare --assistant / --vision flags also resolve to auto
+            s_bare = server.make_arg_parser().parse_args(["-m", str(root), "--assistant", "--vision"])
+            s_bare_res = server.resolve_cli_model_paths(s_bare)
+            self.assertEqual(s_bare_res.assistant, root / "glimmer-assistant.mi50")
+            self.assertEqual(s_bare_res.vision, root / "glimmer-vision.mi50")
 
             with mock.patch("tools.model_dir.download_hf_model", return_value=root) as dl:
                 c_hf = chat.build_parser().parse_args(
@@ -201,3 +241,107 @@ class ModelDirTests(unittest.TestCase):
                 dl.assert_called_once()
                 self.assertFalse(dl.call_args.kwargs["include_assistant"])
                 self.assertFalse(dl.call_args.kwargs["include_vision"])
+
+            # server.resolve_cli_model_paths only calls ensure_adapter when --adapter is passed
+            with mock.patch("tools.model_dir.ensure_adapter", return_value=root / "cache-adapters") as ea:
+                server.resolve_cli_model_paths(server.make_arg_parser().parse_args(["-m", str(root)]))
+                ea.assert_not_called()
+                s_ad = server.resolve_cli_model_paths(
+                    server.make_arg_parser().parse_args(["-m", str(root), "--adapter", "mrfakename"])
+                )
+                ea.assert_called_once()
+                self.assertEqual(s_ad.adapters_dir, root / "cache-adapters")
+
+    def test_ensure_adapter_local_download_corrupt_and_offline(self):
+        payload = b"fake-lora-weights-12345"
+        sha = hashlib.sha256(payload).hexdigest()
+        fake_pins = {
+            "mrfakename": {
+                "repo": "mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF",
+                "revision": "765cb7ae2727d12af19b7b1ab97ff3bab1cf8e64",
+                "files": {
+                    "abliteration-lora.gguf": {"bytes": len(payload), "sha256": sha}
+                },
+            }
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_dir = root / "local-adapters"
+            cache_dir = root / "cache-adapters"
+            with mock.patch.object(md, "load_adapter_pins", return_value=fake_pins):
+                # Unknown adapter rejected
+                with self.assertRaisesRegex(ValueError, "unknown adapter"):
+                    md.ensure_adapter("nonexistent", local_dir, cache_root=cache_dir)
+
+                # Missing locally + offline raises FileNotFoundError
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("HF_HUB_OFFLINE", None)
+                    with self.assertRaises(FileNotFoundError):
+                        md.ensure_adapter("mrfakename", local_dir, cache_root=cache_dir, offline=True)
+
+                # Local valid adapter returned directly without network
+                ad_file = local_dir / "mrfakename" / "abliteration-lora.gguf"
+                ad_file.parent.mkdir(parents=True)
+                ad_file.write_bytes(payload)
+                with mock.patch.object(urllib.request.OpenerDirector, "open") as opener_open:
+                    got = md.ensure_adapter("mrfakename", local_dir, cache_root=cache_dir)
+                    self.assertEqual(got, local_dir)
+                    opener_open.assert_not_called()
+
+                # Corrupt local file falls back to download into cache_dir
+                ad_file.write_bytes(b"corrupt")
+
+                class _FakeResp(io.BytesIO):
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *args):
+                        self.close()
+
+                with mock.patch.object(
+                    urllib.request.OpenerDirector, "open", return_value=_FakeResp(payload)
+                ) as opener_open:
+                    got = md.ensure_adapter("mrfakename", local_dir, cache_root=cache_dir)
+                    self.assertEqual(got, cache_dir)
+                    self.assertEqual((cache_dir / "mrfakename" / "abliteration-lora.gguf").read_bytes(), payload)
+                    opener_open.assert_called_once()
+
+                # Corrupted download fails SHA-256 and leaves no .part temp files
+                bad_cache = root / "bad-cache"
+                with mock.patch.object(
+                    urllib.request.OpenerDirector, "open", return_value=_FakeResp(b"x" * len(payload))
+                ):
+                    with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                        md.ensure_adapter("mrfakename", root / "missing", cache_root=bad_cache)
+                target_bad = bad_cache / "mrfakename"
+                self.assertEqual(list(target_bad.glob("*.part")), [])
+                self.assertFalse((target_bad / "abliteration-lora.gguf").exists())
+
+                # CLI --adapter prints resolved adapters_dir on stdout
+                with mock.patch.dict(os.environ, {"MUSE_ADAPTERS_CACHE": str(cache_dir)}):
+                    captured = io.StringIO()
+                    with redirect_stdout(captured):
+                        rc = md.main(["--adapter", "mrfakename", "--adapters-dir", str(local_dir), "--local-files-only"])
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(Path(captured.getvalue().strip()), cache_dir)
+
+    def test_redirect_handler_strips_auth_cross_origin(self):
+        handler = md._SameOriginAuthRedirectHandler()
+        orig = urllib.request.Request(
+            "https://huggingface.co/owner/repo/resolve/rev/file.gguf",
+            headers={"Authorization": "Bearer secret-token", "Accept": "*/*"},
+        )
+        # Same-origin (including explicit default port 443) keeps Authorization
+        same = handler.redirect_request(
+            orig, None, 302, "Found", {}, "https://huggingface.co:443/other/path"
+        )
+        self.assertIsNotNone(same)
+        self.assertEqual(same.get_header("Authorization"), "Bearer secret-token")
+
+        # Cross-origin strips Authorization from both header maps
+        cross = handler.redirect_request(
+            orig, None, 302, "Found", {}, "https://cdn-lfs.hf.co/repos/abc/file.gguf"
+        )
+        self.assertIsNotNone(cross)
+        self.assertIsNone(cross.get_header("Authorization"))
+        self.assertFalse(any(k.lower() == "authorization" for k in cross.headers))
+        self.assertFalse(any(k.lower() == "authorization" for k in cross.unredirected_hdrs))

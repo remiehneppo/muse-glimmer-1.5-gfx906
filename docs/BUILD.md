@@ -111,8 +111,8 @@ Có thể tải trực tiếp bộ `.mi50` v1 đã convert sẵn từ Hugging Fa
 Repo công khai [`tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50`](https://huggingface.co/tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50) đóng gói sẵn `glimmer-target.mi50`, `glimmer-assistant.mi50`, `glimmer-vision.mi50`, tokenizer/config và `SHA256SUMS.txt` (lossless repack từ revision ghim của Meta):
 
 ```bash
-# Cách 1: Truyền trực tiếp cờ -hf cho serve.sh / server.py / chat.py (tự tải và cache)
-tools/serve.sh -hf tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50 --host 127.0.0.1
+# Cách 1: Truyền trực tiếp cờ -hf (mặc định bind 127.0.0.1:8000; dùng --host tailscale nếu muốn expose Tailscale)
+tools/serve.sh -hf tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50
 
 # Cách 2: Tải thủ công, kiểm SHA-256 và trỏ qua cờ -m
 hf download tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50 --local-dir /path/to/muse-glimmer-1.5-gfx906
@@ -185,7 +185,7 @@ build-native-hip/muse-run --vram-matrix --chunk 512 --kv-cache-vram-mib 4096
 
 > **Lưu ý chung cho mọi lệnh GPU:** Luôn chạy `unset HSA_OVERRIDE_GFX_VERSION` trong shell hiện tại. Trên cùng một card MI50 chỉ chạy **một** tiến trình `muse-run` / `tools.server` tại một thời điểm (không đặt `--workers > 1` ở Uvicorn).
 
-Preset `tools/serve.sh` bật LoRA `mrfakename` ở mức 0,75. Có thể dùng `--no-lora` để chạy target gốc. CLI và `tools.server` chạy riêng chỉ nạp LoRA khi chỉ định `--adapter`. Preset Tailscale cần `MUSE_API_KEYS` hoặc `--api-keys-file`. Chỉ chọn `--allow-anonymous` tường minh khi chấp nhận dùng chung workspace. L2 được giới hạn theo MemAvailable sau khi chừa 4 GiB cho hệ thống, có thể giảm về 0.
+Preset `tools/serve.sh`, CLI và `tools.server` đều tắt LoRA mặc định; khi chỉ định `--adapter <tên>` (`mrfakename`, `AtomicChat`, `meepen`) hoặc `MUSE_ADAPTER=<tên>`, hệ thống tự tải adapter từ repo gốc đã ghim trong `docs/results/p7-adapters.json` vào cache cục bộ (`~/.cache/muse-glimmer/adapters`) và xác minh SHA-256 nếu máy chưa có sẵn. Preset Tailscale cần `MUSE_API_KEYS` hoặc `--api-keys-file`. Chỉ chọn `--allow-anonymous` tường minh khi chấp nhận dùng chung workspace. L2 được giới hạn theo MemAvailable sau khi chừa 4 GiB cho hệ thống, có thể giảm về 0.
 
 Theo [khuyến nghị của Meta](https://dev.meta.ai/docs/muse-glimmer/settings), `muse-run` khi sinh văn bản thông thường, `muse-run --serve`, `tools.chat` và `tools.server` mặc định dùng `--temp 1.0 --top-k 64 --top-p 0.95`. Hai API nhận `temperature`, `top_k` và `top_p` theo từng request. Giao thức JSONL của `muse-run --serve` dùng khóa `temp` thay cho `temperature`.
 
@@ -272,9 +272,11 @@ unset HSA_OVERRIDE_GFX_VERSION
 
 ### 5.3. Khởi chạy HTTP Gateway OpenAI-Compatible (`tools/server.py`)
 
-`tools/serve.sh`, `tools/server.py` và `tools/chat.py` hỗ trợ cờ chọn model kiểu `llama.cpp`:
+`tools/serve.sh`, `tools/server.py` và `tools/chat.py` hỗ trợ cờ chọn model kiểu `llama.cpp` (và neo mọi đường dẫn mặc định theo gốc repo nên gọi được từ bất kỳ thư mục làm việc nào):
 - `-m /path/to/dir` hoặc `-m /path/to/glimmer-target.mi50` (tự động suy ra `target/tokenizer.json`, `target/chat_template.jinja`, `adapters/`, và trong `serve.sh` tự suy ra `glimmer-assistant.mi50`, `glimmer-vision.mi50`).
 - `-hf tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50` (hỗ trợ hậu tố `@revision` hoặc tiền tố `hf://`; tải qua `huggingface_hub.snapshot_download` và cache cục bộ).
+- Khi chạy trực tiếp `tools.server`, truyền `--assistant auto` / `--vision auto` (hoặc `--assistant` / `--vision` không kèm đường dẫn) để tự lấy tệp tương ứng từ `-hf` hoặc `-m`.
+- `tools/serve.sh` mặc định bind `127.0.0.1:8000`; truyền `--host tailscale` (hoặc `MUSE_HOST=tailscale`) để bind IP Tailscale IPv4 kèm yêu cầu xác thực.
 
 Gateway kiểm tra SHA-256 của `tokenizer.json` và `chat_template.jinja` theo `tools/target.json` ngay khi khởi động, và mở giao diện dashboard trực tiếp tại `http://127.0.0.1:8000/dashboard`.
 

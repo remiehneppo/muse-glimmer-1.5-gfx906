@@ -16,7 +16,7 @@ Built from scratch for GCN5 / Vega 20 (`gfx906`) without re-quantizing Meta's QA
 - **DFlash-2 W4A16/BF16 Speculative Drafter (`--assistant`):** 5-layer W4A16 (`v_dot2_f32_f16` / `v_pk_fma_f16`) assistant sharing target embeddings/LM head (`~1.85 GiB` extra VRAM). Supports exact greedy verify (`95–159 tok/s`) and experimental sampled speculation (`--spec-draft-sampling {off,greedy,probabilistic,auto}`, `ADR-0004`).
 - **Native Multimodal Vision (`--vision`):** Dynamic 28×28-grid image encoder (`glimmer-vision.mi50`, 50 layers, optional `--vision-a8` W4A8/W8A8 acceleration) accepting inline PNG/JPEG via OpenAI `image_url` / `input_image`.
 - **Tiered Radix KV Session Cache (`ADR-0002`):** 256-byte `SlabAllocator` over an L1 HBM2 VRAM pool + L2 Pinned/Pageable Host RAM with coalesced multi-plane DMA (`726.75 GB/s` D2D, **0.50–0.57 ms** to restore 8K context from L1; **9.86 ms** at `11.75 GB/s` from L2).
-- **GPU LoRA FP32 (`--adapter`):** SHA-256-pinned GGUF/PEFT adapters (`AtomicChat`, `mrfakename`, `meepen`) isolated in `PrefixKey` and `DecodeGraphKey`, zero overhead when disabled.
+- **GPU LoRA FP32 (`--adapter`):** Opt-in SHA-256-pinned GGUF/PEFT adapters (`AtomicChat`, `mrfakename`, `meepen`) auto-downloaded from upstream Hugging Face repos when requested, isolated in `PrefixKey` and `DecodeGraphKey`, zero overhead when disabled.
 - **Multi-Slot Concurrent Serving (`ADR-0005`):** Shares one weight copy across up to **3 concurrent DFlash sessions** (`--batch-slots 1..3`, default `3` at 256K in `tools/serve.sh`) via `ServeMux` with per-slot KV, assistant ring, RNG, and rollback state.
 - **Simple `llama.cpp`-Style Model Loading (`-hf` / `-m`):** Load pre-converted `.mi50` artifacts directly from Hugging Face (`-hf tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50`) or any local directory / `glimmer-target.mi50` file (`-m PATH`) across `tools/serve.sh`, `tools/server.py`, and `tools/chat.py`.
 - **OpenAI-Compatible Gateway & Offline Dashboard (`tools/server.py`):** `/v1/chat/completions`, `/v1/responses` (with `previous_response_id`), `/v1/models`, SSE streaming, ATEM tool calling & private reasoning separation, workspace isolation, hardware RAS ECC fail-closed telemetry, per-layer GPU tracing, and a zero-CDN live dashboard at `/dashboard`.
@@ -156,8 +156,8 @@ cmake --build build-native-hip -j"$(nproc)"
 **Option A — Launch or download pre-converted `.mi50` v1 directly from Hugging Face:**
 
 ```bash
-# Automatic download + cache + serve in one command
-tools/serve.sh -hf tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50 --host 127.0.0.1 --context-size 256K
+# Automatic download + cache + serve on 127.0.0.1:8000 in one command
+tools/serve.sh -hf tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50
 
 # Or download manually and verify SHA-256
 hf download tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50 --local-dir /path/to/muse-glimmer-1.5-gfx906
@@ -184,18 +184,18 @@ cd /path/to/muse-glimmer-1.5-gfx906 && sha256sum -c SHA256SUMS.txt
 ```bash
 unset HSA_OVERRIDE_GFX_VERSION
 
-# Pre-converted Hugging Face repo (downloads & caches automatically)
-tools/serve.sh -hf tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50 --host 127.0.0.1 --context-size 256K
+# Pre-converted Hugging Face repo (binds 127.0.0.1:8000 by default; pass --host tailscale for Tailscale)
+tools/serve.sh -hf tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50
 
 # Local directory or glimmer-target.mi50 file
-tools/serve.sh -m /path/to/muse-glimmer-1.5-gfx906 --host 127.0.0.1 --context-size 256K
+tools/serve.sh -m /path/to/muse-glimmer-1.5-gfx906
 
 # Default directory from MUSE_MODEL_DIR / .local/model-dir / .local
-tools/serve.sh --host 127.0.0.1 --context-size 256K
+tools/serve.sh
 
-# Or launch tools.server directly (no LoRA by default, greedy DFlash-2 adaptive)
+# Or launch tools.server directly (supports --assistant auto / --vision auto with -hf or -m)
 .venv/bin/python -m tools.server -hf tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50 \
-  --allow-anonymous --host 127.0.0.1 --port 8000 \
+  --assistant auto --vision auto --allow-anonymous --port 8000 \
   --capacity 32768 --chunk 512 --adaptive-split-k --kv-cache-vram-mib 4096 --warmup
 ```
 
@@ -205,7 +205,7 @@ tools/serve.sh --host 127.0.0.1 --context-size 256K
 |---|---|---|
 | `MUSE_MODEL_DIR` | `.local/model-dir`, then `.local` | Default local artifact directory |
 | `MUSE_HF_REPO` | unset | Default Hugging Face repo ID for `-hf` / `--hf-repo` |
-| `MUSE_HOST` / `MUSE_PORT` | `tailscale` / `8000` | Gateway bind address and port (`tools/serve.sh`) |
+| `MUSE_HOST` / `MUSE_PORT` | `127.0.0.1` / `8000` | Gateway bind address and port (`--host tailscale` for Tailscale IPv4) |
 | `MUSE_API_KEYS` | unset | Comma-separated `key=workspace` pairs (required for non-localhost unless `--allow-anonymous`) |
 | `MUSE_CAPACITY` | `262144` (256K) | Total prompt + output token budget (`chunk..1M`) |
 | `HSA_OVERRIDE_GFX_VERSION` | **must be unset** | Spoofing gfx version is rejected by `require_mi50()` |

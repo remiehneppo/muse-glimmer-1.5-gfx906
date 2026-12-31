@@ -19,7 +19,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from .atem import BackendError, ValidationError, validate_safe_id
 from .inference_log import event
-from .model_dir import model_dir
+from .model_dir import DEFAULT_BINARY, model_dir
 from .sampling import TEMPERATURE, TOP_K, TOP_P
 from .serve_mux import ServeMux
 
@@ -32,7 +32,7 @@ MAX_QUEUED_REQUESTS = 32
 
 @dataclasses.dataclass
 class EngineConfig:
-    binary: Path = Path("build-native-hip/muse-run")
+    binary: Path = DEFAULT_BINARY
     model: Path = model_dir() / "glimmer-target.mi50"
     mode: str = "grouped"
     kv_mode: str = "q4"

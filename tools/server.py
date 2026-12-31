@@ -90,7 +90,13 @@ from .dashboard import (  # noqa: F401
     read_dashboard_html,
 )
 from .inference_log import configure_logging, event
-from .model_dir import ResolvedModelPaths, model_dir, resolve_model_paths
+from .model_dir import (
+    DEFAULT_BINARY,
+    ResolvedModelPaths,
+    model_dir,
+    parse_optional_auto_path,
+    resolve_model_paths,
+)
 from .sampling import add_sampling_args
 from .serve_backend import (  # noqa: F401
     COUNTER_METRICS,
@@ -2053,12 +2059,17 @@ def make_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vision-max-tokens", type=int, default=1024, help="Per-image token budget (1..4096)")
     parser.add_argument("--vision-a8", action="store_true", help="Experimental W4A8/W8A8 vision GEMM (requires --vision and --adaptive-split-k)")
-    parser.add_argument("--vision", type=Path, help="Native vision .mi50 container")
+    parser.add_argument(
+        "--vision",
+        nargs="?",
+        const="auto",
+        type=parse_optional_auto_path,
+        default=None,
+        help="Native vision .mi50 path, or 'auto' (or bare --vision) from model dir / HF repo",
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument(
-        "--binary", type=Path, default=Path("build-native-hip/muse-run")
-    )
+    parser.add_argument("--binary", type=Path, default=DEFAULT_BINARY)
     parser.add_argument(
         "-m",
         "--model",
@@ -2137,7 +2148,14 @@ def make_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--profile-draft", action="store_true")
     parser.add_argument("--spec-draft-sampling", default="off",
                         choices=("off", "greedy", "probabilistic", "auto"))
-    parser.add_argument("--assistant", type=Path, default=None)
+    parser.add_argument(
+        "--assistant",
+        nargs="?",
+        const="auto",
+        type=parse_optional_auto_path,
+        default=None,
+        help="DFlash-2 assistant .mi50 path, or 'auto' (or bare --assistant) from model dir / HF repo",
+    )
     parser.add_argument(
         "--draft-block",
         choices=("adaptive", "16", "8", "4"),
@@ -2176,6 +2194,7 @@ def resolve_cli_model_paths(args: argparse.Namespace) -> ResolvedModelPaths:
         assistant=args.assistant,
         vision=args.vision,
         adapters_dir=args.adapters_dir,
+        adapter=args.adapter,
         include_assistant=args.assistant is not None,
         include_vision=args.vision is not None,
     )
@@ -2186,8 +2205,12 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     try:
         resolved = resolve_cli_model_paths(args)
-    except ValueError as exc:
+    except (ValueError, FileNotFoundError, RuntimeError) as exc:
         parser.error(str(exc))
+    if resolved.assistant is not None and not resolved.assistant.is_file():
+        parser.error(f"missing assistant file: {resolved.assistant}")
+    if resolved.vision is not None and not resolved.vision.is_file():
+        parser.error(f"missing vision file: {resolved.vision}")
     configure_logging(args.log_file, args.log_level)
     keys = load_api_keys(
         args.api_keys_file,
@@ -2217,7 +2240,7 @@ def main(argv: list[str] | None = None) -> None:
         trace=args.trace,
         trace_flag=args.trace_flag,
         model=resolved.model,
-        vision=args.vision,
+        vision=resolved.vision,
         vision_a8=args.vision_a8,
         vision_max_tokens=args.vision_max_tokens,
         mode=args.mode,
@@ -2246,7 +2269,7 @@ def main(argv: list[str] | None = None) -> None:
         adapters_dir=resolved.adapters_dir,
         adapter=args.adapter,
         adapter_strength=args.adapter_strength,
-        assistant=args.assistant,
+        assistant=resolved.assistant,
         draft_block=args.draft_block,
         spec_draft_sampling=args.spec_draft_sampling,
         profile_draft=args.profile_draft,

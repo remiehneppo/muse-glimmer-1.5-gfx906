@@ -3,26 +3,34 @@
 # sessions with automatic L1 HBM2 -> L2 Host RAM demotion/promotion.
 set -euo pipefail
 
+CALLER_PWD="$PWD"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
+
+resolve_caller_path() {
+    local p="$1"
+    if [[ "$p" == "~" ]]; then
+        printf '%s\n' "$HOME"
+    elif [[ "$p" == "~/"* ]]; then
+        printf '%s/%s\n' "$HOME" "${p#~/}"
+    elif [[ "$p" == /* ]]; then
+        printf '%s\n' "$p"
+    else
+        printf '%s/%s\n' "$CALLER_PWD" "$p"
+    fi
+}
 
 # Hard invariant: never spoof gfx version on native MI50 (gfx906).
 unset HSA_OVERRIDE_GFX_VERSION
 
 # --- Tunable defaults sized for MI50 32 GiB HBM2 + 64 GiB Host DDR4 RAM ---
-HOST="${MUSE_HOST:-tailscale}"
+HOST="${MUSE_HOST:-127.0.0.1}"
 PORT="${MUSE_PORT:-8000}"
 BINARY="${MUSE_BINARY:-build-native-hip/muse-run}"
 PYTHON_BIN="${MUSE_PYTHON:-.venv/bin/python}"
-# Best tool PPL in docs/results/p8-04-lora-eval-mi50.json at strength 0.75.
 MODEL_ARG=""
 HF_REPO="${MUSE_HF_REPO:-}"
-if [[ -n "${MUSE_ADAPTER+x}" ]]; then
-    ADAPTER_EXPLICIT=1
-else
-    ADAPTER_EXPLICIT=0
-fi
-ADAPTER="${MUSE_ADAPTER:-mrfakename}"
+ADAPTER="${MUSE_ADAPTER:-}"
 ADAPTER_STRENGTH="${MUSE_ADAPTER_STRENGTH:-0.75}"
 
 TEMP="${MUSE_TEMP:-1.0}"
@@ -72,7 +80,7 @@ Model source
   -hf, --hf-repo REPO         Hugging Face repo ID (user/repo or user/repo@rev)
 
 Network and authentication
-  --host HOST                 Bind address (default: tailscale, local Tailscale IPv4)
+  --host HOST                 Bind address (default: 127.0.0.1; use tailscale for Tailscale IPv4)
   --port PORT                 Listen port (default: 8000)
   --api-keys-file PATH        JSON object mapping API keys to workspaces
   --allow-anonymous           Permit access without keys on a non-local address
@@ -107,9 +115,10 @@ DFlash-2 (W4A16 assistant enabled by default)
   Image requests use the target. Probabilistic sampling can change seeded output.
 
 LoRA
-  --adapter NAME              mrfakename (default), AtomicChat or meepen
+  --adapter NAME              mrfakename, AtomicChat or meepen (disabled by
+                              default; auto-downloads and verifies SHA-256)
   --adapter-strength FLOAT    Adapter strength (default: 0.75)
-  --no-lora                   Disable the adapter
+  --no-lora                   Disable the adapter (overrides MUSE_ADAPTER)
 
 Sessions and KV cache
   --batch-slots N             Concurrent slots (1..3, default 3 at 256K, otherwise 1). Extra slots use L1 budget
@@ -153,11 +162,11 @@ Environment defaults for CLI options
   MUSE_TRACE_FLAG, MUSE_LOG_FILE, MUSE_LOG_LEVEL
 
 Examples
-  tools/serve.sh -hf tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50 --host 127.0.0.1
-  tools/serve.sh -m /path/to/muse-glimmer-1.5-gfx906 --host 127.0.0.1 --dry-run
-  tools/serve.sh --host 127.0.0.1 --context-size 128K --dry-run
-  tools/serve.sh --api-keys-file .local/keys.json
-  tools/serve.sh --host 127.0.0.1 --spec-draft-sampling auto
+  tools/serve.sh -hf tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50
+  tools/serve.sh -m /path/to/muse-glimmer-1.5-gfx906 --dry-run
+  tools/serve.sh --context-size 128K --dry-run
+  tools/serve.sh --host tailscale --api-keys-file .local/keys.json
+  tools/serve.sh --spec-draft-sampling auto
 EOF
 }
 
@@ -165,7 +174,7 @@ require_arg() { if [[ $# -lt 2 ]]; then echo "ERROR: missing value for $1" >&2; 
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        -m|--model) require_arg "$@"; MODEL_ARG="$2"; shift 2 ;;
+        -m|--model) require_arg "$@"; MODEL_ARG="$(resolve_caller_path "$2")"; shift 2 ;;
         -hf|--hf-repo) require_arg "$@"; HF_REPO="$2"; shift 2 ;;
         --host) require_arg "$@"; HOST="$2"; shift 2 ;;
         --port) require_arg "$@"; PORT="$2"; shift 2 ;;
@@ -193,16 +202,16 @@ while [[ $# -gt 0 ]]; do
         --no-assistant) USE_ASSISTANT=0; shift ;;
         --spec-draft-sampling) require_arg "$@"; SPEC_DRAFT_SAMPLING="$2"; shift 2 ;;
         --draft-block) require_arg "$@"; DRAFT_BLOCK="$2"; shift 2 ;;
-        --adapter) require_arg "$@"; ADAPTER="$2"; ADAPTER_EXPLICIT=1; shift 2 ;;
+        --adapter) require_arg "$@"; ADAPTER="$2"; shift 2 ;;
         --adapter-strength) require_arg "$@"; ADAPTER_STRENGTH="$2"; shift 2 ;;
-        --no-lora) ADAPTER=""; ADAPTER_EXPLICIT=0; shift ;;
-        --api-keys-file) require_arg "$@"; API_KEYS_FILE="$2"; shift 2 ;;
+        --no-lora) ADAPTER=""; shift ;;
+        --api-keys-file) require_arg "$@"; API_KEYS_FILE="$(resolve_caller_path "$2")"; shift 2 ;;
         --allow-anonymous) ALLOW_ANONYMOUS=1; shift ;;
         --cors-origin) require_arg "$@"; CORS_ORIGINS+=("$2"); shift 2 ;;
         --skip-ecc-check) SKIP_ECC_CHECK=1; shift ;;
         --trace) TRACE=1; shift ;;
-        --trace-flag) require_arg "$@"; TRACE_FLAG="$2"; shift 2 ;;
-        --log-file) require_arg "$@"; LOG_FILE="$2"; shift 2 ;;
+        --trace-flag) require_arg "$@"; TRACE_FLAG="$(resolve_caller_path "$2")"; shift 2 ;;
+        --log-file) require_arg "$@"; LOG_FILE="$(resolve_caller_path "$2")"; shift 2 ;;
         --log-level) require_arg "$@"; LOG_LEVEL="$2"; shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -265,9 +274,7 @@ require_file() {
 }
 
 require_file "$PYTHON_BIN"
-CUSTOM_MODEL_SOURCE=0
 if [[ -n "$HF_REPO" ]]; then
-    CUSTOM_MODEL_SOURCE=1
     HF_ARGS=(--hf-repo "$HF_REPO")
     if [[ "$USE_ASSISTANT" -eq 0 ]]; then
         HF_ARGS+=(--no-assistant)
@@ -276,9 +283,8 @@ if [[ -n "$HF_REPO" ]]; then
         HF_ARGS+=(--no-vision)
     fi
     MODEL_DIR=$("$PYTHON_BIN" tools/model_dir.py "${HF_ARGS[@]}")
-    MODEL="${MUSE_MODEL:-$MODEL_DIR/glimmer-target.mi50}"
+    MODEL="$MODEL_DIR/glimmer-target.mi50"
 elif [[ -n "$MODEL_ARG" ]]; then
-    CUSTOM_MODEL_SOURCE=1
     if [[ -d "$MODEL_ARG" ]] || [[ ! -e "$MODEL_ARG" && "$MODEL_ARG" != *.mi50 ]]; then
         MODEL_DIR="$MODEL_ARG"
         MODEL="$MODEL_DIR/glimmer-target.mi50"
@@ -302,19 +308,13 @@ if [[ ! -e "$CHAT_TEMPLATE" && -e "$MODEL_DIR/chat_template.jinja" ]]; then
     CHAT_TEMPLATE="$MODEL_DIR/chat_template.jinja"
 fi
 
-if [[ "$CUSTOM_MODEL_SOURCE" -eq 1 ]]; then
-    if [[ "$USE_VISION" -eq 1 && -z "${MUSE_VISION:-}" && ! -e "$VISION" ]]; then
-        echo "WARN: vision weights not found at $VISION; disabling vision." >&2
-        USE_VISION=0
-    fi
-    if [[ "$USE_ASSISTANT" -eq 1 && -z "${MUSE_ASSISTANT:-}" && ! -e "$ASSISTANT" ]]; then
-        echo "WARN: assistant weights not found at $ASSISTANT; disabling DFlash-2." >&2
-        USE_ASSISTANT=0
-    fi
-    if [[ -n "$ADAPTER" && "$ADAPTER_EXPLICIT" -eq 0 && ! -e "$ADAPTERS_DIR/$ADAPTER" ]]; then
-        echo "WARN: default LoRA adapter '$ADAPTER' not found under $ADAPTERS_DIR; disabling LoRA." >&2
-        ADAPTER=""
-    fi
+if [[ "$USE_VISION" -eq 1 && -z "${MUSE_VISION:-}" && ! -e "$VISION" ]]; then
+    echo "WARN: vision weights not found at $VISION; disabling vision." >&2
+    USE_VISION=0
+fi
+if [[ "$USE_ASSISTANT" -eq 1 && -z "${MUSE_ASSISTANT:-}" && ! -e "$ASSISTANT" ]]; then
+    echo "WARN: assistant weights not found at $ASSISTANT; disabling DFlash-2." >&2
+    USE_ASSISTANT=0
 fi
 
 # Resolve after model discovery and CLI overrides. Block 4 led the 256K run in docs/results/mi50-dflash-auto.md.
@@ -339,6 +339,7 @@ if [[ "$USE_ASSISTANT" -eq 1 ]]; then
     require_file "$ASSISTANT"
 fi
 if [[ -n "$ADAPTER" ]]; then
+    ADAPTERS_DIR=$("$PYTHON_BIN" tools/model_dir.py --adapter "$ADAPTER" --adapters-dir "$ADAPTERS_DIR")
     require_file "$ADAPTERS_DIR/$ADAPTER"
 fi
 
@@ -380,21 +381,36 @@ if [[ -n "$ADAPTER" ]]; then
     BASE_VRAM_MIB=$((BASE_VRAM_MIB + 64))
 fi
 
-read -r TOTAL_VRAM_MIB FREE_VRAM_MIB < <("$PYTHON_BIN" - <<'PY'
-from tools.mi50_telemetry import find_mi50_card
+VRAM_OUT=$(SKIP_ECC_CHECK="$SKIP_ECC_CHECK" "$PYTHON_BIN" - <<'PY'
+import os
+import sys
 
-dev = find_mi50_card()
-total = int((dev / "mem_info_vram_total").read_text().strip()) >> 20
-used = int((dev / "mem_info_vram_used").read_text().strip()) >> 20
-free = max(0, total - used)
-print(total, free)
+try:
+    from tools.mi50_telemetry import find_mi50_card
+
+    dev = find_mi50_card()
+    total = int((dev / "mem_info_vram_total").read_text().strip()) >> 20
+    used = int((dev / "mem_info_vram_used").read_text().strip()) >> 20
+    free = max(0, total - used)
+    print(total, free)
+except Exception as exc:
+    if os.environ.get("SKIP_ECC_CHECK") == "1":
+        print(f"WARN: MI50 sysfs VRAM query unavailable ({exc}); skipping VRAM preflight.", file=sys.stderr)
+        print(0, 0)
+    else:
+        raise
 PY
 )
+read -r TOTAL_VRAM_MIB FREE_VRAM_MIB <<< "$VRAM_OUT"
+if [[ ! "${TOTAL_VRAM_MIB:-}" =~ ^[0-9]+$ || ! "${FREE_VRAM_MIB:-}" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: unexpected VRAM telemetry output: '$VRAM_OUT'" >&2
+    exit 1
+fi
 
 read -r TOTAL_RAM_MIB AVAIL_RAM_MIB < <(awk '/MemTotal:/ {t=int($2/1024)} /MemAvailable:/ {a=int($2/1024)} END {print t, a}' /proc/meminfo)
 
 if [[ "$KV_CACHE_VRAM_MIB" == "auto" ]]; then
-    if (( FREE_VRAM_MIB > BASE_VRAM_MIB )); then
+    if (( TOTAL_VRAM_MIB > 0 && FREE_VRAM_MIB > BASE_VRAM_MIB )); then
         avail_for_l1=$(( FREE_VRAM_MIB - BASE_VRAM_MIB ))
         # Round down to 256 MiB boundary and cap at KV_CACHE_VRAM_CAP_MIB.
         avail_for_l1=$(( (avail_for_l1 / 256) * 256 ))
@@ -495,7 +511,7 @@ fi
 cat <<EOF
 === MI50 Multi-Subagent Inference Gateway ===
   Model:         ${MODEL}$( [[ -n "$HF_REPO" ]] && echo " (hf: $HF_REPO)" || true )
-  GPU VRAM:      ${FREE_VRAM_MIB} MiB free / ${TOTAL_VRAM_MIB} MiB total
+  GPU VRAM:      $( (( TOTAL_VRAM_MIB > 0 )) && echo "${FREE_VRAM_MIB} MiB free / ${TOTAL_VRAM_MIB} MiB total" || echo "unavailable (sysfs skipped)" )
   Host RAM:      ${AVAIL_RAM_MIB} MiB available / ${TOTAL_RAM_MIB} MiB total
   Max Context:   ${CAPACITY} tokens, chunk=${CHUNK}, kv-mode=q4, adaptive-split-k=on
   Logs:          $LOG_FILE ($LOG_LEVEL), trace=$TRACE or touch $TRACE_FLAG
@@ -512,7 +528,7 @@ cat <<EOF
                  Sampled DFlash-2 requires top_k=2..64 and an enabled sampling mode.
 EOF
 
-if (( FREE_VRAM_MIB < BASE_VRAM_MIB )); then
+if (( TOTAL_VRAM_MIB > 0 && FREE_VRAM_MIB < BASE_VRAM_MIB )); then
     echo "ERROR: insufficient free VRAM (${FREE_VRAM_MIB} MiB free < ~${BASE_VRAM_MIB} MiB required for ${CAPACITY}-token base engine)." >&2
     echo "       Stop other GPU processes using MI50 VRAM before starting, or pass --no-assistant to save ~1900 MiB." >&2
     if [[ "$DRY_RUN" -eq 0 ]]; then

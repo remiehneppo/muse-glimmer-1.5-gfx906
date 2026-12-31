@@ -11,10 +11,10 @@ from pathlib import Path
 from tokenizers import Tokenizer
 
 if __package__:
-    from .model_dir import ResolvedModelPaths, resolve_model_paths
+    from .model_dir import DEFAULT_BINARY, ResolvedModelPaths, resolve_model_paths
     from .sampling import add_sampling_args
 else:
-    from model_dir import ResolvedModelPaths, resolve_model_paths
+    from model_dir import DEFAULT_BINARY, ResolvedModelPaths, resolve_model_paths
     from sampling import add_sampling_args
 
 
@@ -182,9 +182,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Hugging Face repo ID (e.g. tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50 or user/repo@rev)",
     )
     parser.add_argument("--tokenizer", type=Path, default=None)
-    parser.add_argument(
-        "--binary", type=Path, default=Path("build-native-hip/muse-run")
-    )
+    parser.add_argument("--binary", type=Path, default=DEFAULT_BINARY)
     parser.add_argument(
         "--mode", choices=("grouped",), default="grouped"
     )
@@ -223,7 +221,7 @@ def main():
     args = parser.parse_args()
     try:
         resolved = resolve_cli_model_paths(args)
-    except ValueError as exc:
+    except (ValueError, FileNotFoundError, RuntimeError) as exc:
         parser.error(str(exc))
     args.model = resolved.model
     args.tokenizer = resolved.tokenizer

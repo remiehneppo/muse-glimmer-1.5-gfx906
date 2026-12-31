@@ -295,7 +295,7 @@ Khi chạy nhiều slot, `tools/dashboard.py` lọc `active_slots` theo workspac
 
 | Tham số | Mặc định | Giá trị hợp lệ / Ảnh hưởng | Khuyến nghị sử dụng |
 |---|---|---|---|
-| `--spec-draft-sampling` | `off` | `greedy` lấy mẫu target và so khớp, `probabilistic` dùng rejection, `auto` đo chi phí theo thuật toán và block. | Chỉ dùng cho văn bản, Top-K 2–64 và assistant đồng bộ. Launcher 256K `tools/serve.sh` mặc định dùng `--spec-draft-sampling probabilistic`, `--draft-block 4` và `--adapter mrfakename --adapter-strength 0.75` khi dùng assistant. |
+| `--spec-draft-sampling` | `off` | `greedy` lấy mẫu target và so khớp, `probabilistic` dùng rejection, `auto` đo chi phí theo thuật toán và block. | Chỉ dùng cho văn bản, Top-K 2–64 và assistant đồng bộ. Launcher 256K `tools/serve.sh` mặc định dùng `--spec-draft-sampling probabilistic`, `--draft-block 4` khi dùng assistant (LoRA tắt mặc định; bật qua `--adapter`). |
 | `--assistant <path>` | Tắt | Đường dẫn `.local/glimmer-assistant.mi50`. Mặc định chỉ chạy greedy. | Bật cho coding/text greedy để tăng tốc decode `~2,5–3,9×` (tốn thêm `~1,85 GiB` VRAM). |
 | `--draft-block` | `adaptive` (server/serve) / `16` (CLI) / `4` (`serve.sh` probabilistic) | `adaptive`, `16`, `8`, `4`. | Dùng `adaptive` cho tải hỗn hợp (`auto`/greedy); `tools/serve.sh` tự chọn `4` cho `probabilistic` theo đo kiểm 256K. |
 | `--prompt-lookup` | Tắt | Bật n-gram lookup `{32,16,8,4}` trên ngữ cảnh hiện có (không dùng cùng `--adapter`). | Hữu ích cho kịch bản sửa code lặp cấu trúc; có thể kết hợp `--assistant`. |
@@ -322,7 +322,7 @@ Khi chạy nhiều slot, `tools/dashboard.py` lọc `active_slots` theo workspac
 |---|---|---|
 | `--temp`, `--top-k`, `--top-p`, `--seed` | `1.0`, `64`, `0.95`, `906` (serve/gateway) | Khớp khuyến nghị Meta; đặt `--temp 0` (hoặc `--top-k 1`) để chạy greedy. CLI `--bench`/greedy mặc định `--temp 0`. |
 | `--vision <path>`, `--vision-max-tokens`, `--vision-a8` | Tắt / `1024` / Tắt | Nạp encoder 50 lớp `glimmer-vision.mi50` (xem [docs/VISION.md](VISION.md)); `--vision-a8` bật thử nghiệm W4A8/W8A8 cho 34 lớp sau. `tools/serve.sh` bật `--vision` mặc định (`--no-vision` để tắt). |
-| `--adapter <name>`, `--adapters-dir`, `--adapter-strength` | Tắt (CLI/server) / `mrfakename@0.75` (`serve.sh`) | Chọn `AtomicChat`, `mrfakename` hoặc `meepen`. `strength = 0` tắt hoàn toàn overhead. Không dùng chung với `--prompt-lookup` / `--draft-policy cost`. |
+| `--adapter <name>`, `--adapters-dir`, `--adapter-strength` | Tắt (opt-in) | Chọn `AtomicChat`, `mrfakename` hoặc `meepen` (tự tải & kiểm SHA-256 theo `docs/results/p7-adapters.json` nếu thiếu). `strength = 0` tắt hoàn toàn overhead. Không dùng chung với `--prompt-lookup` / `--draft-policy cost`. |
 | `--log-file`, `--log-level`, `--trace`, `--trace-flag` | stderr / `info` / Tắt (`serve.sh`: `.local/logs/inference.jsonl`, `.local/trace.enabled`) | Ghi log JSONL quay vòng và bật trace thời gian GPU từng layer động không cần restart (xem [docs/INFERENCE_LOGGING.md](INFERENCE_LOGGING.md)). |
 | `--verify-sha`, `--direct-io` | Tắt | `--verify-sha` kiểm SHA-256 mọi tensor khi nạp (`~6,76 s` ấm); `--direct-io` bật `O_DIRECT` căn 4096 B, hữu ích khi đọc lạnh từ NVMe (`~9,93 s`). |
 | `--host`, `--port`, `--cors-origin` | `127.0.0.1` (`serve.sh`: `tailscale`), `8000`, tắt | Giữ bind `127.0.0.1` hoặc cấu hình khóa API khi bind Tailscale; chỉ mở `--cors-origin` cho domain cụ thể. |

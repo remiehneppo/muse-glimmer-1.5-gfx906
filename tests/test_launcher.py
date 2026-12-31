@@ -59,7 +59,7 @@ class LauncherTests(unittest.TestCase):
             for name, command in (
                 ("tailscale", "echo 100.64.1.2"),
                 ("awk", "echo 65536 6144"),
-                ("python", 'if [ "${1:-}" = "tools/model_dir.py" ]; then echo "$MUSE_MODEL_DIR"; else echo 32768 32000; fi'),
+                ("python", 'if [ "${1:-}" = "tools/model_dir.py" ]; then if [ "${2:-}" = "--adapter" ]; then echo "$MUSE_MODEL_DIR/adapters"; else echo "$MUSE_MODEL_DIR"; fi; else echo 32768 32000; fi'),
             ):
                 script = root / name
                 script.write_text("#!/bin/sh\n" + command + "\n")
@@ -87,11 +87,27 @@ class LauncherTests(unittest.TestCase):
                     check=False,
                 )
 
+            # Default host is 127.0.0.1 with local anonymous access allowed.
+            local_default = launch()
+            self.assertEqual(local_default.returncode, 0, local_default.stderr)
+            self.assertIn("--host 127.0.0.1 ", local_default.stdout)
+            self.assertIn("--allow-anonymous", local_default.stdout)
+
+            # Tailscale bind refuses anonymous access without API keys.
+            self.assertIn("refusing", launch("--host", "tailscale").stderr)
+            env["MUSE_HOST"] = "tailscale"
             self.assertIn("refusing", launch().stderr)
             env["MUSE_API_KEYS"] = "fake=ws"
             result = launch()
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("--adapter mrfakename --adapter-strength 0.75", result.stdout)
+            self.assertIn("--host 100.64.1.2 ", result.stdout)
+            # LoRA is opt-in by default
+            self.assertNotIn("--adapter ", result.stdout)
+            self.assertIn("--adapter mrfakename --adapter-strength 0.75", launch("--adapter", "mrfakename").stdout)
+            env["MUSE_ADAPTER"] = "mrfakename"
+            self.assertIn("--adapter mrfakename --adapter-strength 0.75", launch().stdout)
+            self.assertNotIn("--adapter ", launch("--no-lora").stdout)
+            del env["MUSE_ADAPTER"]
             self.assertNotIn("--allow-anonymous", result.stdout)
             self.assertIn("--kv-cache-ram-mib 2048", result.stdout)
             self.assertIn("--capacity 262144 ", result.stdout)
@@ -153,6 +169,8 @@ class LauncherTests(unittest.TestCase):
             root = Path(tmp)
             stub_bin = root / "bin"
             stub_bin.mkdir()
+            cache_adapters = root / "cache-adapters"
+            (cache_adapters / "meepen").mkdir(parents=True)
             for name, command in (
                 ("tailscale", "echo 100.64.1.2"),
                 ("awk", "echo 65536 6144"),
@@ -160,6 +178,8 @@ class LauncherTests(unittest.TestCase):
                     "python",
                     'if [ "${1:-}" = "tools/model_dir.py" ]; then '
                     'if [ "${2:-}" = "--hf-repo" ]; then echo "$FAKE_HF_DIR"; '
+                    'elif [ "${2:-}" = "--adapter" ]; then '
+                    'case "${3:-}" in mrfakename|AtomicChat|meepen) if [ -e "$5/$3" ]; then echo "$5"; else echo "$FAKE_CACHE_ADAPTERS"; fi ;; *) echo "ERROR: unknown adapter" >&2; exit 1 ;; esac; '
                     'else echo "$MUSE_MODEL_DIR"; fi; '
                     'else echo 32768 32000; fi',
                 ),
@@ -193,6 +213,7 @@ class LauncherTests(unittest.TestCase):
                 "PATH": str(stub_bin) + ":" + os.environ["PATH"],
                 "MUSE_MODEL_DIR": str(full_dir),
                 "FAKE_HF_DIR": str(min_dir),
+                "FAKE_CACHE_ADAPTERS": str(cache_adapters),
                 "MUSE_PYTHON": str(stub_bin / "python"),
                 "MUSE_BINARY": "/bin/true",
                 "MUSE_API_KEYS": "fake=ws",
@@ -214,7 +235,7 @@ class LauncherTests(unittest.TestCase):
                     check=False,
                 )
 
-            # -m pointing to full local directory
+            # -m pointing to full local directory (LoRA stays off unless requested)
             r_dir = launch("-m", str(full_dir))
             self.assertEqual(r_dir.returncode, 0, r_dir.stderr)
             self.assertIn(f"--model {full_dir}/glimmer-target.mi50", r_dir.stdout)
@@ -222,7 +243,8 @@ class LauncherTests(unittest.TestCase):
             self.assertIn(f"--chat-template {full_dir}/target/chat_template.jinja", r_dir.stdout)
             self.assertIn(f"--assistant {full_dir}/glimmer-assistant.mi50", r_dir.stdout)
             self.assertIn(f"--vision {full_dir}/glimmer-vision.mi50", r_dir.stdout)
-            self.assertIn("--adapter mrfakename", r_dir.stdout)
+            self.assertNotIn("--adapter ", r_dir.stdout)
+            self.assertIn("--adapter mrfakename", launch("-m", str(full_dir), "--adapter", "mrfakename").stdout)
 
             # -m pointing to explicit .mi50 file
             r_file = launch("-m", str(full_dir / "glimmer-target.mi50"))
@@ -241,12 +263,11 @@ class LauncherTests(unittest.TestCase):
             self.assertNotIn("--adapter ", r_min.stdout)
             self.assertIn("disabling vision", r_min.stderr)
             self.assertIn("disabling DFlash-2", r_min.stderr)
-            self.assertIn("disabling LoRA", r_min.stderr)
 
-            # Explicit --adapter on minimal dir fails closed
-            r_bad_adapter = launch("-m", str(min_dir), "--adapter", "meepen")
-            self.assertNotEqual(r_bad_adapter.returncode, 0)
-            self.assertIn("missing required file", r_bad_adapter.stderr)
+            # Explicit --adapter on minimal dir resolves via tools/model_dir.py --adapter
+            r_auto_adapter = launch("-m", str(min_dir), "--adapter", "meepen")
+            self.assertEqual(r_auto_adapter.returncode, 0, r_auto_adapter.stderr)
+            self.assertIn(f"--adapters-dir {cache_adapters} --adapter meepen", r_auto_adapter.stdout)
 
             # -hf resolves via tools/model_dir.py --hf-repo and annotates Model summary
             r_hf = launch("-hf", "tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50")
@@ -263,3 +284,64 @@ class LauncherTests(unittest.TestCase):
             r_both = launch("-m", str(full_dir), "-hf", "tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50")
             self.assertEqual(r_both.returncode, 2)
             self.assertIn("not both", r_both.stderr)
+
+            # MUSE_MODEL_DIR pointing to minimal dir also gracefully disables missing defaults
+            r_env_min = launch(env_override={"MUSE_MODEL_DIR": str(min_dir)})
+            self.assertEqual(r_env_min.returncode, 0, r_env_min.stderr)
+            self.assertNotIn("--vision ", r_env_min.stdout)
+            self.assertNotIn("--assistant ", r_env_min.stdout)
+            self.assertNotIn("--adapter ", r_env_min.stdout)
+
+            # Sysfs VRAM unavailable with --skip-ecc-check falls back cleanly
+            no_sysfs_py = stub_bin / "python_nosysfs"
+            no_sysfs_py.write_text(
+                "#!/bin/sh\n"
+                'if [ "${1:-}" = "tools/model_dir.py" ]; then echo "$MUSE_MODEL_DIR"; '
+                'else echo 0 0; fi\n'
+            )
+            no_sysfs_py.chmod(0o755)
+            r_nosysfs = launch(env_override={"MUSE_PYTHON": str(no_sysfs_py)})
+            self.assertEqual(r_nosysfs.returncode, 0, r_nosysfs.stderr)
+            self.assertIn("unavailable (sysfs skipped)", r_nosysfs.stdout)
+            self.assertIn("--kv-cache-vram-mib 0", r_nosysfs.stdout)
+
+            # Relative -m path resolves against caller cwd (not repo root)
+            serve_sh = str(Path("tools/serve.sh").resolve())
+            r_rel = subprocess.run(
+                ["bash", serve_sh, "-m", "./full", "--skip-ecc-check", "--dry-run"],
+                cwd=str(root),
+                env=base_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_rel.returncode, 0, r_rel.stderr)
+            self.assertIn(f"--model {root}/./full/glimmer-target.mi50", r_rel.stdout)
+
+            # -hf overrides MUSE_MODEL env var
+            r_hf_env = launch(
+                "-hf",
+                "tieubaoca/Muse-Glimmer-1.5-30B-INT4-mi50",
+                env_override={"MUSE_MODEL": "/wrong/override.mi50"},
+            )
+            self.assertEqual(r_hf_env.returncode, 0, r_hf_env.stderr)
+            self.assertIn(f"--model {min_dir}/glimmer-target.mi50", r_hf_env.stdout)
+            self.assertNotIn("/wrong/override.mi50", r_hf_env.stdout)
+
+            # Unknown/failing --adapter exits non-zero even if adapters/ dir exists
+            (full_dir / "adapters/bad").mkdir(parents=True)
+            r_bad_ad = launch("-m", str(full_dir), "--adapter", "bad")
+            self.assertNotEqual(r_bad_ad.returncode, 0)
+            self.assertIn("unknown adapter", r_bad_ad.stderr)
+
+            # Non-numeric VRAM telemetry fails cleanly
+            bad_vram_py = stub_bin / "python_badvram"
+            bad_vram_py.write_text(
+                "#!/bin/sh\n"
+                'if [ "${1:-}" = "tools/model_dir.py" ]; then echo "$MUSE_MODEL_DIR"; '
+                'else echo not-a-number; fi\n'
+            )
+            bad_vram_py.chmod(0o755)
+            r_bad_vram = launch(env_override={"MUSE_PYTHON": str(bad_vram_py)})
+            self.assertNotEqual(r_bad_vram.returncode, 0)
+            self.assertIn("unexpected VRAM telemetry output", r_bad_vram.stderr)

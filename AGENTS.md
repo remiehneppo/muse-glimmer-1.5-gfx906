@@ -8,7 +8,7 @@ Repository instructions for `muse-glimmer-1.5-gfx906`: native C++20/HIP (`gfx906
    - Preserve pinned Meta `fractional_q4` codes, FP16 scale/offset, and SHA-256 digests (`tools/target.json`, `tools/assistant.json`, `docs/results/p7-adapters.json`). Never re-quantize base weights.
    - Target runs `grouped` W4A8 (`v_dot4_i32_i8`) with default `GlobalQ4` KV (`--kv-mode q4`).
    - DFlash-2 assistant runs W4A16/BF16 only (`--assistant`). Never apply target A8 quantization to assistant activations or KV.
-   - GPU LoRA (`--adapter`) stays opt-in for the direct CLI and gateway. The 256K launcher selects `mrfakename` at 0.75 by default (`--no-lora` disables it). Include adapter identity in `PrefixKey` and `DecodeGraphKey` and keep DFlash-2 assistant weights unchanged.
+   - GPU LoRA (`--adapter`) stays opt-in across CLI, gateway, and `tools/serve.sh` (auto-downloaded and SHA-256 verified from `docs/results/p7-adapters.json` when requested). Include adapter identity in `PrefixKey` and `DecodeGraphKey` and keep DFlash-2 assistant weights unchanged.
 2. **Numerical Determinism**:
    - Keep FP32 summation order exact on the default fixed schedule so `tools/verify_gpu_trace.py` matches the 52-layer CPU reference.
    - Any optimization that changes FP32 reduction order (`v_dot2_f32_f16` attention, cross-group wave sums, warp-tree norms) must remain gated behind `--adaptive-split-k` until KL, PPL, top-1, and needle-recall audits pass on holdout suites.
